@@ -268,6 +268,7 @@ path = snapshot_download("Minerva-Laboratories/Mercurius-0.5-4B-Preview",   # th
                          allow_patterns=["*.json", "*.jinja", "model.safetensors"])  # also holds a GGUF and resume.pt)
 tok = AutoTokenizer.from_pretrained(path)
 e = PackedMercuriusEngine(path, Tmax=8192)            # kv="foveakv" (default for this checkpoint) or "exact"
+                                                      # fovea_gain="fixed" (default) or "prefill" (pre-0.3.1 codec)
 e.capture()                                           # CUDA graphs: plain step and verification of 1..7 drafts
 text = tok.apply_chat_template([{"role": "user", "content": "What is the capital of France?"}],
                                add_generation_prompt=True, tokenize=False, enable_thinking=False)
@@ -397,7 +398,9 @@ The `/mnt/ext/...` defaults are the paths on the development machine. Set the va
 - *FoveaKV, as trained.* A token is encoded when it leaves the 128-token window:
   - its 128-token block mean is subtracted;
   - a randomized Hadamard rotation is applied per 128 channels;
-  - each head gets an 8-bit log gain, calibrated on the prompt;
+  - each head gets a log gain on a fixed 10-bit grid, `exp(-8 + (c + 0.5) / 64)` (1/64-nat steps, 16-bit codes);
+    nothing is fitted on the prompt or on any other data (`fovea_gain="prefill"` restores the 8-bit gain whose range
+    was calibrated on the prompt, the codec before 0.3.1, to reproduce earlier numbers);
   - the levels are nested 16-level Lloyd-Max codes with key / value shrinkage.
 
   Attention never decodes the cache. Each query is rotated once per head. The query scores every token with the 2-bit
@@ -456,7 +459,7 @@ src/hgrt/
   mercurius_packed.py     Mercurius-0.5 engine (mercurius-packed-v1: Q4_0 / Q8_0, GDN-2, CARE-latent MLA, FoveaKV, MTP)
   spec_policy.py          adaptive MTP draft depth (k="auto")
   packed_kernels.py       JIT build of csrc/packed_ops.cu, packed projections (GEMV / prefill GEMM)
-  foveakv_mla.py          FoveaKV codec for the MLA latent cache (calibration, prompt encode)
+  foveakv_mla.py          FoveaKV codec for the MLA latent cache (fixed gain grid / legacy prompt range, prompt encode)
   mercurius_engine.py     Mercurius-1-4B decode engine (NF4, GDN-2, absorbed MLA, CUDA graphs)
   mercurius_mtp.py        MTP head + lossless self-speculative decoder
   mercurius_prefill.py    native tensor-core prefill

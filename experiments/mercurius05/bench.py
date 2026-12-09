@@ -20,6 +20,8 @@ from hgrt.mercurius_packed import PackedMercuriusEngine
 ap = argparse.ArgumentParser()
 ap.add_argument("ckpt", nargs="?", default=os.environ.get("HGRT_MERCURIUS05"))
 ap.add_argument("--kv", default="foveakv", choices=["foveakv", "exact"])
+ap.add_argument("--fovea-gain", default="fixed", choices=["fixed", "prefill"],
+                help="FoveaKV gain code: fixed 10-bit grid (default) or the prompt-calibrated 8-bit codec before 0.3.1")
 ap.add_argument("--ctx", default="512,8192")
 ap.add_argument("--n", type=int, default=128)
 ap.add_argument("--ks", default="2,auto")             # fixed draft counts and / or auto (adaptive, up to 7)
@@ -34,7 +36,7 @@ body = tok("".join(open(f).read() for f in sorted(glob.glob(src + "/**/*.py", re
 q = tok(tok.apply_chat_template([{"role": "user", "content": "Which function in the code above implements the prefill?"}],
                                 add_generation_prompt=True, tokenize=False, enable_thinking=False)).input_ids
 
-e = PackedMercuriusEngine(a.ckpt, Tmax=max(ctxs) + a.n + 64, kv=a.kv)
+e = PackedMercuriusEngine(a.ckpt, Tmax=max(ctxs) + a.n + 64, kv=a.kv, fovea_gain=a.fovea_gain)
 e.capture()                                        # k = 0 .. 7
 cache = lambda: sum(t.numel() * t.element_size() for d in e.layers if d["kind"] == "mla" for k_, t in d.items()
                     if isinstance(t, torch.Tensor) and ((k_ in ("kr", "c", "ir") and a.kv == "exact") or k_.startswith("f_")))
@@ -47,7 +49,7 @@ for P in ctxs:
         torch.cuda.synchronize(); t0 = time.time(); out, st = e.generate(prompt, a.n + 1, k=k); torch.cuda.synchronize()
         ms = (time.time() - t0 - tp) / a.n * 1000
         ref = out if k == 0 else ref
-        r = {"kv": a.kv, "context": P, "k": k, "decode_ms_per_token": round(ms, 2), "prefill_s": round(tp, 2),
+        r = {"kv": a.kv, **({"fovea_gain": a.fovea_gain} if a.kv == "foveakv" else {}), "context": P, "k": k, "decode_ms_per_token": round(ms, 2), "prefill_s": round(tp, 2),
              "mla_cache_mib": round(cache() / 2 ** 20, 1), "peak_gpu_gib": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)}
         if k:
             r.update(acceptance=round(st["acceptance"], 3), lossless=out == ref)

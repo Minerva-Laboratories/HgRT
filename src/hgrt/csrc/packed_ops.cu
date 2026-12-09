@@ -1232,7 +1232,8 @@ void rms_rows(torch::Tensor x, int64_t ldx, torch::Tensor w, bool scalar, double
 // ---- FoveaKV attention reading the CODES (the memory-saving cache). Per token s of an MLA layer the cache keeps:
 //   codes  4-bit fine index per channel of the rotated latent (r/2 bytes) and of the rotated k_rope (32 bytes), nibble-packed,
 //          channel 2i in the low nibble; the coarse plane is the index's top 2 bits (FoveaKV's nested codebook)
-//   gain   8-bit log-gain code per 128-channel head of the latent and one for k_rope
+//   gain   log-gain code per 128-channel head of the latent and one for k_rope: g = exp(lo + (c + 0.5) / 2^bits span),
+//          16-bit codes (the fixed 10-bit grid, lo = -8, span = 16) or 8-bit (the prompt-calibrated range, per head)
 //   ir     1 / rms per KV group (fp16)        block means M_b (fp16) per 128-token block, latent and k_rope
 //   exact  latent / k_rope of the sinks and of a ring of the last RW tokens (bf16): the always-exact set A
 // x_hat = M_b + (g lev s) @ R, so for a query q: q . x_hat = q . M_b + g s sum_d (R q)_d lev_d  (rotated query, read codes);
@@ -1240,17 +1241,21 @@ void rms_rows(torch::Tensor x, int64_t ldx, torch::Tensor w, bool scalar, double
 // CH-token chunks (CH divides the 128-token block: one block mean per chunk), one warp per head (16 warps); grid (ns, M):
 // rows batched, a fixed number of split blocks per row looping over chunks with an online softmax (scratch O(ns)).
 struct FoveaCodes {
-  const uint8_t* cc; const uint8_t* gc; const uint8_t* cr; const uint8_t* gr;   // codes / gains: latent, k_rope
+  const uint8_t* cc; const void* gc; const uint8_t* cr; const void* gr;         // codes / gains: latent, k_rope
   const half* Mc; const half* Mr;                                                // block means
-  const float* loc; const float* spc; const float* lor; const float* spr;        // gain calibration (per head)
+  const float* loc; const float* spc; const float* lor; const float* spr;        // gain grid (per head)
   const __nv_bfloat16* sink_c; const __nv_bfloat16* sink_r;                      // exact sinks (sinks, r) / (sinks, 64)
   const __nv_bfloat16* ring_c; const __nv_bfloat16* ring_r;                      // exact ring (RW, r) / (RW, 64)
-  const half* ir; int RW, sinks, window, G, block, nbits;
+  const half* ir; int RW, sinks, window, G, block, nbits, g16;                // g16: gain codes are 16-bit
   float sfk, sfv, sck, scv, srf, src_;                                           // shrinkage: fine / coarse, key / value, rope
 };
 __constant__ float c_lut16[16];
 __constant__ float c_lut4[4];
 __constant__ float c_bnd16[15];
+
+__device__ __forceinline__ int fv_gcode(const void* g, size_t i, int g16) {
+  return g16 ? (int)__ldg(reinterpret_cast<const unsigned short*>(g) + i) : (int)__ldg(reinterpret_cast<const uint8_t*>(g) + i);
+}
 
 __device__ __forceinline__ float fv_gain(int code, float lo, float span, int nbits, float hd) {
   return expf(lo + ((float)code + 0.5f) / (float)(1 << nbits) * span) / sqrtf(hd);
@@ -1326,9 +1331,9 @@ __global__ void __launch_bounds__(16 * 32) fovea_codes_k(const float* __restrict
     rw = tid < cn * 8 ? __ldg(CR + (size_t)c0 * 8 + tid) : 0u;
     if (tid < AR / 2) mcw = __ldg(reinterpret_cast<const uint32_t*>(F.Mc) + (size_t)cb * (AR / 2) + tid);
     if (tid < ARD / 2) mrw = __ldg(reinterpret_cast<const uint32_t*>(F.Mr) + (size_t)cb * (ARD / 2) + tid);
-    if (tid < cn * NH) gcb = __ldg(F.gc + (size_t)c0 * NH + tid);
+    if (tid < cn * NH) gcb = fv_gcode(F.gc, (size_t)c0 * NH + tid, F.g16);
     if (tid < cn) {
-      grb = __ldg(F.gr + c0 + tid);
+      grb = fv_gcode(F.gr, (size_t)c0 + tid, F.g16);
       if (PASS == 2) lpv = __ldg(lp + (size_t)m * Tmax + c0 + tid);
     }
     if (tid < cn * AH) irv = __half2float(F.ir[(size_t)(c0 + tid / AH) * F.G + (tid % AH) / (AH / F.G)]);
@@ -1837,10 +1842,10 @@ void mla_out(torch::Tensor olat, torch::Tensor WvT, torch::Tensor y, int64_t ldy
 // ---- FoveaKV encode in decode (one launch per layer for M rows): row m encodes token s = max(pos_m - window, 0), the one
 // leaving the exact window, from the exact ring: per head (the latent's 128-channel heads; k_rope is one 64-channel head):
 // block mean (fp16), y = (x - M) @ R^T, g = |y|, index = bucketize(y / g sqrt(hd), bnd) (4 bits), gain code
-// floor((log g - lo) / span 2^bits) clamped. Same arithmetic as FoveaCodec.encode_codes (IEEE div / sqrt, accurate log).
+// floor((log g - lo) / span 2^bits) clamped (16-bit codes if g16). Same arithmetic as FoveaCodec.encode_codes (IEEE div / sqrt, accurate log).
 struct FoveaEnc {
   const __nv_bfloat16* ring; int RW, C, hd; const float* R; const float* lo; const float* span;
-  uint8_t* codes; uint8_t* gains; int gstride; half* means;
+  uint8_t* codes; void* gains; int gstride, g16; half* means;
 };
 
 __global__ void __launch_bounds__(128) fovea_encode_k(FoveaEnc E0, FoveaEnc E1, int nh0, const long* __restrict__ pos,
@@ -1883,7 +1888,9 @@ __global__ void __launch_bounds__(128) fovea_encode_k(FoveaEnc E0, FoveaEnc E1, 
     const float n = (float)(1 << nbits);
     float c = floorf(__fmul_rn(__fdiv_rn((float)log((double)gc) - E.lo[hh], E.span[hh]), n));
     c = fminf(fmaxf(c, 0.f), n - 1.f);
-    E.gains[(size_t)s * E.gstride + hh] = (uint8_t)c;
+    const size_t gi = (size_t)s * E.gstride + hh;
+    if (E.g16) reinterpret_cast<unsigned short*>(E.gains)[gi] = (unsigned short)c;
+    else reinterpret_cast<uint8_t*>(E.gains)[gi] = (uint8_t)c;
   }
 }
 
@@ -1893,12 +1900,14 @@ void fovea_encode(std::vector<torch::Tensor> a, std::vector<torch::Tensor> b, to
     FoveaEnc E;
     E.ring = reinterpret_cast<const __nv_bfloat16*>(v[0].data_ptr()); E.RW = v[0].size(0); E.C = v[0].size(1);
     E.hd = v[1].size(0); E.R = v[1].data_ptr<float>(); E.lo = v[2].data_ptr<float>(); E.span = v[3].data_ptr<float>();
-    E.codes = v[4].data_ptr<uint8_t>(); E.gains = v[5].data_ptr<uint8_t>(); E.gstride = v[5].dim() == 2 ? v[5].size(1) : 1;
+    E.codes = v[4].data_ptr<uint8_t>(); E.gains = v[5].data_ptr(); E.gstride = v[5].dim() == 2 ? v[5].size(1) : 1;
+    E.g16 = v[5].element_size() == 2;
     E.means = reinterpret_cast<half*>(v[6].data_ptr());
     TORCH_CHECK(E.hd <= 128 && E.C % E.hd == 0, "fovea_encode: head size");
     return E;
   };
   FoveaEnc E0 = mk(a), E1 = mk(b);
+  TORCH_CHECK(E0.g16 == E1.g16 && i[2] <= (E0.g16 ? 16 : 8), "fovea_encode: gain codes too narrow for gain_bits");
   dim3 grid(M, E0.C / E0.hd + E1.C / E1.hd);
   TORCH_CHECK(E1.C == E1.hd, "fovea_encode: the second family is one head");
   fovea_encode_k<<<grid, 128, 0, c10::cuda::getCurrentCUDAStream()>>>(E0, E1, E0.C / E0.hd, pos.data_ptr<long>(), i[0], i[1], i[2]);
@@ -1919,7 +1928,10 @@ void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, tor
                       torch::Tensor pm, torch::Tensor pl, torch::Tensor pax, torch::Tensor par, torch::Tensor out) {
   TORCH_CHECK(t.size() == 15 && f.size() == 6 && i.size() == 4, "fovea_codes_attn: argument lists");
   FoveaCodes F;
-  F.cc = t[0].data_ptr<uint8_t>(); F.gc = t[1].data_ptr<uint8_t>(); F.cr = t[2].data_ptr<uint8_t>(); F.gr = t[3].data_ptr<uint8_t>();
+  F.cc = t[0].data_ptr<uint8_t>(); F.gc = t[1].data_ptr(); F.cr = t[2].data_ptr<uint8_t>(); F.gr = t[3].data_ptr();
+  F.g16 = t[1].element_size() == 2;
+  TORCH_CHECK(t[3].element_size() == t[1].element_size() && t[1].element_size() <= 2 && i[3] <= (F.g16 ? 16 : 8),
+              "fovea_codes_attn: gain codes (8- or 16-bit, both families alike)");
   F.Mc = reinterpret_cast<const half*>(t[4].data_ptr()); F.Mr = reinterpret_cast<const half*>(t[5].data_ptr());
   F.loc = t[6].data_ptr<float>(); F.spc = t[7].data_ptr<float>(); F.lor = t[8].data_ptr<float>(); F.spr = t[9].data_ptr<float>();
   F.sink_c = reinterpret_cast<const __nv_bfloat16*>(t[10].data_ptr()); F.sink_r = reinterpret_cast<const __nv_bfloat16*>(t[11].data_ptr());

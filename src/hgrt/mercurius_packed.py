@@ -76,14 +76,20 @@ def load_packed(path):
 
 class PackedMercuriusEngine:
     @torch.no_grad()
-    def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None):
+    def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed"):
+        """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
+        "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
+        it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it."""
+        from .foveakv_mla import GAINS
+        if fovea_gain not in GAINS:
+            raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
         cfg, spec, P, T = load_packed(path)
         self.cfg, self.spec = cfg, spec
         kvc = spec.get("kv_cache") or {"format": "none"}
         self.kv = kv or ("foveakv" if kvc.get("format") == "foveakv" else "exact")   # default: as trained
         if self.kv == "foveakv" and kvc.get("format") != "foveakv":
             raise ValueError("kv='foveakv' needs a checkpoint trained with it (mercurius.kv_cache)")
-        self.kvc = kvc
+        self.kvc, self.fovea_gain = kvc, fovea_gain
         q = spec["quant"]
         lin = lambda *names: PackedLin([P[n] for n in names], q[names[0]]["format"],
                                        R=4 if q[names[0]]["format"] == "q4_0" else 2)      # rows per warp (bench)
@@ -131,12 +137,16 @@ class PackedMercuriusEngine:
                 if self.kv == "foveakv":
                     from .foveakv_mla import FoveaCodec
                     k = self.kvc
-                    d["cod_c"] = FoveaCodec(r, k["head_dim"], k["block"], k["gain_bits"], k["shrink"], k["seed"], ("k", "v"))
-                    d["cod_r"] = FoveaCodec(nr * rd, k["head_dim"], k["block"], k["gain_bits"], k["shrink"], k["seed"], ("k",))
+                    d["cod_c"] = FoveaCodec(r, k["head_dim"], k["block"], k["gain_bits"], k["shrink"], k["seed"], ("k", "v"),
+                                            gain=fovea_gain)
+                    d["cod_r"] = FoveaCodec(nr * rd, k["head_dim"], k["block"], k["gain_bits"], k["shrink"], k["seed"], ("k",),
+                                            gain=fovea_gain)
+                    self.f_gbits = d["cod_c"].bits                                                  # gain code bits
                     u8 = lambda *sh: torch.zeros(*sh, device=DEV, dtype=torch.uint8)
+                    gw = lambda *sh: torch.zeros(*sh, device=DEV, dtype=d["cod_c"].gdtype)          # gain codes
                     nb, RW = -(-Tmax // k["block"]), 2 * k["block"] + maxM   # blocks (the last partial too); ring: the encoder's block span + M rows ahead
-                    d["f_cc"], d["f_gc"] = u8(Tmax, r // 2), u8(Tmax, r // k["head_dim"])          # codes, per token
-                    d["f_cr"], d["f_gr"] = u8(Tmax, nr * rd // 2), u8(Tmax)
+                    d["f_cc"], d["f_gc"] = u8(Tmax, r // 2), gw(Tmax, r // k["head_dim"])          # codes, per token
+                    d["f_cr"], d["f_gr"] = u8(Tmax, nr * rd // 2), gw(Tmax)
                     d["f_Mc"] = torch.zeros(nb, r, device=DEV, dtype=torch.float16)               # block means
                     d["f_Mr"] = torch.zeros(nb, nr * rd, device=DEV, dtype=torch.float16)
                     d["f_ir"] = torch.zeros(Tmax, G, device=DEV, dtype=torch.float16)
@@ -287,7 +297,7 @@ class PackedMercuriusEngine:
             k = self.kvc
             ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]],
                                [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]],
-                               self.posM, M, [k["window"], k["block"], k["gain_bits"]])
+                               self.posM, M, [k["window"], k["block"], self.f_gbits])
         if fv:                                         # every row at once (row i reads positions <= its own)
             self._fovea_attend(d, self.b_qr[:M], ql, self.b_qrr[:M], qlr, M, olat)
         else:
@@ -498,7 +508,7 @@ class PackedMercuriusEngine:
         t = [d["f_cc"], d["f_gc"], d["f_cr"], d["f_gr"], d["f_Mc"], d["f_Mr"], d["cod_c"].lo, d["cod_c"].span,
              d["cod_r"].lo, d["cod_r"].span, d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"]]
         ext().fovea_codes_attn(q_rope, q_lat, q_rr, q_lr, self.posM, M, self.nsf, d["D"] ** -0.5, t, self.f_shr,
-                               [k["sinks"], k["window"], k["block"], k["gain_bits"]], k["hot_frac"], self.f_R, self.f_sc,
+                               [k["sinks"], k["window"], k["block"], self.f_gbits], k["hot_frac"], self.f_R, self.f_sc,
                                self.f_lse, self.f_lp, self.f_thr, self.pm, self.pl, self.f_pax, self.f_par, olat)
 
     @torch.no_grad()
@@ -529,9 +539,9 @@ class PackedMercuriusEngine:
 
     @torch.no_grad()
     def calibrate_fovea(self):
-        """after the prompt (positions 0 .. P-1, attended exactly): calibrate every layer's gain range on the prompt,
-        move the sinks and the last RW prompt tokens to the exact ring, encode the prompt tokens the first decode
-        query reads quantized; later queries read codes."""
+        """after the prompt (positions 0 .. P-1, attended exactly): (fovea_gain "prefill" only) calibrate every layer's
+        gain range on the prompt; move the sinks and the last RW prompt tokens to the exact ring, encode the prompt
+        tokens the first decode query reads quantized; later queries read codes."""
         if self.kv != "foveakv":
             return
         P, k = int(self.pos), self.kvc

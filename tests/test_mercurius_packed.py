@@ -90,8 +90,9 @@ def test_mla_lat_attn(r):
 
 
 @cuda
+@pytest.mark.parametrize("gain", ["fixed", "prefill"])
 @pytest.mark.parametrize("r", [384, 640])
-def test_fovea_codes_attn(r):
+def test_fovea_codes_attn(r, gain):
     """FoveaKV attention reading the codes vs PyTorch on the same rules: tiers (sinks + window exact, top-k by the coarse
     log-probability max over heads at 4 bits, the rest at 2 bits) over vectors decoded from the same codes."""
     import math
@@ -103,12 +104,13 @@ def test_fovea_codes_attn(r):
     xc = (torch.randn(T, r, device=dev) * 2 + 0.3).to(torch.bfloat16)
     xr = (torch.randn(T, 64, device=dev) * 3).to(torch.bfloat16)
     ir = (torch.rand(T, G, device=dev) + 0.5).half()
-    cod_c = FoveaCodec(r, 128, blk, 8, True, 0, ("k", "v"))
-    cod_r = FoveaCodec(64, 128, blk, 8, True, 0, ("k",))
+    cod_c = FoveaCodec(r, 128, blk, 8, True, 0, ("k", "v"), gain=gain)
+    cod_r = FoveaCodec(64, 128, blk, 8, True, 0, ("k",), gain=gain)
     P = 300
     cod_c.calibrate(xc, P); cod_r.calibrate(xr, P)
     u8 = lambda *sh: torch.zeros(*sh, device=dev, dtype=torch.uint8)
-    cc, gc, cr, gr = u8(T, r // 2), u8(T, r // 128), u8(T, 32), u8(T)
+    gw = lambda *sh: torch.zeros(*sh, device=dev, dtype=cod_c.gdtype)
+    cc, gc, cr, gr = u8(T, r // 2), gw(T, r // 128), u8(T, 32), gw(T)
     Mc, Mr = torch.zeros(T // blk, r, device=dev).half(), torch.zeros(T // blk, 64, device=dev).half()
     s_all = torch.arange(0, T - window, device=dev)
     cod_c.encode_codes(lambda i: xc[i], s_all, cc, gc, Mc)
@@ -122,7 +124,7 @@ def test_fovea_codes_attn(r):
     def decode(codes, gains, M, lo, span, hd, Rm, lut, sh, idx_fn):
         idx = torch.stack([codes & 15, codes >> 4], -1).view(T, -1).long()
         lev = lut.to(dev, torch.float32)[idx_fn(idx)].view(T, -1, hd)
-        gq = torch.exp(lo + (gains.view(T, -1).float() + 0.5) / 256 * span) / math.sqrt(hd)
+        gq = torch.exp(lo + (gains.view(T, -1).float() + 0.5) / cod_c.n * span) / math.sqrt(hd)
         Mt = M.float()[torch.arange(T, device=dev) // blk].view(T, -1, hd)
         return (Mt + (gq.unsqueeze(-1) * lev * sh) @ Rm).view(T, -1)
     dc = lambda pl, role: decode(cc, gc, Mc, cod_c.lo, cod_c.span, 128, R, lut16 if pl == "f" else lut4,
@@ -144,10 +146,10 @@ def test_fovea_codes_attn(r):
     tens = [cc, gc, cr, gr, Mc, Mr, cod_c.lo, cod_c.span, cod_r.lo, cod_r.span, xc[:sinks].contiguous(),
             xr[:sinks].contiguous(), xc, xr, ir]                  # ring = the whole sequence (valid for every row)
     ext().fovea_codes_attn(qrM, qlM, q_rrM, q_lrM, torch.tensor(ts, device=dev), M, NS, 0.0625, tens, shr,
-                           [sinks, window, blk, 8], hot, R, sc, lse, lp, thr, pm, pl_, pax, par, outM)
+                           [sinks, window, blk, cod_c.bits], hot, R, sc, lse, lp, thr, pm, pl_, pax, par, outM)
     one = torch.empty(1, H, r, device=dev)
     ext().fovea_codes_attn(qrM[1:2].contiguous(), qlM[1:2].contiguous(), q_rrM[1:2].contiguous(), q_lrM[1:2].contiguous(),
-                           torch.tensor(ts[1:2], device=dev), 1, NS, 0.0625, tens, shr, [sinks, window, blk, 8], hot, R,
+                           torch.tensor(ts[1:2], device=dev), 1, NS, 0.0625, tens, shr, [sinks, window, blk, cod_c.bits], hot, R,
                            z(H * T), z(H), z(T), z(1), z(NS * H), z(NS * H), z(NS * H * r), z(NS * H * r), one)
     assert torch.equal(one[0], outM[1])
     for mi, t in enumerate(ts):
@@ -357,7 +359,8 @@ def test_mla_prep_out(r):
 
 
 @cuda
-def test_fovea_encode():
+@pytest.mark.parametrize("gain", ["fixed", "prefill"])
+def test_fovea_encode(gain):
     """the fused decode-time encoder reproduces FoveaCodec.encode_codes (codes, gains, block means)."""
     from hgrt.foveakv_mla import FoveaCodec, nested_codebook, rht
     from hgrt.packed_kernels import ext
@@ -366,16 +369,17 @@ def test_fovea_encode():
     RW = 2 * blk + 4
     xc = (torch.randn(T, r, device=dev) * 2 + 0.3).to(torch.bfloat16)
     xr = (torch.randn(T, 64, device=dev) * 3).to(torch.bfloat16)
-    cod_c = FoveaCodec(r, 128, blk, 8, True, 0, ("k", "v"))
-    cod_r = FoveaCodec(64, 128, blk, 8, True, 0, ("k",))
+    cod_c = FoveaCodec(r, 128, blk, 8, True, 0, ("k", "v"), gain=gain)
+    cod_r = FoveaCodec(64, 128, blk, 8, True, 0, ("k",), gain=gain)
     cod_c.calibrate(xc, 300); cod_r.calibrate(xr, 300)
     bnd16, lut16, lut4, *_ = nested_codebook()
     ext().fovea_set_luts(lut16.to(dev, torch.float32), lut4.to(dev, torch.float32), bnd16.to(dev, torch.float32))
     R, R64 = rht(128, 0).to(dev).float().contiguous(), rht(64, 0).to(dev).float().contiguous()
     u8 = lambda *sh: torch.zeros(*sh, device=dev, dtype=torch.uint8)
     hm = lambda *sh: torch.zeros(*sh, device=dev, dtype=torch.float16)
-    ref = [u8(T, r // 2), u8(T, r // 128), hm(T // blk, r), u8(T, 32), u8(T), hm(T // blk, 64)]
-    got = [u8(T, r // 2), u8(T, r // 128), hm(T // blk, r), u8(T, 32), u8(T), hm(T // blk, 64)]
+    gw = lambda *sh: torch.zeros(*sh, device=dev, dtype=cod_c.gdtype)
+    ref = [u8(T, r // 2), gw(T, r // 128), hm(T // blk, r), u8(T, 32), gw(T), hm(T // blk, 64)]
+    got = [u8(T, r // 2), gw(T, r // 128), hm(T // blk, r), u8(T, 32), gw(T), hm(T // blk, 64)]
     ring_c = torch.zeros(RW, r, device=dev, dtype=torch.bfloat16)
     ring_r = torch.zeros(RW, 64, device=dev, dtype=torch.bfloat16)
     for p0 in range(window, T - 4, 4):                       # 4 rows per launch, the ring holds up to p0 + 3
@@ -383,7 +387,7 @@ def test_fovea_encode():
         ring_c[idx % RW], ring_r[idx % RW] = xc[idx], xr[idx]
         pos = torch.arange(p0, p0 + 4, device=dev)
         ext().fovea_encode([ring_c, R, cod_c.lo, cod_c.span, got[0], got[1], got[2]],
-                           [ring_r, R64, cod_r.lo, cod_r.span, got[3], got[4], got[5]], pos, 4, [window, blk, 8])
+                           [ring_r, R64, cod_r.lo, cod_r.span, got[3], got[4], got[5]], pos, 4, [window, blk, cod_c.bits])
     s = torch.arange(0, T - 4 - window, device=dev)
     cod_c.encode_codes(lambda i: xc[i], s, ref[0], ref[1], ref[2])
     cod_r.encode_codes(lambda i: xr[i], s, ref[3], ref[4], ref[5])
@@ -393,6 +397,41 @@ def test_fovea_encode():
     nb = n // blk
     for a, b in ((got[2], ref[2]), (got[5], ref[5])):
         assert ((a[:nb].float() - b[:nb].float()).abs() <= 1e-3 * b[:nb].float().abs() + 1e-4).all()
+
+
+def test_fovea_fixed_gain_grid():
+    """the default gain is the fixed 10-bit log grid of Mercurius-Pipeline (qat.kv.gain = "fixed": code
+    clamp(floor((log g + 8) * 64), 0, 1023), gain exp(-8 + (code + 0.5) / 64)), stored in 16 bits; nothing is fitted
+    (calibrate() leaves it unchanged) and norms far outside the prompt's range keep their own code."""
+    import math
+    from hgrt.foveakv_mla import FoveaCodec
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(3)
+    T, C, blk = 512, 256, 128
+    x = torch.randn(T, C, device=dev)
+    x[256:] *= 50                                              # later tokens far louder than the "prompt"
+    cod = FoveaCodec(C, 128, blk, 8, True, 0, ("k",), dev=dev)
+    assert cod.gain == "fixed" and cod.bits == 10 and cod.gdtype == torch.int16
+    lo, span = cod.lo.clone(), cod.span.clone()
+    cod.calibrate(x, 128)
+    assert torch.equal(cod.lo, lo) and torch.equal(cod.span, span)
+    s = torch.arange(0, T - blk, device=dev)
+    codes, gains = torch.zeros(T, C // 2, dtype=torch.uint8, device=dev), torch.zeros(T, 2, dtype=torch.int16, device=dev)
+    means = torch.zeros(T // blk, C, dtype=torch.float16, device=dev)
+    cod.encode_codes(lambda i: x[i], s, codes, gains, means)
+    M = means.float()[s // blk].view(-1, 2, 128)
+    g = ((x[s].view(-1, 2, 128) - M) @ cod.R.T).norm(dim=-1)
+    ref = torch.floor((torch.log(g.clamp_min(1e-30)) + 8) * 64).clamp(0, 1023)
+    c = gains[s].float()                                       # (norms recomputed here: rounding may flip a floor)
+    assert (c - ref).abs().max().item() <= 1 and (c != ref).float().mean().item() < 1e-3
+    assert int(gains[256:T - blk].min()) > int(gains[:128].max())
+    gq = torch.exp(cod.lo + (c + 0.5) / cod.n * cod.span)       # the kernels' decode (fv_gain)
+    assert torch.equal(gq, torch.exp(-8 + (c + 0.5) / 64))
+    assert ((gq - g).abs() / g).max().item() <= math.exp(1 / 64) - 1                # within one 1/64-nat step
+    old = FoveaCodec(C, 128, blk, 8, True, 0, ("k",), dev=dev, gain="prefill")
+    assert old.bits == 8 and old.gdtype == torch.uint8
+    with pytest.raises(ValueError):
+        FoveaCodec(C, 128, blk, 8, True, 0, ("k",), dev=dev, gain="fp16")
 
 
 @cuda
