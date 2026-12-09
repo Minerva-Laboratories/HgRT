@@ -85,14 +85,19 @@ length, are on the [Mercurius-0.5 results page](https://github.com/Minerva-Labor
 | KV cache | plain | MTP k=2 | MTP auto | speed-up (auto) | MLA cache at 32K | top-1 vs pipeline reference |
 |---|---:|---:|---:|---:|---:|---:|
 | exact | 22.2 | 10.6 | **8.8** | 2.53x | 292 MiB | 220/220 (KL 2.8e-4) |
-| FoveaKV (as trained) | 23.2 | 12.0 | **9.7** | 2.38x | **80 MiB** | 216/220 (KL 2.6e-3) |
+| FoveaKV (as trained) | 23.2 | 12.0 | **9.7** | 2.38x | **82 MiB** | 216/220 (KL 2.6e-3) |
 
 `k="auto"` (the default since 0.3.0) picks the number of drafts per block, 0 to 7. Over 12 prompts (JSON, chat, code,
 math, 2K-32K documents) it was 1.2x faster than k = 2 and 1.1x faster than the best fixed k for each prompt; JSON output
 gets up to 1.9x. The batched prefill takes 0.6-0.7 s for a 512-token prompt (a 420-token prompt token by token: 9.3 s),
 7.6 s at 8K, 17 s at 16K and 43 s at 32K, and a 280-token prompt reaches its first token in 0.28 s. At 32K, FoveaKV
-decodes at 32.5 ms per token (22.1 with `k="auto"`), against 34.0 (23.3) for the exact cache, with 3.7x less cache
+decodes at 32.5 ms per token (22.1 with `k="auto"`), against 34.0 (23.3) for the exact cache, with 3.6x less cache
 memory.
+
+Since 0.3.1 the FoveaKV cache stores its gains on a fixed 10-bit log grid (nothing is fitted on the prompt). The
+decode times and top-1 counts above were measured with the 0.3.0 codec (an 8-bit gain range fitted on the prompt);
+against it, the fixed grid gave −0.0001 ± 0.0003 nats on PG-19 at 32K (5 books, 30,720 decode-scored tokens each),
+32.0 vs 31.8 ms per token at 32K, token-identical greedy outputs, and a 1.6 % larger cache (80.6 → 81.9 MiB).
 
 ### Mercurius-1-4B decode: plain vs MTP
 

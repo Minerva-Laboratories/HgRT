@@ -94,11 +94,13 @@ This is the MLA KV cache over the 8 MLA layers. GDN-2 state is constant: 24 laye
 |---:|---:|---:|---:|
 | 8K | 75 MiB | 22 MiB | 3.4x |
 | 16K | 148 MiB | 42 MiB | 3.5x |
-| 32K | 292 MiB | 80 MiB | 3.7x |
+| 32K | 292 MiB | 82 MiB | 3.6x |
+
+The 8K and 16K FoveaKV figures were measured with the 0.3.0 codec (8-bit gains); the 10-bit gains of 0.3.1 add 1.6 % (32K: 80.6 → 81.9 MiB).
 
 Per token and layer, FoveaKV stores:
 - 4-bit codes of the rotated latent and of k_rope;
-- an 8-bit gain per 128-channel head;
+- a 10-bit gain per 128-channel head (fixed log grid, stored in 16 bits; 8 bits fitted on the prompt before 0.3.1);
 - fp16 1/rms per KV group;
 - fp16 block means per 128 tokens.
 
