@@ -44,13 +44,49 @@ ring before the chunk's first layer write); the boundary encodes up to `P - 128`
 continues with its own rule. No exact prompt cache is allocated; the ring grows to `max(2 * 128 + maxM, 1024 + 128)`
 rows so a chunk's writes never overwrite an unencoded token or the 128-token tail.
 
-Per chunk and MLA layer the rows are processed in row blocks of R rows (R * 16 * nc_s fp32 logits within a fixed
-scratch budget, as the native path's 256 MiB): the coded prefix is decoded per 4096-token tile into fp32 (coarse
-and fine planes, unrotated `M + (g lev s) @ R`) and multiplied by all R x 16 queries with fp32 GEMMs (no TF32);
-selection by `topk` per row (ties at the threshold included, as the decode kernel's `lp >= thr`); values as GEMMs
-per tile; the exact part from the ring gathered once per row block.
+Per chunk and MLA layer the rows are processed in row blocks of R rows (R x 16 x nc_s fp32 logits within
+`PF_BUDGET` = 64 MiB) by `_pf_fovea_attn` with fp32 GEMMs (PyTorch matmul, TF32 off as by default):
 
-## Ties
+- coded logits in the decode kernel's form, `q . M_b + s (R q) . (g lev)`: the queries are rotated once per chunk,
+  the codes are expanded to `g lev` per `PF_TILE` (4096) tokens (`_pf_fovea_levels`; the coarse plane once per chunk
+  when it fits the budget), `q . M_b` is one GEMM against the block means;
+- normaliser over everything the row reads (coarse coded + exact), selection `topk` per row of
+  `max_h (logit - lse)`, `k = min(nc, ceil(0.1 (t + 1)))`, ties at the threshold included (as `fovea_select_k`);
+- fine logits only for the row block's union of hot tokens (per tile), the mixed normaliser from the first pass
+  (hot tokens' coarse mass replaced by their fine mass), weights in place;
+- values in the rotated domain: per block mass x `M_b` (one GEMM), coarse / fine `g lev` GEMMs with value shrinkage,
+  one rotation back per row; exact part `[nc_s, t]` from the ring.
 
-HgRT's decode selects `lp >= thr` (ties at the k-th value included), as Mercurius-Pipeline `FoveaKV.tier_mask`; the
-llama.cpp runtime takes exactly k with ascending-position ties. Ties at fp32 are rare; kept as HgRT's.
+Blocks retire at a chunk start with the decode encoder (`_pf_fovea_retire`, `fovea_encode` reading the ring); the
+boundary (`calibrate_fovea` -> `_pf_fovea_boundary`) encodes up to `P - 128`. `prefill(..., on_chunk=)` exposes
+each chunk's final hidden rows for evaluation.
+
+## Differences to the llama.cpp v3 implementation (same rules, kept as HgRT's)
+
+- Hot count: HgRT computes `ceil(hot_frac (t + 1))` in fp64 (decode kernel and Mercurius-Pipeline `FoveaKV`);
+  llama.cpp uses an F32 product. They differ only where the F32 product rounds across an integer.
+- Ties at the k-th ranking key: HgRT (and Mercurius-Pipeline) refine every token with key >= the k-th key; llama.cpp
+  takes exactly k with ascending-position ties.
+- Ring: max(2 x 128 + maxM, 1024 + 128) = 1152 rows (llama.cpp: 2048 slots).
+- The compressed-prefill rows read the codes in the decode kernel's rotated form but through PyTorch GEMMs (not
+  `fovea_codes_attn`); parity with the decode kernel is tested on rows whose decode read equals the chunk read.
+
+## Encoder on real activations
+
+The llama.cpp port found a fast-math gain-code error on real activations. HgRT's CUDA encoder (`fovea_encode_k`)
+already uses round-to-nearest intrinsics (`__fdiv_rn`, `__fsqrt_rn`, `__fmul_rn`) and a double `log`.
+`experiments/mercurius05/encode_check.py` (8,192 fw tokens, all 8 MLA layers, both families) found the CUDA encoder
+equal to the PyTorch fp32 encoder (`FoveaCodec.encode_codes`, the exact-prefill boundary) in every gain code and block
+mean, with one differing 4-bit index (layer 11) in 8 x 8,192 x 704 values; both differ from an fp64 encoder on 0-3
+tokens per layer and family (one gain step, or one index), the fp32 rounding of values at a code boundary.
+
+## Tests (tests/test_foveakv_read.py)
+
+| test | checks |
+|---|---|
+| `test_exact_from_rule` | the block-retired rule: 128..255 exact tokens, only the current block at a block's last token |
+| `test_decode_read_rules[r, read]` | decode kernel vs fp64 oracle for 0.3.1 (4 sinks, sliding, fp16 1/rms) and designed (0 sinks, block-retired, fp16 / fp32 1/rms) at block-boundary rows: hot sets (one near-tie allowed), outputs < 2e-4 |
+| `test_mla_prep_ring_ir_dtype[dtype]` | ring-mode cache write: fp32 1/rms = Mercurius-Pipeline's rsqrt formula (INV_RMS_FP16 False), fp16 = its fp16 rounding (True) |
+| `test_compressed_prefill_chunk[r, hot, dtype]` | chunk rows vs fp64 oracle with the chunk's retired prefix (tiles and row blocks forced small); rows c0..c0+126 vs the decode kernel; first chunk = exact causal attention |
+| `test_parity_with_mercurius_pipeline[hot, dtype]` | decode rows and chunk rows vs Mercurius-Pipeline `mla_reference` (sinks 0, rule runtime, every page kept; hot 0 and 1, where its refined count equals HgRT's) |
+| `test_engine_reads_graph_and_lossless` | checkpoint: every read x 1/rms storage, 2,600-token prompt: graph == eager, MTP k = 1, 3 lossless, no exact prompt cache with the compressed prefill |
