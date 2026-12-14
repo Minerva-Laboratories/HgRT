@@ -190,3 +190,29 @@ layers, measured before the contiguous per-tile logits change): of 4.7 s, fp32 S
 the logits ~1.9 s, the rest of the model ~0.8 s. Not yet done: fused kernels for the logits epilogue (q . M_b add,
 1 / rms scale, max / exp-sum, block sums, hot replacement), which are memory-bound passes in separate PyTorch kernels
 now; TF32 / bf16 GEMMs (they change the selection; would need their own reference, as in the llama.cpp port).
+
+## Status 2026-12-14
+
+**Fused kernels (committed, tests pass: 66).** `pf_epi` (q . M_b add, scale / rms, per-row tile max and exp-sum),
+`pf_lp` (ranking key), `pf_weights` (cold weights in place, hot zeroed, block sums including the fine weights) replace the
+PyTorch elementwise passes of `_pf_fovea_attn`; `HGRT_PF_FUSED=0` keeps the PyTorch path, and the test checks the two
+agree (rel. 1e-5) besides the fp64 oracle. Synthetic layer (c0 = 15360, 1024 rows, r 640): 659 -> 523 ms, working
+memory 550 -> 349 MiB. fw 16K window 0: compressed prefill 42.1 -> 36.4 s (exact 16.8 s), continuation ΔNLL +0.0013,
+KL 0.00099 (same order as before; a single window).
+
+**128K out of memory: what holds the memory** (`mem_probe.py`, Tmax 131,168, device 5,773 MiB, 5,668 free at start):
+weights and per-layer buffers 3,325 MiB (Q4 weights; GDN-2 verification slots 384 MiB of it), tied head 341, MTP head
+578 (its exact KV cache 512), FoveaKV store 325, engine decode buffers 137 (scores buffer 64): 4,707 MiB after load,
+graphs +~90 MiB reserved; the prefill buffers then took ~300 MiB and chunk 1 failed (free 330 MiB at chunk 0).
+
+**Behaviour-neutral fix (committed):** the GDN-2 verification slots of all layers are one allocation (pure scratch of a
+speculative block) and the prefill buffers are carved from it between `prefill()` and `free_prefill()` (dropped
+automatically before any speculative block or capture). Effect: allocated 4,776 MiB during the 128K compressed prefill,
+peak 5,130 MiB, 136 MiB free; it got past chunk 108 of 128 (about 48 s per chunk at that length) when this session
+ended. 16K: GPU peak during the prompt 4.72 -> 4.51 GiB (compressed), 4.55 -> 4.33 GiB (exact).
+
+**Next steps.** (1) Read `logs/read-prefill/mem128_b.jsonl` (run still going at hand-off): if it finished, record
+the 128K prefill time, decode ms/token, VRAM, host and total; if it ran out at the boundary or in decode, the remaining
+behaviour-neutral options are allocating the MTP KV cache (512 MiB) only when MTP is used and sizing it by prompt +
+requested tokens, and freeing the CUDA-graph pools of the prompt-mode graphs before decode. (2) Re-run `bench.py` at
+16K / 32K / 64K / 128K and the 16K / 32K quality A/B with the fused kernels. (3) Update the tables above.

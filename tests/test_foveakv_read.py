@@ -189,6 +189,7 @@ def _fake_engine(c, hot):
     e = PackedMercuriusEngine.__new__(PackedMercuriusEngine)
     e.kvc = {"block": BLK, "window": 128, "hot_frac": hot}
     e.f_shr, e.f_lut, e.f_R, e.f_R64 = c.shr, (c.lut16, c.lut4), c.R, c.R64
+    e._E = torch.zeros(0, device=DEV)
     d = {"Hh": H, "G": G, "r": c.r, "D": 256, "f_ring_c": c.xc, "f_ring_r": c.xr, "f_ir": c.ir, "f_cc": c.cc,
          "f_gc": c.gc, "f_cr": c.cr, "f_gr": c.gr, "f_Mc": c.Mc, "f_Mr": c.Mr, "cod_c": c.cod_c, "cod_r": c.cod_r}
     return e, d
@@ -221,6 +222,10 @@ def test_compressed_prefill_chunk(r, hot, irdt, monkeypatch):
     out, _ = c.kernel(qr[rows], ql[rows], [c0 + i for i in rows], 0, 1, hot, scale)
     for j, i in enumerate(rows):
         assert ((out[j] - olat[i]).abs().max() / olat[i].abs().max()).item() < 2e-4, i
+    monkeypatch.setattr(mp, "PF_FUSED", not mp.PF_FUSED)                 # the other path (fused CUDA / PyTorch)
+    olat2 = torch.empty(M, H, r, device=DEV)
+    e._pf_fovea_attn(d, qr, ql, M, c0, olat2)
+    assert ((olat2 - olat).norm(dim=-1) / olat.norm(dim=-1)).max().item() < 1e-5
     o0 = torch.empty(64, H, r, device=DEV)                               # first chunk: exact attention, causal
     e._pf_fovea_attn(d, qr[:64], ql[:64], 64, 0, o0)
     for i in (0, 5, 63):

@@ -49,6 +49,8 @@ ACH = 32                       # tokens per attention chunk (csrc/packed_ops.cu)
 NS = 64                        # split blocks per row of the decode attentions (fixed: rows identical for any M)
 PF_CHUNK = 1024                # compressed prefill: chunk S (llama.cpp profile v3 prefill_chunk); blocks retire at chunk starts
 PF_BUDGET = 64 << 20           # compressed prefill: bytes of fp32 logits per row block (R rows x 16 heads x coded tokens)
+PF_FUSED = os.environ.get("HGRT_PF_FUSED", "1") != "0"   # compressed prefill: fused CUDA passes over the logits
+                               # (csrc pf_epi / pf_lp / pf_weights); "0": the PyTorch reference path
 PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
 FOVEA_PREFILLS = ("compressed", "exact")
@@ -234,12 +236,19 @@ class PackedMercuriusEngine:
                 d["conv"] = z(d["qkv"].N, d["conv_w"].shape[1], dt=BF16)
                 d["S"] = z(d["Hh"], d["Dk"], d["Dv"])
                 d["conv_slots"] = z(M, d["qkv"].N, d["conv_w"].shape[1], dt=BF16)
-                d["S_slots"] = z(M, d["Hh"], d["Dk"], d["Dv"])
                 d["b_qkv"], d["b_gates"] = z(M, d["qkv"].N, dt=BF16), z(M, d["gates"].N, dt=BF16)
                 d["b_z"], d["b_o"] = z(M, d["z"].N, dt=BF16), z(M, d["Hh"] * d["Dv"], dt=BF16)
             else:
                 d["b_qdk"] = z(M, d["qdk"].N, dt=BF16)
                 d["b_o"] = z(M, d["Hh"] * d["D"], dt=BF16)
+        # the GDN-2 verification slots of every layer in one allocation: pure scratch of a speculative block (row i writes
+        # slot i before row i + 1 reads it), so the prefill borrows it for its buffers (_pf_alloc)
+        gd = [d for d in self.layers if d["kind"] == "gdn2"]
+        ns = M * gd[0]["Hh"] * gd[0]["Dk"] * gd[0]["Dv"]
+        assert all(d["Hh"] * d["Dk"] * d["Dv"] * M == ns for d in gd)
+        self.slot_arena = z(len(gd) * ns)
+        for i, d in enumerate(gd):
+            d["S_slots"] = self.slot_arena[i * ns:(i + 1) * ns].view(M, d["Hh"], d["Dk"], d["Dv"])
         self.b_h = z(M, self.H, dt=BF16)
         self.b_x = z(M, self.H, dt=BF16)
         FFmax = max(d["gu"].N for d in self.layers)
@@ -461,7 +470,18 @@ class PackedMercuriusEngine:
         if getattr(self, "pf", None) is not None and self.pf["C"] >= C:
             return
         self.pf = None
-        z = lambda *s, dt=BF16: torch.zeros(*s, dtype=dt, device=DEV)
+        arena, off = self.slot_arena, [0]
+
+        def z(*s, dt=BF16):
+            """a zeroed buffer carved from the GDN-2 verification slots (idle during a prefill), else a new one"""
+            n = math.prod(s)
+            nf = -(-n * torch.empty(0, dtype=dt).element_size() // 4)
+            nf = -(-nf // 64) * 64                                            # 256-byte aligned
+            if off[0] + nf > arena.numel():
+                return torch.zeros(*s, dtype=dt, device=DEV)
+            v = arena[off[0]:off[0] + nf].view(dt)[:n].view(*s)
+            off[0] += nf
+            return v.zero_()
         mla = [d for d in self.layers if d["kind"] == "mla"]
         gdn = [d for d in self.layers if d["kind"] == "gdn2"]
         rmax = max(d["r"] for d in mla)
@@ -469,7 +489,7 @@ class PackedMercuriusEngine:
         no = max([d["Hh"] * d["Dv"] for d in gdn] + [d["Hh"] * d["D"] for d in mla])
         F2 = max(d["gu"].N for d in self.layers) // 2
         gw = max(ext().gdn2_prefill_work(C, d["Hh"]) for d in gdn)  # chunked GDN-2 scan scratch (fp32)
-        self.pf = {"C": C, "gw": torch.empty(gw, dtype=torch.float32, device=DEV), "toks": z(C, dt=torch.long), "pos": z(C, dt=torch.long), "h": z(C, self.H), "x": z(C, self.H),
+        self.pf = {"C": C, "arena": True, "gw": z(gw, dt=torch.float32), "toks": z(C, dt=torch.long), "pos": z(C, dt=torch.long), "h": z(C, self.H), "x": z(C, self.H),
                    "hn": z(C, self.H), "y1": z(C * n1), "g": z(C * max(d["gates"].N for d in gdn)),
                    "z": z(C * max(d["z"].N for d in gdn)), "o": z(C * no), "gu": z(C * 2 * F2), "act": z(C * F2),
                    "qr": z(C, 16, 64, dt=torch.float32), "ql": z(C * 16 * rmax, dt=torch.float32),
@@ -654,24 +674,39 @@ class PackedMercuriusEngine:
             Qr = Qrot[m0:m0 + Rb].reshape(Rb * Hh, -1)
             QM = Qb @ Mcat.t()                                                        # (Rb Hh, nb): q . M_b
             Qc = Qr * shc
-            Ls = []                                                                   # coarse logits per tile (Rb, Hh, n)
+            Ls, stats = [], []                                                        # coarse logits per tile (Rb, Hh, n)
             for i, (t0, t1) in enumerate(tiles):
-                Lt = Qc @ lev_c(i).t()
-                Lt.view(Rb * Hh, -1, blk).add_(QM[:, t0 // blk:t1 // blk, None])
-                Ls.append(Lt.view(Rb, Hh, -1).mul_(irc[:, t0:t1]))
+                Lt = Qc @ lev_c(i).t()                                                # (Rb Hh, n)
+                if PF_FUSED:                                                          # + q.M_b, x scale / rms; tile max, sum exp
+                    mt, st = torch.empty(Rb * Hh, device=DEV), torch.empty(Rb * Hh, device=DEV)
+                    ext().pf_epi(Lt, QM, t0 // blk, irc, t0, Hh, mt, st)
+                    stats.append((mt.view(Rb, Hh), st.view(Rb, Hh)))
+                else:
+                    Lt.view(Rb * Hh, -1, blk).add_(QM[:, t0 // blk:t1 // blk, None])
+                    Lt = Lt.view(Rb, Hh, -1).mul_(irc[:, t0:t1])
+                Ls.append(Lt.view(Rb, Hh, -1))
             del Qc
             # normaliser of the ranking: coarse coded + exact (decode's fovea_lse_k)
             mx = Le.amax(-1)
-            for Lt in Ls:
-                mx = torch.maximum(mx, Lt.amax(-1))                                   # (Rb, Hh)
+            for j, Lt in enumerate(Ls):
+                mx = torch.maximum(mx, stats[j][0] if PF_FUSED else Lt.amax(-1))     # (Rb, Hh)
             se_x = torch.exp(Le - mx[..., None]).sum(-1)                              # exact mass
-            se_c = sum(torch.exp(Lt - mx[..., None]).sum(-1) for Lt in Ls)            # coded mass
+            if PF_FUSED:
+                se_c = sum(st * torch.exp(mt - mx) for mt, st in stats)               # coded mass
+            else:
+                se_c = sum(torch.exp(Lt - mx[..., None]).sum(-1) for Lt in Ls)
             lse = mx + torch.log(se_x + se_c)
             kk = torch.minimum(torch.ceil(hot * (rows.double() + 1)).long(), torch.tensor(nc, device=DEV))   # (Rb,)
             kmax = int(kk.max())
             hots = None
             if kmax > 0:
-                lp = torch.cat([(Lt - lse[..., None]).amax(1) for Lt in Ls], -1)      # (Rb, nc)
+                if PF_FUSED:
+                    lp = torch.empty(Rb, nc, device=DEV)                              # (Rb, nc)
+                    lsec = lse.contiguous()
+                    for (t0, t1), Lt in zip(tiles, Ls):
+                        ext().pf_lp(Lt.view(Rb * Hh, -1), lsec, Hh, lp, t0)
+                else:
+                    lp = torch.cat([(Lt - lse[..., None]).amax(1) for Lt in Ls], -1)  # (Rb, nc)
                 thr = lp.topk(kmax, -1).values.gather(1, (kk - 1).clamp_min(0)[:, None])
                 above = lp > thr                                                      # exactly k, ties by position
                 tie = lp == thr
@@ -706,9 +741,25 @@ class PackedMercuriusEngine:
             o = torch.exp(Le - lse).view(Rb * Hh, -1) @ Ce                            # exact part
             orot = torch.zeros(Rb * Hh, r, device=DEV)                                # coded values, rotated domain
             Pb = torch.empty(Rb * Hh, nb, device=DEV)                                 # coded mass per block (x M_b)
+            lsef = lse.reshape(-1).contiguous()
             for i, (t0, t1) in enumerate(tiles):
-                Pt = Ls[i].sub_(lse).exp_()                                           # weights in place (coarse logits)
                 f = hots[1][i] if hots is not None else None
+                if PF_FUSED:                                                          # cold weights in place, hot = 0;
+                    Lt = Ls[i].view(Rb * Hh, -1)                                      # block sums with the fine weights
+                    if f is not None:
+                        U, hU, LfU, AfU = f
+                        PU = torch.exp(LfU - lse) * hU
+                        F = torch.empty_like(Ls[i])
+                        F[:, :, U] = PU
+                        ext().pf_weights(Lt, lsef, Hh, hots[0], t0, F.view(Rb * Hh, -1), Pb, t0 // blk)
+                        orot += (PU.view(Rb * Hh, -1) @ AfU[:, 64:]) * (sfv / scv)
+                        del F, PU
+                    else:
+                        ext().pf_weights(Lt, lsef, Hh, self._E.bool(), t0, self._E, Pb, t0 // blk)
+                    orot += Lt @ lev_c(i)[:, 64:]
+                    Ls[i] = None
+                    continue
+                Pt = Ls[i].sub_(lse).exp_()                                           # weights in place (coarse logits)
                 if f is not None:                                                     # hot tokens: fine weights
                     U, hU, LfU, AfU = f
                     PU = torch.exp(LfU - lse) * hU
@@ -832,7 +883,14 @@ class PackedMercuriusEngine:
                     d["cod_r"].encode_codes(lambda i, x=d["kr"]: x[i], s, d["f_cr"], d["f_gr"], d["f_Mr"])
         self.fovea_on = True
 
+    def _drop_arena_prefill(self):
+        """a speculative block writes the GDN-2 slots, which hold the prefill buffers between prefill() and
+        free_prefill(): those buffers are dropped (pure scratch; the next prefill allocates them again)."""
+        if getattr(self, "pf", None) is not None and self.pf.get("arena"):
+            self.pf = None
+
     def _graph(self, M, slots):
+        self._drop_arena_prefill()
         key = (M, slots, self.fovea_on)
         if key not in self.graphs:
             snap = self._snapshot()
@@ -881,6 +939,8 @@ class PackedMercuriusEngine:
     @torch.no_grad()
     def _run(self, toks, use_graph=True, slots=False):
         M = len(toks)
+        if slots:
+            self._drop_arena_prefill()
         self.toks[:M].copy_(torch.tensor(toks, device=DEV))
         self.posM[:M].copy_(self.pos + torch.arange(M, device=DEV))
         if use_graph and (M, slots, self.fovea_on) in self.graphs:
@@ -1064,6 +1124,7 @@ class PackedMercuriusEngine:
     def calibrate_spec(self, kmax, reps=5):
         """verification cost V(M, T) = A_M + B_M T for M = 1 .. kmax + 1 rows, from the captured decode graphs replayed
         at a short and a long context (the state is reset afterwards)."""
+        self._drop_arena_prefill()
         saved = self.fovea_on
         self.fovea_on = self.kv == "foveakv"
         Ts = (64, self.Tmax - self.maxM - 8)

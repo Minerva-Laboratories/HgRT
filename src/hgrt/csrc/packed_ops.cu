@@ -2201,6 +2201,92 @@ void dequant_bf16(torch::Tensor codes, torch::Tensor scales, int64_t fmt, torch:
       reinterpret_cast<const half*>(scales.data_ptr()), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), n, K);
 }
 
+// ---- compressed prefill (FoveaKV designed read, mercurius_packed._pf_fovea_attn): fused passes over a row block's
+// coded-logit tile L (R x H rows of n tokens, n a multiple of 128; the tile starts at token t0 = 128 b0 of the prefix).
+// Each replaces several PyTorch elementwise passes; the arithmetic per element is the PyTorch path's (sums in another order).
+__device__ __forceinline__ float pf_block_reduce(float v, bool is_max, float* red) {
+  v = is_max ? warp_max_f(v) : warp_sum(v);
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+  __syncthreads();
+  if (lane == 0) red[w] = v;
+  __syncthreads();
+  float r = is_max ? -INFINITY : 0.f;
+  for (int j = 0; j < nw; j++) r = is_max ? fmaxf(r, red[j]) : r + red[j];
+  return r;
+}
+
+// L = (L + q.M_b) * scale / rms (in place); per row-head the tile's max and sum exp(L - max)
+__global__ void pf_epi_k(float* __restrict__ L, int n, const float* __restrict__ QM, int ldqm, int b0,
+                         const float* __restrict__ irc, int ldirc, int t0, int H, float* __restrict__ mt, float* __restrict__ st) {
+  __shared__ float red[32];
+  const int rh = blockIdx.x, h = rh % H;
+  float* row = L + (size_t)rh * n;
+  const float* qm = QM + (size_t)rh * ldqm + b0;
+  const float* ir = irc + (size_t)h * ldirc + t0;
+  float mx = -INFINITY;
+  for (int t = threadIdx.x; t < n; t += blockDim.x) {
+    const float v = __fmul_rn(__fadd_rn(row[t], qm[t >> 7]), ir[t]);
+    row[t] = v;
+    mx = fmaxf(mx, v);
+  }
+  const float M = pf_block_reduce(mx, true, red);
+  float s = 0.f;
+  for (int t = threadIdx.x; t < n; t += blockDim.x) s += __expf(row[t] - M);
+  s = pf_block_reduce(s, false, red);
+  if (threadIdx.x == 0) { mt[rh] = M; st[rh] = s; }
+}
+
+// lp[r, t0 + t] = max_h (L[r, h, t] - lse[r, h])  (the ranking key of the hot selection)
+__global__ void pf_lp_k(const float* __restrict__ L, int n, const float* __restrict__ lse, int H, float* __restrict__ lp,
+                        long ldlp, int t0) {
+  const int r = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n) return;
+  float v = -INFINITY;
+  for (int h = 0; h < H; h++) v = fmaxf(v, L[((size_t)r * H + h) * n + t] - lse[r * H + h]);
+  lp[(size_t)r * ldlp + t0 + t] = v;
+}
+
+// weights: L <- exp(L - lse) for cold tokens, 0 for hot ones (in place: the coarse value GEMM's operand); Pb[rh, b0 + b] =
+// the 128-token block's total weight (cold from L, hot from F = their fine weights), for the block-mean term
+__global__ void pf_weights_k(float* __restrict__ L, int n, const float* __restrict__ lse, int H, const bool* __restrict__ hot,
+                             long ldhot, int t0, const float* __restrict__ F, float* __restrict__ Pb, int ldpb, int b0) {
+  __shared__ float red[32];
+  const int rh = blockIdx.y, r = rh / H, t = blockIdx.x * 128 + threadIdx.x;
+  const size_t i = (size_t)rh * n + t;
+  const float p = __expf(L[i] - lse[rh]);
+  const bool hh = hot != nullptr && hot[(size_t)r * ldhot + t0 + t];
+  L[i] = hh ? 0.f : p;
+  const float w = pf_block_reduce(hh ? F[i] : p, false, red);
+  if (threadIdx.x == 0) Pb[(size_t)rh * ldpb + b0 + blockIdx.x] = w;
+}
+
+void pf_epi(torch::Tensor L, torch::Tensor QM, int64_t b0, torch::Tensor irc, int64_t t0, int64_t H, torch::Tensor mt,
+            torch::Tensor st) {
+  const int RH = L.size(0), n = L.size(1);
+  TORCH_CHECK(L.is_contiguous() && QM.stride(1) == 1 && irc.stride(1) == 1 && n % 128 == 0 && RH % H == 0, "pf_epi: layout");
+  pf_epi_k<<<RH, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(L.data_ptr<float>(), n, QM.data_ptr<float>(), QM.stride(0),
+      b0, irc.data_ptr<float>(), irc.stride(0), t0, H, mt.data_ptr<float>(), st.data_ptr<float>());
+}
+
+void pf_lp(torch::Tensor L, torch::Tensor lse, int64_t H, torch::Tensor lp, int64_t t0) {
+  const int R = L.size(0) / H, n = L.size(1);
+  TORCH_CHECK(L.is_contiguous() && lse.is_contiguous() && lp.stride(1) == 1, "pf_lp: layout");
+  pf_lp_k<<<dim3((n + 255) / 256, R), 256, 0, c10::cuda::getCurrentCUDAStream()>>>(L.data_ptr<float>(), n,
+      lse.data_ptr<float>(), H, lp.data_ptr<float>(), lp.stride(0), t0);
+}
+
+void pf_weights(torch::Tensor L, torch::Tensor lse, int64_t H, torch::Tensor hot, int64_t t0, torch::Tensor F, torch::Tensor Pb,
+                int64_t b0) {
+  const int RH = L.size(0), n = L.size(1);
+  const bool h = hot.numel() > 0;
+  TORCH_CHECK(L.is_contiguous() && lse.is_contiguous() && Pb.stride(1) == 1 && n % 128 == 0 &&
+              (!h || (hot.scalar_type() == torch::kBool && hot.stride(1) == 1 && F.is_contiguous() && F.size(1) == n)),
+              "pf_weights: layout");
+  pf_weights_k<<<dim3(n / 128, RH), 128, 0, c10::cuda::getCurrentCUDAStream()>>>(L.data_ptr<float>(), n,
+      lse.data_ptr<float>(), H, h ? hot.data_ptr<bool>() : nullptr, h ? hot.stride(0) : 0, t0,
+      h ? F.data_ptr<float>() : nullptr, Pb.data_ptr<float>(), Pb.stride(0), b0);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dequant_bf16", &dequant_bf16);
   m.def("mmb4", &mmb4);
@@ -2218,4 +2304,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mla_prep", &mla_prep);
   m.def("mla_out", &mla_out);
   m.def("fovea_encode", &fovea_encode);
+  m.def("pf_epi", &pf_epi);
+  m.def("pf_lp", &pf_lp);
+  m.def("pf_weights", &pf_weights);
 }
