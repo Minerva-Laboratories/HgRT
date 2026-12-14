@@ -31,12 +31,18 @@ ap.add_argument("--prefill", type=int, default=2048)
 ap.add_argument("--rows", type=int, default=8)
 ap.add_argument("--kv", default="foveakv", choices=["foveakv", "exact"])
 ap.add_argument("--fovea-gain", default="fixed", choices=["fixed", "prefill"])
+ap.add_argument("--fovea-read", default="designed", choices=["designed", "0.3.1"],
+                help="FoveaKV read: designed (no sinks, block-retired tail; default) or HgRT 0.3.1's (4 sinks, 128 recent)")
+ap.add_argument("--fovea-prefill", default=None, choices=["compressed", "exact"],
+                help="FoveaKV prefill (default: compressed with the designed read, else exact)")
+ap.add_argument("--fovea-ir", default="fp16", choices=["fp16", "fp32"], help="FoveaKV 1 / rms storage")
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 assert (a.length - a.prefill) % a.rows == 0, "length - prefill: a multiple of --rows"
 
 tok = AutoTokenizer.from_pretrained(a.ckpt)
-e = PackedMercuriusEngine(a.ckpt, Tmax=a.length + 64, maxM=a.rows, kv=a.kv, fovea_gain=a.fovea_gain)
+e = PackedMercuriusEngine(a.ckpt, Tmax=a.length + 64, maxM=a.rows, kv=a.kv, fovea_gain=a.fovea_gain,
+                          fovea_read=a.fovea_read, fovea_prefill=a.fovea_prefill, fovea_ir=a.fovea_ir)
 mla = [d for d in e.layers if d["kind"] == "mla"]
 stored = sum(t.numel() * t.element_size() for d in mla for k_, t in d.items()
              if isinstance(t, torch.Tensor) and (k_.startswith("f_") if a.kv == "foveakv" else k_ in ("kr", "c", "ir")))
@@ -73,7 +79,7 @@ for f in files:
     x = nll.cpu().numpy().astype(np.float32)
     name = os.path.splitext(os.path.basename(f))[0]
     np.save(f"{a.out}.{name}.npy", x)
-    r = {"doc": name, "kv": a.kv, **({"fovea_gain": a.fovea_gain} if a.kv == "foveakv" else {}), "length": a.length,
+    r = {"doc": name, "kv": a.kv, **e.config(), "length": a.length,
          "prefill": a.prefill, "rows": a.rows, "scored": len(x), "nll": float(x.mean()),
          "se": float(x.std(ddof=1) / np.sqrt(len(x))), "decode_s": round(t2 - t1, 1), "total_s": round(t2 - t0, 1),
          "mla_cache_bytes": stored, "gain_code_bytes": gains, "Tmax": e.Tmax}

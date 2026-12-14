@@ -27,6 +27,7 @@ its own KV cache, the family MLP, norm, tied head restricted to the first `draft
 position and run recursively for k drafts.
 """
 import json
+import math
 import os
 
 import torch
@@ -46,6 +47,12 @@ BF16 = torch.bfloat16
 GDN_PREFILL = os.environ.get("HGRT_GDN_PREFILL", "chunk")   # "step": prefill GDN-2 token by token
 ACH = 32                       # tokens per attention chunk (csrc/packed_ops.cu)
 NS = 64                        # split blocks per row of the decode attentions (fixed: rows identical for any M)
+PF_CHUNK = 1024                # compressed prefill: chunk S (llama.cpp profile v3 prefill_chunk); blocks retire at chunk starts
+PF_BUDGET = 256 << 20          # compressed prefill: bytes of fp32 logits per row block (R rows x 16 heads x coded tokens)
+PF_TILE = 4096                 # compressed prefill: coded tokens decoded per tile
+FOVEA_READS = ("designed", "0.3.1")
+FOVEA_PREFILLS = ("compressed", "exact")
+FOVEA_IRS = ("fp16", "fp32")
 
 
 def _fovea_splits():
@@ -76,10 +83,18 @@ def load_packed(path):
 
 class PackedMercuriusEngine:
     @torch.no_grad()
-    def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed"):
+    def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
+                 fovea_prefill=None, fovea_ir="fp16"):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
-        it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it."""
+        it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
+        fovea_read: which tokens a decode row reads exactly. "designed" (default): no sinks, the block-retired tail
+        (row i reads t >= max(0, (i + 1 - 128) // 128 * 128) exactly, 128..255 tokens; the native runtime's and
+        Mercurius-Pipeline's read); "0.3.1": the checkpoint's sinks (4) and the 128 most recent tokens (HgRT 0.3.1).
+        fovea_prefill: "compressed" (default with the designed read): chunks of PF_CHUNK tokens, each prompt row reads
+        the blocks retired before its chunk through the decode read (llama.cpp profile v3); "exact": exact prefill,
+        encoded at the prompt boundary (the only choice with the 0.3.1 read or the "prefill" gain).
+        fovea_ir: storage of the per-token 1 / rms of the FoveaKV path: "fp16" (HgRT 0.3.1, default) or "fp32"."""
         from .foveakv_mla import GAINS
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
@@ -90,6 +105,8 @@ class PackedMercuriusEngine:
         if self.kv == "foveakv" and kvc.get("format") != "foveakv":
             raise ValueError("kv='foveakv' needs a checkpoint trained with it (mercurius.kv_cache)")
         self.kvc, self.fovea_gain = kvc, fovea_gain
+        self.fovea_read = self.fovea_prefill = self.fovea_ir = None
+        self.f_sinks, self.f_rule, self.f_halve = 0, 0, 0
         q = spec["quant"]
         lin = lambda *names: PackedLin([P[n] for n in names], q[names[0]]["format"],
                                        R=4 if q[names[0]]["format"] == "q4_0" else 2)      # rows per warp (bench)
@@ -144,16 +161,12 @@ class PackedMercuriusEngine:
                     self.f_gbits = d["cod_c"].bits                                                  # gain code bits
                     u8 = lambda *sh: torch.zeros(*sh, device=DEV, dtype=torch.uint8)
                     gw = lambda *sh: torch.zeros(*sh, device=DEV, dtype=d["cod_c"].gdtype)          # gain codes
-                    nb, RW = -(-Tmax // k["block"]), 2 * k["block"] + maxM   # blocks (the last partial too); ring: the encoder's block span + M rows ahead
+                    nb = -(-Tmax // k["block"])                                                     # blocks (the last partial too)
                     d["f_cc"], d["f_gc"] = u8(Tmax, r // 2), gw(Tmax, r // k["head_dim"])          # codes, per token
                     d["f_cr"], d["f_gr"] = u8(Tmax, nr * rd // 2), gw(Tmax)
                     d["f_Mc"] = torch.zeros(nb, r, device=DEV, dtype=torch.float16)               # block means
                     d["f_Mr"] = torch.zeros(nb, nr * rd, device=DEV, dtype=torch.float16)
-                    d["f_ir"] = torch.zeros(Tmax, G, device=DEV, dtype=torch.float16)
-                    d["f_sink_c"] = torch.zeros(k["sinks"], r, device=DEV, dtype=BF16)            # exact: sinks, ring
-                    d["f_sink_r"] = torch.zeros(k["sinks"], nr * rd, device=DEV, dtype=BF16)
-                    d["f_ring_c"] = torch.zeros(RW, r, device=DEV, dtype=BF16)
-                    d["f_ring_r"] = torch.zeros(RW, nr * rd, device=DEV, dtype=BF16)
+                    # f_ir (1 / rms), f_sink_* and f_ring_* (exact rows): set_fovea_read
             self.layers.append(d)
         self.norm_f = f32("model.norm.weight")
         assert cfg.get("tie_word_embeddings", False)
@@ -163,6 +176,9 @@ class PackedMercuriusEngine:
         self.inv_freq = 1.0 / (rp["rope_theta"] ** (torch.arange(0, self.rd, 2, dtype=torch.int64, device=DEV).float() / self.rd))
         self.maxM = maxM
         self.mtp = None
+        self.graphs = {}
+        if self.kv == "foveakv":
+            self.set_fovea_read(fovea_read, fovea_prefill, fovea_ir)
         if "mtp.fc" in q:
             m = {"fc": lin("mtp.fc"), "pre_e": f32("mtp.pre_fc_norm_embedding.weight"),
                  "pre_h": f32("mtp.pre_fc_norm_hidden.weight"), "ln1": f32("mtp.layer.input_layernorm.weight"),
@@ -206,6 +222,7 @@ class PackedMercuriusEngine:
             ext().fovea_set_luts(lut16.to(DEV, torch.float32), lut4.to(DEV, torch.float32), bnd16.to(DEV, torch.float32))
             self.f_R = rht(k["head_dim"], k["seed"]).to(DEV).float().contiguous()
             self.f_R64 = rht(64, k["seed"]).to(DEV).float().contiguous()
+            self.f_lut = (lut16.to(DEV, torch.float32), lut4.to(DEV, torch.float32))   # compressed prefill decode
             sk = lambda D, role: ((1 - D) ** -0.5 if role == "k" else 1.0 / (1 - D)) if k["shrink"] else 1.0
             self.f_shr = [sk(Df, "k"), sk(Df, "v"), sk(Dc, "k"), sk(Dc, "v"), sk(Df, "k"), sk(Dc, "k")]
             self.Pcap = 0
@@ -237,9 +254,62 @@ class PackedMercuriusEngine:
             m["pos"] = z(1, dt=torch.long)
         self.reset()
 
+    @torch.no_grad()
+    def set_fovea_read(self, read="designed", prefill=None, ir="fp16"):
+        """(re)configure the FoveaKV read (see __init__: fovea_read, fovea_prefill, fovea_ir): sinks, exact-tail rule,
+        1 / rms storage and prefill; (re)allocates the exact sinks, the ring and the 1 / rms store and drops the
+        captured graphs (capture() again). The codes are kept; the next prompt refills everything."""
+        if self.kv != "foveakv":
+            raise ValueError("set_fovea_read: kv='foveakv' only")
+        if read not in FOVEA_READS:
+            raise ValueError(f"fovea_read must be one of {FOVEA_READS}, got {read!r}")
+        if prefill is None:
+            prefill = "compressed" if read == "designed" and self.fovea_gain == "fixed" else "exact"
+        if prefill not in FOVEA_PREFILLS:
+            raise ValueError(f"fovea_prefill must be one of {FOVEA_PREFILLS}, got {prefill!r}")
+        if prefill == "compressed" and (read != "designed" or self.fovea_gain != "fixed"):
+            raise ValueError("fovea_prefill='compressed' needs fovea_read='designed' and fovea_gain='fixed'")
+        if ir not in FOVEA_IRS:
+            raise ValueError(f"fovea_ir must be one of {FOVEA_IRS}, got {ir!r}")
+        k = self.kvc
+        if read == "designed" and k["window"] != k["block"]:
+            raise ValueError("the designed read retires whole blocks: kv_cache window = block")
+        self.fovea_read, self.fovea_prefill, self.fovea_ir = read, prefill, ir
+        self.f_sinks = 0 if read == "designed" else k["sinks"]
+        self.f_rule = int(read == "designed")                    # fovea_codes_attn: 1 = block-retired tail
+        self.f_halve = int(ir == "fp16")                         # mla_prep: 1 / rms rounded through fp16
+        RW = 2 * k["block"] + self.maxM                          # ring: the encoder's block span + M rows ahead
+        if prefill == "compressed":                              # + a chunk's rows after its 128-token tail
+            RW = max(RW, PF_CHUNK + k["block"])                  # (a chunk's writes never reach an unencoded token)
+        for d in self.layers:
+            if d["kind"] != "mla":
+                continue
+            r, nrd = d["r"], d["nr"] * d["rd"]
+            d["f_ir"] = None
+            d["f_ir"] = torch.zeros(self.Tmax, d["G"], device=DEV, dtype=torch.float16 if ir == "fp16" else torch.float32)
+            d["f_sink_c"] = torch.zeros(self.f_sinks, r, device=DEV, dtype=BF16)
+            d["f_sink_r"] = torch.zeros(self.f_sinks, nrd, device=DEV, dtype=BF16)
+            d["f_ring_c"] = torch.zeros(RW, r, device=DEV, dtype=BF16)
+            d["f_ring_r"] = torch.zeros(RW, nrd, device=DEV, dtype=BF16)
+        self.graphs = {}
+        self.fovea_on = False
+
+    def config(self):
+        """the engine's cache configuration (reported with measurements)."""
+        c = {"kv": self.kv, "Tmax": self.Tmax, "maxM": self.maxM}
+        if self.kv == "foveakv":
+            c.update(fovea_gain=self.fovea_gain, fovea_read=self.fovea_read, fovea_prefill=self.fovea_prefill,
+                     fovea_ir=self.fovea_ir, sinks=self.f_sinks, tail="block-retired" if self.f_rule else "sliding",
+                     window=self.kvc["window"], hot_frac=self.kvc["hot_frac"],
+                     ring=next(d["f_ring_c"].shape[0] for d in self.layers if d["kind"] == "mla"),
+                     **({"prefill_chunk": PF_CHUNK} if self.fovea_prefill == "compressed" else {}))
+        return c
+
     def reset(self):
         self.pos.zero_()
         self.fovea_on = False
+        self.f_enc = 0                                    # compressed prefill: tokens encoded so far
+        self.f_pfmode = None                              # how the current prompt was filled ("compressed" / "exact")
         for d in self.layers:
             if d["kind"] == "gdn2":
                 d["conv"].zero_()
@@ -292,7 +362,7 @@ class PackedMercuriusEngine:
                         d["Unope"], self.b_qr, ql, self.b_qrr if fv else E, qlr if fv else E,
                         self.f_R if fv else E, self.f_R64 if fv else E, *cache],
                        [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(fv),
-                        int(self.kv == "foveakv")], d["k_eps"])
+                        self.f_halve], d["k_eps"])
         if fv:
             k = self.kvc
             ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]],
@@ -431,12 +501,19 @@ class PackedMercuriusEngine:
                 y = d["qdk"](x, M, V("y1", d["qdk"].N))
                 ql = pf["ql"][:M * Hh * r].view(M, Hh, r)
                 olat = pf["olat"][:M * Hh * r].view(M, Hh, r)
+                comp = self.f_pfmode == "compressed"
+                if comp:                                              # blocks retired at this chunk's start
+                    self._pf_fovea_retire(d, pf["enc"])
+                cache = (d["f_ring_r"], d["f_ring_c"], d["f_ir"]) if comp else (d["kr"], d["c"], d["ir"])
                 ext().mla_prep(y, y.stride(0), M,
                                [pf["pos"], self.inv_freq, d["qn"], E if d["q_map"] is None else d["q_map"], d["U"], d["Ures"],
-                                d["Unope"], pf["qr"], ql, E, E, E, E, d["kr"], d["c"], d["ir"]],
-                               [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), 0,
-                                int(self.kv == "foveakv")], d["k_eps"])
-                self._pf_attn(d, pf["qr"][:M], ql, M, int(pf["pos"][0]), olat)
+                                d["Unope"], pf["qr"], ql, E, E, E, E, *cache],
+                               [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(comp),
+                                self.f_halve], d["k_eps"])
+                if comp:
+                    self._pf_fovea_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
+                else:
+                    self._pf_attn(d, pf["qr"][:M], ql, M, int(pf["pos"][0]), olat)
                 o = V("o", Hh * d["D"])
                 self._pf_out(d, olat, y, M, o)
                 d["o"](o, M, h, res=h, ldr=self.H)
@@ -474,20 +551,167 @@ class PackedMercuriusEngine:
             v = (v.float() * torch.sigmoid(gt).to(BF16).float()).to(BF16)
         o.view(M, Hh, D).copy_(v)
 
+    # ------------------------------------------------------------------------------------------------ compressed prefill
+    # FoveaKV designed read, prompt in chunks of PF_CHUNK (llama.cpp profile v3): before chunk s the complete blocks
+    # retire by decode's rule at n = s tokens (nc = max(0, (s - 128) // 128 * 128)); row t of the chunk reads [0, nc)
+    # through the decode read (coarse logits for all, min(nc, ceil(hot_frac (t + 1))) hot tokens by the max-over-heads
+    # coarse log probability with the normaliser over everything it reads, refined to 4 bits; values by tier) and
+    # [nc, t] exactly from the bf16 ring. No exact prompt cache: every token passes through the ring and is encoded
+    # from it (the decode encoder, fovea_encode).
+    def _pf_fovea_retire_range(self, c0):
+        """tokens to encode before the chunk starting at c0: [encoded so far, nc(c0)); -> (lo, hi, positions)."""
+        blk = self.kvc["block"]
+        nc = max(0, (c0 - blk) // blk * blk)
+        lo, hi = self.f_enc, max(self.f_enc, nc)
+        self.f_enc = hi
+        # fovea_encode: row m encodes token pos_m - window, its block taken from the ring
+        return lo, hi, torch.arange(lo, hi, device=DEV) + self.kvc["window"]
+
+    def _pf_fovea_retire(self, d, enc):
+        lo, hi, pos = enc
+        if hi > lo:
+            k = self.kvc
+            ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]],
+                               [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]],
+                               pos, hi - lo, [k["window"], k["block"], self.f_gbits])
+
     @torch.no_grad()
-    def prefill(self, prompt, mtp=False, chunk=1024):
+    def _pf_fovea_boundary(self, P):
+        """after a compressed prefill of P tokens: encode the tokens up to P - window (as the exact path's boundary;
+        decode row p encodes p - window itself)."""
+        k = self.kvc
+        hi = P - k["window"] + 1
+        if hi > self.f_enc:
+            enc = (self.f_enc, hi, torch.arange(self.f_enc, hi, device=DEV) + k["window"])
+            for d in self.layers:
+                if d["kind"] == "mla":
+                    self._pf_fovea_retire(d, enc)
+            self.f_enc = hi
+
+    def _pf_fovea_decode(self, d, t0, t1):
+        """decoded deltas of the coded tokens [t0, t1): (Dc_fine, Dc_coarse) latent (n, r) and (Dr_fine, Dr_coarse) k_rope
+        (n, 64), each (g lev) @ R without shrinkage, and the block means (n, r), (n, 64), fp32 (the decode kernel's
+        x_hat = M + s (g lev) @ R; the gain as fv_gain)."""
+        n, blk = t1 - t0, self.kvc["block"]
+        lut16, lut4 = self.f_lut
+
+        def dec(codes, gains, cod, R, hd):
+            c = codes[t0:t1]
+            idx = torch.stack([c & 15, c >> 4], -1).view(n, -1).long()                       # (n, C) 4-bit index
+            nh = idx.shape[1] // hd
+            g = torch.exp(cod.lo + (gains[t0:t1].view(n, -1)[:, :nh].float() + 0.5) / cod.n * cod.span) / math.sqrt(hd)
+            out = []
+            for lev in (lut16[idx], lut4[idx >> 2]):
+                out.append(((g.unsqueeze(-1) * lev.view(n, nh, hd)) @ R).view(n, -1))
+            return out
+        bi = torch.arange(t0, t1, device=DEV) // blk
+        Dcf, Dcc = dec(d["f_cc"], d["f_gc"], d["cod_c"], self.f_R, 128)
+        Drf, Drc = dec(d["f_cr"], d["f_gr"], d["cod_r"], self.f_R64, d["f_cr"].shape[1] * 2)
+        return Dcf, Dcc, Drf, Drc, d["f_Mc"][bi].float(), d["f_Mr"][bi].float()
+
+    def _pf_fovea_attn(self, d, qr, ql, M, c0, olat):
+        """the chunk's M rows (positions c0 .. c0 + M - 1) through the designed read: coded prefix [0, nc) per tile
+        decoded to fp32 and read with fp32 GEMMs (no TF32) in row blocks of R rows, exact part [nc, row] from the ring."""
+        k = self.kvc
+        blk, Hh, G, r = k["block"], d["Hh"], d["G"], d["r"]
+        nc = max(0, (c0 - blk) // blk * blk)
+        scale = d["D"] ** -0.5
+        sfk, sfv, sck, scv, srf, src = self.f_shr
+        grp = torch.arange(Hh, device=DEV) // (Hh // G)
+        RW = d["f_ring_c"].shape[0]
+        e_idx = torch.arange(nc, c0 + M, device=DEV)                                  # exact: [nc, c0 + M)
+        Ce = d["f_ring_c"][e_idx % RW].float()
+        Ke = torch.cat([d["f_ring_r"][e_idx % RW].float(), Ce], -1)                     # (ne, 64 + r)
+        ire = (d["f_ir"][nc:c0 + M].float() * scale).t()[grp]                           # (Hh, ne)
+        irc = (d["f_ir"][:nc].float() * scale).t()[grp]                                 # (Hh, nc)
+        Q = torch.cat([qr, ql], -1)                                                    # (M, Hh, 64 + r) fp32
+        R = max(1, min(M, PF_BUDGET // max(1, Hh * nc * 4)))
+        tiles = [(t0, min(t0 + PF_TILE, nc)) for t0 in range(0, nc, PF_TILE)]
+        hot = k["hot_frac"]
+        for m0 in range(0, M, R):
+            Rb = min(R, M - m0)
+            Qb = Q[m0:m0 + Rb].reshape(Rb * Hh, -1)
+            rows = torch.arange(c0 + m0, c0 + m0 + Rb, device=DEV)                     # positions
+            Le = (Qb @ Ke.t()).view(Rb, Hh, -1) * ire
+            Le.masked_fill_((e_idx[None] > rows[:, None])[:, None], float("-inf"))   # causal inside the exact part
+            if nc == 0:                                                              # first chunk: exact only
+                olat[m0:m0 + Rb] = (torch.softmax(Le, -1).view(Rb * Hh, -1) @ Ce).view(Rb, Hh, r)
+                continue
+            L = torch.empty(Rb, Hh, nc, device=DEV)
+            for t0, t1 in tiles:                                                     # coarse logits of the coded prefix
+                Dcf, Dcc, Drf, Drc, Mc, Mr = self._pf_fovea_decode(d, t0, t1)
+                Kc = torch.cat([Mr + src * Drc, Mc + sck * Dcc], -1)
+                torch.mul((Qb @ Kc.t()).view(Rb, Hh, -1), irc[:, t0:t1], out=L[:, :, t0:t1])
+            # normaliser of the ranking: coarse coded + exact (decode's fovea_lse_k)
+            mx = torch.maximum(L.amax(-1), Le.amax(-1))                                 # (Rb, Hh)
+            se = torch.exp(Le - mx[..., None]).sum(-1)
+            for t0, t1 in tiles:
+                se += torch.exp(L[:, :, t0:t1] - mx[..., None]).sum(-1)
+            lse = mx + torch.log(se)
+            kk = torch.minimum(torch.ceil(hot * (rows.double() + 1)).long(), torch.tensor(nc, device=DEV))   # (Rb,)
+            kmax = int(kk.max())
+            if kmax > 0:
+                lp = torch.empty(Rb, nc, device=DEV)
+                for t0, t1 in tiles:
+                    torch.amax(L[:, :, t0:t1] - lse[..., None], 1, out=lp[:, t0:t1])
+                top = lp.topk(kmax, -1).values
+                thr = top.gather(1, (kk - 1).clamp_min(0)[:, None])
+                hotm = (lp >= thr) & (kk > 0)[:, None]                                 # ties at the threshold included
+                del lp, top
+            else:
+                hotm = None
+            for t0, t1 in (tiles if hotm is not None else ()):                      # fine logits of the hot tokens
+                Dcf, Dcc, Drf, Drc, Mc, Mr = self._pf_fovea_decode(d, t0, t1)
+                Kf = torch.cat([Mr + srf * Drf, Mc + sfk * Dcf], -1)
+                Lf = (Qb @ Kf.t()).view(Rb, Hh, -1) * irc[:, t0:t1]
+                Lt = L[:, :, t0:t1]
+                torch.where(hotm[:, None, t0:t1], Lf, Lt, out=Lt)
+                del Lf, Kf
+            mx = torch.maximum(L.amax(-1), Le.amax(-1))
+            se = torch.exp(Le - mx[..., None]).sum(-1)
+            for t0, t1 in tiles:
+                se += torch.exp(L[:, :, t0:t1] - mx[..., None]).sum(-1)
+            lse = (mx + torch.log(se))[..., None]
+            o = (torch.exp(Le - lse).view(Rb * Hh, -1) @ Ce)                            # exact part
+            for t0, t1 in tiles:                                                     # values by tier
+                Dcf, Dcc, _, _, Mc, _ = self._pf_fovea_decode(d, t0, t1)
+                Vc, Vf = Mc + scv * Dcc, Mc + sfv * Dcf
+                Pt = torch.exp(L[:, :, t0:t1] - lse)
+                if hotm is not None:
+                    h = hotm[:, None, t0:t1]
+                    o += torch.where(h, 0.0, Pt).reshape(Rb * Hh, -1) @ Vc
+                    o += torch.where(h, Pt, 0.0).reshape(Rb * Hh, -1) @ Vf
+                else:
+                    o += Pt.reshape(Rb * Hh, -1) @ Vc
+                del Pt
+            olat[m0:m0 + Rb] = o.view(Rb, Hh, r)
+            del L
+
+    @torch.no_grad()
+    def prefill(self, prompt, mtp=False, chunk=1024, on_chunk=None):
         """the prompt at positions 0 .. P-1 in chunks of `chunk` tokens (the caches, the GDN-2 state and, with mtp,
-        the MTP cache entries (h_i, x_{i+1})); -> logits / pick / hn of the last token, self.pos = P."""
+        the MTP cache entries (h_i, x_{i+1})); -> logits / pick / hn of the last token, self.pos = P. FoveaKV with
+        fovea_prefill "compressed": chunks of PF_CHUNK tokens whatever `chunk` (the chunk is the read's unit).
+        on_chunk(c0, M, hn): called after each chunk with its normed final hidden rows (M, H) bf16 (evaluation)."""
         P = len(prompt)
-        self.ensure_prefill(P)                                   # FoveaKV: the exact prompt cache may have been released
+        comp = self.kv == "foveakv" and self.fovea_prefill == "compressed"
+        if comp:                                                 # chunks of PF_CHUNK: the chunk is the read's unit
+            chunk, self.f_pfmode, self.f_enc = PF_CHUNK, "compressed", 0
+        else:
+            self.f_pfmode = "exact"
+            self.ensure_prefill(P)                               # FoveaKV: the exact prompt cache may have been released
         self._pf_alloc(min(chunk, P))
         pf = self.pf
         ids = torch.tensor(prompt, device=DEV)
-        for c0 in range(0, P, pf["C"]):
-            M = min(pf["C"], P - c0)
+        for c0 in range(0, P, chunk):
+            M = min(chunk, P - c0)
             pf["toks"][:M].copy_(ids[c0:c0 + M])
             torch.arange(c0, c0 + M, device=DEV, out=pf["pos"][:M])
+            if comp:
+                pf["c0"], pf["enc"] = c0, self._pf_fovea_retire_range(c0)
             self._pf_rows(M)
+            if on_chunk is not None:
+                on_chunk(c0, M, pf["hn"][:M])
             R = M if c0 + M < P else M - 1                       # MTP cache entry i needs x_{i+1}
             if mtp and self.mtp is not None and R > 0:
                 self._mtp(R, pf["hn"][:R], ids[c0 + 1:c0 + 1 + R], c0, fill_only=True)
@@ -508,7 +732,7 @@ class PackedMercuriusEngine:
         t = [d["f_cc"], d["f_gc"], d["f_cr"], d["f_gr"], d["f_Mc"], d["f_Mr"], d["cod_c"].lo, d["cod_c"].span,
              d["cod_r"].lo, d["cod_r"].span, d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"]]
         ext().fovea_codes_attn(q_rope, q_lat, q_rr, q_lr, self.posM, M, self.nsf, d["D"] ** -0.5, t, self.f_shr,
-                               [k["sinks"], k["window"], k["block"], self.f_gbits], k["hot_frac"], self.f_R, self.f_sc,
+                               [self.f_sinks, k["window"], k["block"], self.f_gbits, self.f_rule], k["hot_frac"], self.f_R, self.f_sc,
                                self.f_lse, self.f_lp, self.f_thr, self.pm, self.pl, self.f_pax, self.f_par, olat)
 
     @torch.no_grad()
@@ -545,18 +769,22 @@ class PackedMercuriusEngine:
         if self.kv != "foveakv":
             return
         P, k = int(self.pos), self.kvc
+        if self.f_pfmode == "compressed":                         # ring, 1 / rms and earlier blocks written by the prefill
+            self._pf_fovea_boundary(P)
+            self.fovea_on = True
+            return
         for d in self.layers:
             if d["kind"] != "mla":
                 continue
             d["cod_c"].calibrate(d["c"], P)
             d["cod_r"].calibrate(d["kr"], P)
-            ns = min(k["sinks"], P)
+            ns = min(self.f_sinks, P)
             d["f_sink_c"][:ns].copy_(d["c"][:ns]); d["f_sink_r"][:ns].copy_(d["kr"][:ns])
             RW = d["f_ring_c"].shape[0]
             lo = max(0, P - RW)
             idx = torch.arange(lo, P, device=DEV)
             d["f_ring_c"].index_copy_(0, idx % RW, d["c"][lo:P]); d["f_ring_r"].index_copy_(0, idx % RW, d["kr"][lo:P])
-            d["f_ir"][:P].copy_(d["ir"][:P].half())
+            d["f_ir"][:P].copy_(d["ir"][:P].to(d["f_ir"].dtype))     # fp16: the values mla_prep rounded (halve)
             if P - k["window"] >= 0:
                 for s0 in range(0, P - k["window"] + 1, 256):        # chunks: each token gathers its block's rows
                     s = torch.arange(s0, min(s0 + 256, P - k["window"] + 1), device=DEV)
@@ -649,11 +877,12 @@ class PackedMercuriusEngine:
         pol.rate = None                                              # the rate depends on the context: per call
         hist0 = list(pol.hist)                                       # acceptance statistics carry over between calls
         self.reset()
-        self.ensure_prefill(len(prompt))
+        if not (prefill and self.fovea_prefill == "compressed"):
+            self.ensure_prefill(len(prompt))
         if (1, False, False) not in self.graphs and self.kv == "exact":
             self._graph(1, False)                                    # as in _generate
-        if self.kv == "foveakv" and len(prompt) < self.kvc["sinks"]:
-            raise ValueError(f"FoveaKV needs a prompt of at least {self.kvc['sinks']} tokens (its sinks)")
+        if self.kv == "foveakv" and len(prompt) < max(self.f_sinks, 1):
+            raise ValueError(f"FoveaKV needs a prompt of at least {max(self.f_sinks, 1)} tokens (its sinks)")
         if prefill:
             self.prefill(prompt, mtp=True)
         else:                                                        # token-by-token prompt: a fixed depth
@@ -707,9 +936,10 @@ class PackedMercuriusEngine:
         same tokens as k = 0). After the prompt, the prefill buffers and GEMM workspace and (FoveaKV) the exact prompt
         cache are freed unless keep_prefill: decode then holds only the codes, sinks and ring. Returns (ids, stats)."""
         self.reset()
-        if self.kv == "foveakv" and len(prompt) < self.kvc["sinks"]:
-            raise ValueError(f"FoveaKV needs a prompt of at least {self.kvc['sinks']} tokens (its sinks)")
-        self.ensure_prefill(len(prompt))
+        if self.kv == "foveakv" and len(prompt) < max(self.f_sinks, 1):
+            raise ValueError(f"FoveaKV needs a prompt of at least {max(self.f_sinks, 1)} tokens (its sinks)")
+        if not (prefill and self.fovea_prefill == "compressed"):
+            self.ensure_prefill(len(prompt))
         if getattr(self, "_capture_ks", None) and (1, False, False) not in self.graphs and (not prefill or self.kv == "exact"):
             self._graph(1, False)                         # prompt-mode step graph for the (re)allocated prompt cache
         mtp = k > 0 and self.mtp is not None
