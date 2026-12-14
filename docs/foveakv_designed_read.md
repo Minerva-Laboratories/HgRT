@@ -216,3 +216,9 @@ the 128K prefill time, decode ms/token, VRAM, host and total; if it ran out at t
 behaviour-neutral options are allocating the MTP KV cache (512 MiB) only when MTP is used and sizing it by prompt +
 requested tokens, and freeing the CUDA-graph pools of the prompt-mode graphs before decode. (2) Re-run `bench.py` at
 16K / 32K / 64K / 128K and the 16K / 32K quality A/B with the fused kernels. (3) Update the tables above.
+
+**Result after hand-off (mem128_b, finished 2026-12-14 01:18).** 128K compressed prefill + decode ran on the 6 GB
+GPU: prefill 3,188 s (131,072 tokens, graphs captured beforehand), peak allocated 5,147 MiB during the prompt (136 MiB
+device free), 4,715 MiB after the boundary, plain decode 59.6 ms/token (32 tokens, CUDA graph). Host memory was not
+recorded by this probe. The MTP-cache and graph-pool steps above are not needed for 128K to run; bench.py at 128K (MTP
+auto decode) is still to be measured.
