@@ -4,7 +4,7 @@ decode and the compressed prefill; the extension is built with --use_fast_math) 
 definition (block mean -> fp16, y = (x - M) R^T, g = |y|, index = bucketize(y / g sqrt(hd)), gain code
 floor((log g + 8) 64) clamped; Mercurius-Pipeline quant/kv.py FoveaKV with the fixed 10-bit grid), on the exact
 latent / k_rope rows of a real prompt (designed read, exact prefill, so every prompt row is cached exactly).
-Per layer and family: tokens whose gain code / any 4-bit index / block mean differs from fp64.
+Per layer and family: tokens whose gain code / any 4-bit index / block mean differs from fp64, and CUDA vs PyTorch.
 
     python experiments/mercurius05/encode_check.py CKPT --T 8192 --out enc.json
 """
@@ -66,7 +66,8 @@ for li, d in enumerate(e.layers):
         # PyTorch fp32 encoder
         cc, gg = torch.zeros(P, C // 2, dtype=torch.uint8, device="cuda"), torch.zeros(*gshape, dtype=cod.gdtype, device="cuda")
         mm = torch.zeros(P // blk + 1, C, dtype=torch.float16, device="cuda")
-        cod.encode_codes(lambda i, x=x: x[i], s, cc, gg, mm)
+        for s0 in range(0, n, 256):                              # as calibrate_fovea: 256 tokens per call
+            cod.encode_codes(lambda i, x=x: x[i], s[s0:s0 + 256], cc, gg, mm)
         out["torch"] = (unpack(cc[:n]), gg[:n].long().view(n, -1), mm[:n // blk])
         # CUDA encoder: the exact cache as its ring (RW = its length >= P), row m encodes token pos_m - window
         cc2, gg2, mm2 = torch.zeros_like(cc), torch.zeros_like(gg), torch.zeros_like(mm)
@@ -88,6 +89,9 @@ for li, d in enumerate(e.layers):
                        "index_tokens": int((i_ != ri.view(n, -1)).any(-1).sum()),
                        "index_values": int((i_ != ri.view(n, -1)).sum()),
                        "mean_blocks": int((m_ != rm).any(-1).sum())}
+        (i1, c1, m1), (i2, c2, m2) = out["torch"], out["cuda"]
+        rec["cuda_vs_torch"] = {"gain_code_tokens": int((c1 != c2).any(-1).sum()), "index_values": int((i1 != i2).sum()),
+                                "mean_blocks": int((m1 != m2).any(-1).sum())}
         res.append(rec)
         print(json.dumps(rec), flush=True)
 json.dump(res, open(a.out, "w"), indent=1)
