@@ -2316,6 +2316,63 @@ void pf_weights(torch::Tensor L, torch::Tensor lse, int64_t H, torch::Tensor hot
       h ? F.data_ptr<float>() : nullptr, Pb.data_ptr<float>(), Pb.stride(0), b0);
 }
 
+// coded levels in the rotated domain: out[i, off + h hd + j] = lut[idx >> shift] * g[i, h] with idx the j-th 4-bit code of
+// row i (low nibble first) -- the PyTorch expression lut[idx].view(n, nh, hd) * g[..., None] element for element
+__global__ void pf_lev_k(const uint8_t* __restrict__ c, long ldc, const float* __restrict__ g, long ldg,
+                         const float* __restrict__ lut, int shift, int hd, int nh, float* __restrict__ out, long ldo) {
+  const int i = blockIdx.x;
+  const uint8_t* ci = c + (size_t)i * ldc;
+  const float* gi = g + (size_t)i * ldg;
+  float* oi = out + (size_t)i * ldo;
+  for (int b = threadIdx.x; b < nh * hd / 2; b += blockDim.x) {
+    const uint8_t v = ci[b];
+    const float gh = gi[(2 * b) / hd];
+    oi[2 * b] = __fmul_rn(lut[(v & 15) >> shift], gh);
+    oi[2 * b + 1] = __fmul_rn(lut[(v >> 4) >> shift], gh);
+  }
+}
+
+void pf_lev(torch::Tensor c, torch::Tensor g, torch::Tensor lut, int64_t shift, int64_t hd, torch::Tensor out) {
+  const int n = c.size(0), nh = g.size(1);
+  TORCH_CHECK(c.scalar_type() == torch::kUInt8 && c.stride(1) == 1 && g.stride(1) == 1 && lut.is_contiguous() &&
+              out.stride(1) == 1 && out.size(0) == n && out.size(1) == nh * hd && c.size(1) * 2 >= nh * hd && hd % 2 == 0,
+              "pf_lev: layout");
+  if (n == 0) return;
+  pf_lev_k<<<n, 128, 0, c10::cuda::getCurrentCUDAStream()>>>(c.data_ptr<uint8_t>(), c.stride(0), g.data_ptr<float>(),
+      g.stride(0), lut.data_ptr<float>(), shift, hd, nh, out.data_ptr<float>(), out.stride(0));
+}
+
+// pf_lev over the two 2-bit planes (fovea_offload): C coarse plane rows, R refinement plane rows on the device (empty: the
+// coarse level, refinement 0); plane word k rebuilds nibble words 2k, 2k + 1 (fv_join) = channels 16k .. 16k + 15
+__global__ void pf_levp_k(const uint32_t* __restrict__ C, long ldc, const uint32_t* __restrict__ R, long ldr,
+                          const float* __restrict__ g, long ldg, const float* __restrict__ lut, int shift, int hd, int nh,
+                          float* __restrict__ out, long ldo) {
+  const int i = blockIdx.x;
+  const float* gi = g + (size_t)i * ldg;
+  float* oi = out + (size_t)i * ldo;
+  for (int k = threadIdx.x; k < nh * hd / 16; k += blockDim.x) {
+    const uint32_t c = C[(size_t)i * ldc + k], r = R ? R[(size_t)i * ldr + k] : 0u;
+    const uint32_t w[2] = {fv_join_c(c, 0) | fv_join_r(r, 0), fv_join_c(c, 1) | fv_join_r(r, 1)};
+    for (int u = 0; u < 2; u++)
+      for (int j = 0; j < 8; j++) {
+        const int ch = 16 * k + 8 * u + j;
+        oi[ch] = __fmul_rn(lut[((w[u] >> (4 * j)) & 15u) >> shift], gi[ch / hd]);
+      }
+  }
+}
+
+void pf_levp(torch::Tensor C, torch::Tensor R, torch::Tensor g, torch::Tensor lut, int64_t shift, int64_t hd, torch::Tensor out) {
+  const int n = C.size(0), nh = g.size(1);
+  const bool hr = R.numel() > 0;
+  TORCH_CHECK(C.scalar_type() == torch::kUInt8 && C.stride(1) == 1 && C.stride(0) % 4 == 0 && C.size(1) * 4 == nh * hd &&
+              (!hr || (R.stride(1) == 1 && R.stride(0) % 4 == 0 && R.size(0) == n && R.is_cuda())) && g.stride(1) == 1 &&
+              out.stride(1) == 1 && out.size(0) == n && out.size(1) == nh * hd && hd % 16 == 0, "pf_levp: layout");
+  if (n == 0) return;
+  pf_levp_k<<<n, 64, 0, c10::cuda::getCurrentCUDAStream()>>>((const uint32_t*)C.data_ptr<uint8_t>(), C.stride(0) / 4,
+      hr ? (const uint32_t*)R.data_ptr<uint8_t>() : nullptr, hr ? R.stride(0) / 4 : 0, g.data_ptr<float>(), g.stride(0),
+      lut.data_ptr<float>(), shift, hd, nh, out.data_ptr<float>(), out.stride(0));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dequant_bf16", &dequant_bf16);
   m.def("mmb4", &mmb4);
@@ -2336,4 +2393,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pf_epi", &pf_epi);
   m.def("pf_lp", &pf_lp);
   m.def("pf_weights", &pf_weights);
+  m.def("pf_lev", &pf_lev);
+  m.def("pf_levp", &pf_levp);
 }

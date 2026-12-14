@@ -52,6 +52,7 @@ PF_CHUNK = 1024                # compressed prefill: chunk S (llama.cpp profile 
 PF_BUDGET = 64 << 20           # compressed prefill: bytes of fp32 logits per row block (R rows x 16 heads x coded tokens)
 PF_FUSED = os.environ.get("HGRT_PF_FUSED", "1") != "0"   # compressed prefill: fused CUDA passes over the logits
                                # (csrc pf_epi / pf_lp / pf_weights); "0": the PyTorch reference path
+PF_AUTO = os.environ.get("HGRT_PF_AUTO", "1") != "0"   # compressed prefill: row blocks / level cache sized by free VRAM
 PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
 FOVEA_PREFILLS = ("compressed", "exact")
@@ -89,7 +90,7 @@ class PackedMercuriusEngine:
 
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
-                 fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=False):
+                 fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=None):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -107,7 +108,8 @@ class PackedMercuriusEngine:
         fovea_offload: the FoveaKV read above (glance None) with its refinement planes (the low 2 bits of every 4-bit
         code) in pinned host memory, read over PCIe by the decode kernel for the hot tokens only, as the GQA path's
         FoveaKV offload (third_party/foveakv/gpu/foveakv_gpu.py offload=True); the coarse plane stays on the GPU.
-        Same output as on the GPU (fovea_planes)."""
+        Same output as on the GPU (fovea_planes). Default (None): on for the FoveaKV read (the design point); False
+        keeps every plane on the GPU (an explicit option, not a benchmark target)."""
         from .foveakv_mla import GAINS
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
@@ -119,6 +121,8 @@ class PackedMercuriusEngine:
             raise ValueError("kv='foveakv' needs a checkpoint trained with it (mercurius.kv_cache)")
         self.kvc, self.fovea_gain = kvc, fovea_gain
         self.glance = None
+        if fovea_offload is None:                # default: the design point (refinement planes on pinned host)
+            fovea_offload = self.kv == "foveakv" and not glance
         self.f_off = bool(fovea_offload)
         if self.f_off and (glance or self.kv != "foveakv"):
             raise ValueError("fovea_offload is the FoveaKV read's offload (kv='foveakv', no glance; Glance: mode='memory')")
@@ -660,20 +664,46 @@ class PackedMercuriusEngine:
                     self._pf_fovea_retire(d, enc)
             self.f_enc = hi
 
-    def _pf_fovea_levels(self, d, sel, plane):
+    def _pf_fovea_gains(self, d, nc):
+        """the per-head gains of the coded tokens [0, nc) as _pf_fovea_levels computes them: (g_rope, g_latent) fp32"""
+        def g(gains, cod, hd, nh):
+            return torch.exp(cod.lo + (gains[:nc].to(DEV).view(nc, -1)[:, :nh].float() + 0.5) / cod.n * cod.span) / math.sqrt(hd)
+        hr = d["f_ring_r"].shape[1]
+        # fovea_offload: the refinement planes of [0, nc) copied to the device once (one contiguous copy each from
+        # pinned host per chunk and layer, as the llama.cpp prototype's slice copy), for the hot tokens' fine levels
+        rdev = {key: d[key + "r"][:nc].to(DEV, non_blocking=True) for key in ("f_cr", "f_cc")} if self.f_off else None
+        return (g(d["f_gr"], d["cod_r"], hr, 64 // hr),
+                g(d["f_gc"], d["cod_c"], 128, d["r"] // 128), rdev)
+
+    def _pf_fovea_levels(self, d, sel, plane, gains=None):
         """the coded tokens sel (a (t0, t1) range or an index tensor) in the rotated domain: per token
         [g_rope lev_rope | g_head lev_latent] (n, 64 + r) fp32 without shrinkage (plane "f": the 4-bit level, "c": the
-        2-bit level; the gain as fv_gain). The key / value is M_b + s (g lev) @ R: a query is rotated instead."""
+        2-bit level; the gain as fv_gain). The key / value is M_b + s (g lev) @ R: a query is rotated instead.
+        gains: _pf_fovea_gains of a prefix covering sel (fused path: one kernel per plane, the same values)."""
         lut = self.f_lut[0] if plane == "f" else self.f_lut[1]
         # codes / gains may live on the device or (memory-saving mode) on pinned host: fetched to the device here
         if isinstance(sel, tuple):
             pick = lambda x: x[sel[0]:sel[1]].to(DEV, non_blocking=True)
         else:
             pick = lambda x: x[sel.to(x.device)].to(DEV, non_blocking=True)
+        codes = lambda key: pick(d[key]) if not self.f_off else fovea_planes.join(
+            pick(d[key]), pick(d[key + "r"]) if plane == "f" else None)
+        if PF_FUSED and gains is not None:
+            gsel = (lambda x: x[sel[0]:sel[1]]) if isinstance(sel, tuple) else (lambda x: x[sel.to(x.device)])
+            hr, r = d["f_ring_r"].shape[1], d["r"]
+            n = sel[1] - sel[0] if isinstance(sel, tuple) else sel.numel()
+            out = torch.empty(n, 64 + r, device=DEV)
+            sh = 0 if plane == "f" else 2
+            for key, gk, hd, o in (("f_cr", gains[0], hr, out[:, :64]), ("f_cc", gains[1], 128, out[:, 64:])):
+                if not self.f_off:
+                    ext().pf_lev(pick(d[key]), gsel(gk), lut, sh, hd, o)
+                else:                    # the planes as stored; refinement from the chunk's device copy (gains[2])
+                    R = gsel(gains[2][key]) if plane == "f" else self._E.to(torch.uint8)
+                    ext().pf_levp(pick(d[key]), R, gsel(gk), lut, sh, hd, o)
+            return out
 
-        def lev(codes, gains, cod, hd):
-            c = pick(d[codes]) if not self.f_off else fovea_planes.join(
-                pick(d[codes]), pick(d[codes + "r"]) if plane == "f" else None)
+        def lev(key, gains, cod, hd):
+            c = codes(key)
             n = c.shape[0]
             idx = torch.stack([c & 15, c >> 4], -1).view(n, -1).long()
             nh = idx.shape[1] // hd
@@ -708,11 +738,22 @@ class PackedMercuriusEngine:
             shc, shf = sh(src, sck), sh(srf, sfk)                                     # key shrinkage per plane
             Mc = d["f_Mc"][:nb].to(DEV).float()
             Mcat = torch.cat([d["f_Mr"][:nb].to(DEV).float(), Mc], -1)                # (nb, 64 + r)
-        R = max(1, min(M, PF_BUDGET // max(1, Hh * nc * 4)))
+        gains = self._pf_fovea_gains(d, nc) if PF_FUSED and nc else None
+        budget = PF_BUDGET
+        if PF_AUTO and nc:   # a quarter of the device's free memory for this call's buffers
+            budget = max(PF_BUDGET, torch.cuda.mem_get_info()[0] // 4)
+        # coarse levels expanded once per chunk when they fit a quarter of the budget (else per tile and use)
+        lev_b = nc * (64 + r) * 4
+        auto = budget > PF_BUDGET
+        cache_lev = lev_b <= (budget // 4 if auto else budget)
+        if auto:             # kept for the whole row block: the fine levels of the hot union (<= lev_b), the coarse cache
+            budget = max(PF_BUDGET, budget - lev_b * (2 if cache_lev else 1))
+        # row block: R rows' fp32 logits (R x Hh x nc) within the budget; from free memory also the hot union's fine
+        # logits (<= the coarse ones) and the per-row ranking key / hot mask
+        R = max(1, min(M, budget // max(1, (Hh * 4 * (2 if auto else 1) + (6 if auto else 0)) * nc)))
         tiles = [(t0, min(t0 + PF_TILE, nc)) for t0 in range(0, nc, PF_TILE)]
-        # coarse levels expanded once per chunk when they fit the budget (else per tile and use)
-        Acache = [self._pf_fovea_levels(d, t, "c") for t in tiles] if nc * (64 + r) * 4 <= PF_BUDGET else None
-        lev_c = lambda i: Acache[i] if Acache is not None else self._pf_fovea_levels(d, tiles[i], "c")
+        Acache = [self._pf_fovea_levels(d, t, "c", gains) for t in tiles] if cache_lev else None
+        lev_c = lambda i: Acache[i] if Acache is not None else self._pf_fovea_levels(d, tiles[i], "c", gains)
         hot = k["hot_frac"]
         for m0 in range(0, M, R):
             Rb = min(R, M - m0)
@@ -775,7 +816,7 @@ class PackedMercuriusEngine:
                         fine.append(None)
                         continue
                     hU = hm[:, U][:, None]                                            # (Rb, 1, |U|)
-                    AfU = self._pf_fovea_levels(d, U + t0, "f")                       # (|U|, 64 + r)
+                    AfU = self._pf_fovea_levels(d, U + t0, "f", gains)                       # (|U|, 64 + r)
                     LfU = (Qf @ AfU.t() + QM[:, (U + t0) // blk]).view(Rb, Hh, -1) * irc[:, U + t0]
                     hot_c += (torch.exp(Ls[i][:, :, U] - mx[..., None]) * hU).sum(-1)
                     fine.append((U, hU, LfU, AfU))

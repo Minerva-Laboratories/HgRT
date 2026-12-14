@@ -20,10 +20,11 @@ ap.add_argument("--M", type=int, default=1024)
 ap.add_argument("--r", type=int, default=640)
 ap.add_argument("--reps", type=int, default=3)
 ap.add_argument("--profile", action="store_true")
+ap.add_argument("--gpu-planes", action="store_true", help="every plane on the GPU (default: fovea_offload's placement)")
 a = ap.parse_args()
 T = a.c0 + a.M
 c = Cache(a.r, T // 128 * 128 + 128, torch.float16)
-e, d = _fake_engine(c, 0.1)
+e, d = _fake_engine(c, 0.1, off=not a.gpu_planes)
 qr, ql = torch.randn(a.M, 16, 64, device="cuda"), torch.randn(a.M, 16, a.r, device="cuda") * 0.1
 olat = torch.empty(a.M, 16, a.r, device="cuda")
 e._pf_fovea_attn(d, qr, ql, a.M, a.c0, olat)
@@ -35,7 +36,7 @@ for _ in range(a.reps):
     s0, s1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     s0.record(); e._pf_fovea_attn(d, qr, ql, a.M, a.c0, olat); s1.record(); torch.cuda.synchronize()
     ts.append(s0.elapsed_time(s1))
-print(json.dumps({"c0": a.c0, "M": a.M, "r": a.r, "ms": sorted(ts)[len(ts) // 2],
+print(json.dumps({"c0": a.c0, "M": a.M, "r": a.r, "offload": not a.gpu_planes, "ms": sorted(ts)[len(ts) // 2],
                   "working_mib": round((torch.cuda.max_memory_allocated() - base) / 2 ** 20, 1)}))
 if a.profile:
     from torch.profiler import ProfilerActivity, profile

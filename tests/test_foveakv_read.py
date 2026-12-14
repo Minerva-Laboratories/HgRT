@@ -183,8 +183,9 @@ def test_mla_prep_ring_ir_dtype(irdt):
     assert torch.equal(ring[0][pos % RW], ex[0][pos]) and torch.equal(ring[1][pos % RW], ex[1][pos])
 
 
-def _fake_engine(c, hot):
-    """the engine attributes _pf_fovea_attn reads, over the synthetic cache (ring = the whole sequence)."""
+def _fake_engine(c, hot, off=False):
+    """the engine attributes _pf_fovea_attn reads, over the synthetic cache (ring = the whole sequence); off: the codes
+    as fovea_offload stores them (coarse plane on the device, refinement plane in pinned host memory)."""
     from hgrt.mercurius_packed import PackedMercuriusEngine
     e = PackedMercuriusEngine.__new__(PackedMercuriusEngine)
     e.kvc = {"block": BLK, "window": 128, "hot_frac": hot}
@@ -192,6 +193,12 @@ def _fake_engine(c, hot):
     e._E = torch.zeros(0, device=DEV)
     d = {"Hh": H, "G": G, "r": c.r, "D": 256, "f_ring_c": c.xc, "f_ring_r": c.xr, "f_ir": c.ir, "f_cc": c.cc,
          "f_gc": c.gc, "f_cr": c.cr, "f_gr": c.gr, "f_Mc": c.Mc, "f_Mr": c.Mr, "cod_c": c.cod_c, "cod_r": c.cod_r}
+    e.f_off = off
+    if off:
+        from hgrt import fovea_planes
+        for key in ("f_cc", "f_cr"):
+            cp, rp = fovea_planes.split(d[key])
+            d[key], d[key + "r"] = cp.contiguous(), rp.cpu().pin_memory()
     return e, d
 
 
@@ -199,17 +206,19 @@ def _fake_engine(c, hot):
 @pytest.mark.parametrize("irdt", [torch.float16, torch.float32])
 @pytest.mark.parametrize("hot", [0.1, 0.0, 1.0])
 @pytest.mark.parametrize("r", [384, 512])
-def test_compressed_prefill_chunk(r, hot, irdt, monkeypatch):
+@pytest.mark.parametrize("off", [True, False])
+def test_compressed_prefill_chunk(r, hot, irdt, off, monkeypatch):
     """chunk rows (c0 = 2048, 200 rows) vs the fp64 oracle with the chunk's retired prefix nc = c0 - 128 for every row;
     small tiles and row blocks (monkeypatched) so the tiling and row blocking are exercised. Rows c0 .. c0 + 126 have
     exactly a decode row's read (the same retired blocks): they equal the decode kernel. The first chunk (c0 = 0)
     is exact attention."""
     import hgrt.mercurius_packed as mp
     monkeypatch.setattr(mp, "PF_TILE", 640)
+    monkeypatch.setattr(mp, "PF_AUTO", False)
     monkeypatch.setattr(mp, "PF_BUDGET", 37 * H * 1920 * 4)              # 37 rows per block
     T, c0, M, scale = 2304, 2048, 200, 0.0625
     c = Cache(r, T, irdt, seed=r + 1)
-    e, d = _fake_engine(c, hot)
+    e, d = _fake_engine(c, hot, off)
     torch.manual_seed(11)
     qr, ql = torch.randn(M, H, 64, device=DEV), torch.randn(M, H, r, device=DEV) * 0.1
     olat = torch.empty(M, H, r, device=DEV)
@@ -232,6 +241,27 @@ def test_compressed_prefill_chunk(r, hot, irdt, monkeypatch):
         ref, _ = c.oracle(qr[i], ql[i], i, 0, 0, hot, scale)
         assert ((o0[i].double() - ref).abs().max() / ref.abs().max()).item() < 2e-5, i
 
+
+
+@cuda
+@pytest.mark.parametrize("r", [384, 640])
+@pytest.mark.parametrize("off", [True, False])
+def test_pf_levels_kernel(r, off, monkeypatch):
+    """the fused level expansion (pf_lev with per-chunk gains) equals the PyTorch expression bit for bit, both planes,
+    a range and an index set"""
+    import hgrt.mercurius_packed as mp
+    c = Cache(r, 2304, torch.float16, seed=r + 3)
+    e, d = _fake_engine(c, 0.1, off)
+    nc = 1920
+    gains = e._pf_fovea_gains(d, nc)
+    idx = torch.randperm(nc, device=DEV)[:300]
+    for sel in ((128, 1408), idx):
+        for plane in ("c", "f"):
+            monkeypatch.setattr(mp, "PF_FUSED", True)
+            a = e._pf_fovea_levels(d, sel, plane, gains)
+            monkeypatch.setattr(mp, "PF_FUSED", False)
+            b = e._pf_fovea_levels(d, sel, plane, gains)
+            assert torch.equal(a, b), (plane, type(sel))
 
 def _pipeline_reference():
     root = os.environ.get("HGRT_PIPELINE", os.path.expanduser("~/Desktop/Mercurius-Pipeline"))
