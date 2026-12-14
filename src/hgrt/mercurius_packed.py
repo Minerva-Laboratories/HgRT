@@ -48,8 +48,8 @@ GDN_PREFILL = os.environ.get("HGRT_GDN_PREFILL", "chunk")   # "step": prefill GD
 ACH = 32                       # tokens per attention chunk (csrc/packed_ops.cu)
 NS = 64                        # split blocks per row of the decode attentions (fixed: rows identical for any M)
 PF_CHUNK = 1024                # compressed prefill: chunk S (llama.cpp profile v3 prefill_chunk); blocks retire at chunk starts
-PF_BUDGET = 256 << 20          # compressed prefill: bytes of fp32 logits per row block (R rows x 16 heads x coded tokens)
-PF_TILE = 4096                 # compressed prefill: coded tokens decoded per tile
+PF_BUDGET = 64 << 20           # compressed prefill: bytes of fp32 logits per row block (R rows x 16 heads x coded tokens)
+PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
 FOVEA_PREFILLS = ("compressed", "exact")
 FOVEA_IRS = ("fp16", "fp32")
@@ -588,33 +588,33 @@ class PackedMercuriusEngine:
                     self._pf_fovea_retire(d, enc)
             self.f_enc = hi
 
-    def _pf_fovea_decode(self, d, t0, t1):
-        """decoded deltas of the coded tokens [t0, t1): (Dc_fine, Dc_coarse) latent (n, r) and (Dr_fine, Dr_coarse) k_rope
-        (n, 64), each (g lev) @ R without shrinkage, and the block means (n, r), (n, 64), fp32 (the decode kernel's
-        x_hat = M + s (g lev) @ R; the gain as fv_gain)."""
-        n, blk = t1 - t0, self.kvc["block"]
-        lut16, lut4 = self.f_lut
+    def _pf_fovea_levels(self, d, sel, plane):
+        """the coded tokens sel (a (t0, t1) range or an index tensor) in the rotated domain: per token
+        [g_rope lev_rope | g_head lev_latent] (n, 64 + r) fp32 without shrinkage (plane "f": the 4-bit level, "c": the
+        2-bit level; the gain as fv_gain). The key / value is M_b + s (g lev) @ R: a query is rotated instead."""
+        lut = self.f_lut[0] if plane == "f" else self.f_lut[1]
+        pick = (lambda x: x[sel[0]:sel[1]]) if isinstance(sel, tuple) else (lambda x: x[sel])
 
-        def dec(codes, gains, cod, R, hd):
-            c = codes[t0:t1]
-            idx = torch.stack([c & 15, c >> 4], -1).view(n, -1).long()                       # (n, C) 4-bit index
+        def lev(codes, gains, cod, hd):
+            c = pick(codes)
+            n = c.shape[0]
+            idx = torch.stack([c & 15, c >> 4], -1).view(n, -1).long()
             nh = idx.shape[1] // hd
-            g = torch.exp(cod.lo + (gains[t0:t1].view(n, -1)[:, :nh].float() + 0.5) / cod.n * cod.span) / math.sqrt(hd)
-            out = []
-            for lev in (lut16[idx], lut4[idx >> 2]):
-                out.append(((g.unsqueeze(-1) * lev.view(n, nh, hd)) @ R).view(n, -1))
-            return out
-        bi = torch.arange(t0, t1, device=DEV) // blk
-        Dcf, Dcc = dec(d["f_cc"], d["f_gc"], d["cod_c"], self.f_R, 128)
-        Drf, Drc = dec(d["f_cr"], d["f_gr"], d["cod_r"], self.f_R64, d["f_cr"].shape[1] * 2)
-        return Dcf, Dcc, Drf, Drc, d["f_Mc"][bi].float(), d["f_Mr"][bi].float()
+            g = torch.exp(cod.lo + (pick(gains).view(n, -1)[:, :nh].float() + 0.5) / cod.n * cod.span) / math.sqrt(hd)
+            return (lut[idx if plane == "f" else idx >> 2].view(n, nh, hd) * g.unsqueeze(-1)).view(n, -1)
+        return torch.cat([lev(d["f_cr"], d["f_gr"], d["cod_r"], d["f_cr"].shape[1] * 2),
+                          lev(d["f_cc"], d["f_gc"], d["cod_c"], 128)], -1)
 
     def _pf_fovea_attn(self, d, qr, ql, M, c0, olat):
-        """the chunk's M rows (positions c0 .. c0 + M - 1) through the designed read: coded prefix [0, nc) per tile
-        decoded to fp32 and read with fp32 GEMMs (no TF32) in row blocks of R rows, exact part [nc, row] from the ring."""
+        """the chunk's M rows (positions c0 .. c0 + M - 1) through the designed read, in row blocks of R rows, fp32
+        GEMMs (no TF32). Coded prefix [0, nc): logits = q . M_b + s (R q) . (g lev) (the decode kernel's form: queries
+        rotated, codes expanded to g lev per PF_TILE tile, block means by one GEMM per block); fine logits only over the
+        row block's union of hot tokens; values accumulated in the rotated domain (per block mass x M_b, then one
+        rotation back per row). Exact part [nc, row] from the ring."""
         k = self.kvc
         blk, Hh, G, r = k["block"], d["Hh"], d["G"], d["r"]
         nc = max(0, (c0 - blk) // blk * blk)
+        nb, nh = nc // blk, r // 128
         scale = d["D"] ** -0.5
         sfk, sfv, sck, scv, srf, src = self.f_shr
         grp = torch.arange(Hh, device=DEV) // (Hh // G)
@@ -623,10 +623,19 @@ class PackedMercuriusEngine:
         Ce = d["f_ring_c"][e_idx % RW].float()
         Ke = torch.cat([d["f_ring_r"][e_idx % RW].float(), Ce], -1)                     # (ne, 64 + r)
         ire = (d["f_ir"][nc:c0 + M].float() * scale).t()[grp]                           # (Hh, ne)
-        irc = (d["f_ir"][:nc].float() * scale).t()[grp]                                 # (Hh, nc)
         Q = torch.cat([qr, ql], -1)                                                    # (M, Hh, 64 + r) fp32
+        if nc:
+            irc = (d["f_ir"][:nc].float() * scale).t()[grp]                             # (Hh, nc)
+            Qrot = torch.cat([qr @ self.f_R64.t(), (ql.view(M, Hh, nh, 128) @ self.f_R.t()).reshape(M, Hh, r)], -1)
+            sh = lambda a, b: torch.cat([torch.full((64,), a, device=DEV), torch.full((r,), b, device=DEV)])
+            shc, shf = sh(src, sck), sh(srf, sfk)                                     # key shrinkage per plane
+            Mc = d["f_Mc"][:nb].float()
+            Mcat = torch.cat([d["f_Mr"][:nb].float(), Mc], -1)                        # (nb, 64 + r)
         R = max(1, min(M, PF_BUDGET // max(1, Hh * nc * 4)))
         tiles = [(t0, min(t0 + PF_TILE, nc)) for t0 in range(0, nc, PF_TILE)]
+        # coarse levels expanded once per chunk when they fit the budget (else per tile and use)
+        Acache = [self._pf_fovea_levels(d, t, "c") for t in tiles] if nc * (64 + r) * 4 <= PF_BUDGET else None
+        lev_c = lambda i: Acache[i] if Acache is not None else self._pf_fovea_levels(d, tiles[i], "c")
         hot = k["hot_frac"]
         for m0 in range(0, M, R):
             Rb = min(R, M - m0)
@@ -637,55 +646,78 @@ class PackedMercuriusEngine:
             if nc == 0:                                                              # first chunk: exact only
                 olat[m0:m0 + Rb] = (torch.softmax(Le, -1).view(Rb * Hh, -1) @ Ce).view(Rb, Hh, r)
                 continue
-            L = torch.empty(Rb, Hh, nc, device=DEV)
-            for t0, t1 in tiles:                                                     # coarse logits of the coded prefix
-                Dcf, Dcc, Drf, Drc, Mc, Mr = self._pf_fovea_decode(d, t0, t1)
-                Kc = torch.cat([Mr + src * Drc, Mc + sck * Dcc], -1)
-                torch.mul((Qb @ Kc.t()).view(Rb, Hh, -1), irc[:, t0:t1], out=L[:, :, t0:t1])
+            Qr = Qrot[m0:m0 + Rb].reshape(Rb * Hh, -1)
+            QM = Qb @ Mcat.t()                                                        # (Rb Hh, nb): q . M_b
+            Qc = Qr * shc
+            Ls = []                                                                   # coarse logits per tile (Rb, Hh, n)
+            for i, (t0, t1) in enumerate(tiles):
+                Lt = Qc @ lev_c(i).t()
+                Lt.view(Rb * Hh, -1, blk).add_(QM[:, t0 // blk:t1 // blk, None])
+                Ls.append(Lt.view(Rb, Hh, -1).mul_(irc[:, t0:t1]))
+            del Qc
             # normaliser of the ranking: coarse coded + exact (decode's fovea_lse_k)
-            mx = torch.maximum(L.amax(-1), Le.amax(-1))                                 # (Rb, Hh)
-            se = torch.exp(Le - mx[..., None]).sum(-1)
-            for t0, t1 in tiles:
-                se += torch.exp(L[:, :, t0:t1] - mx[..., None]).sum(-1)
-            lse = mx + torch.log(se)
+            mx = Le.amax(-1)
+            for Lt in Ls:
+                mx = torch.maximum(mx, Lt.amax(-1))                                   # (Rb, Hh)
+            se_x = torch.exp(Le - mx[..., None]).sum(-1)                              # exact mass
+            se_c = sum(torch.exp(Lt - mx[..., None]).sum(-1) for Lt in Ls)            # coded mass
+            lse = mx + torch.log(se_x + se_c)
             kk = torch.minimum(torch.ceil(hot * (rows.double() + 1)).long(), torch.tensor(nc, device=DEV))   # (Rb,)
             kmax = int(kk.max())
+            hots = None
             if kmax > 0:
-                lp = torch.empty(Rb, nc, device=DEV)
-                for t0, t1 in tiles:
-                    torch.amax(L[:, :, t0:t1] - lse[..., None], 1, out=lp[:, t0:t1])
-                top = lp.topk(kmax, -1).values
-                thr = top.gather(1, (kk - 1).clamp_min(0)[:, None])
+                lp = torch.cat([(Lt - lse[..., None]).amax(1) for Lt in Ls], -1)      # (Rb, nc)
+                thr = lp.topk(kmax, -1).values.gather(1, (kk - 1).clamp_min(0)[:, None])
                 hotm = (lp >= thr) & (kk > 0)[:, None]                                 # ties at the threshold included
-                del lp, top
-            else:
-                hotm = None
-            for t0, t1 in (tiles if hotm is not None else ()):                      # fine logits of the hot tokens
-                Dcf, Dcc, Drf, Drc, Mc, Mr = self._pf_fovea_decode(d, t0, t1)
-                Kf = torch.cat([Mr + srf * Drf, Mc + sfk * Dcf], -1)
-                Lf = (Qb @ Kf.t()).view(Rb, Hh, -1) * irc[:, t0:t1]
-                Lt = L[:, :, t0:t1]
-                torch.where(hotm[:, None, t0:t1], Lf, Lt, out=Lt)
-                del Lf, Kf
-            mx = torch.maximum(L.amax(-1), Le.amax(-1))
-            se = torch.exp(Le - mx[..., None]).sum(-1)
-            for t0, t1 in tiles:
-                se += torch.exp(L[:, :, t0:t1] - mx[..., None]).sum(-1)
-            lse = (mx + torch.log(se))[..., None]
-            o = (torch.exp(Le - lse).view(Rb * Hh, -1) @ Ce)                            # exact part
-            for t0, t1 in tiles:                                                     # values by tier
-                Dcf, Dcc, _, _, Mc, _ = self._pf_fovea_decode(d, t0, t1)
-                Vc, Vf = Mc + scv * Dcc, Mc + sfv * Dcf
-                Pt = torch.exp(L[:, :, t0:t1] - lse)
-                if hotm is not None:
-                    h = hotm[:, None, t0:t1]
-                    o += torch.where(h, 0.0, Pt).reshape(Rb * Hh, -1) @ Vc
-                    o += torch.where(h, Pt, 0.0).reshape(Rb * Hh, -1) @ Vf
+                del lp
+                hot_c = torch.zeros_like(mx)
+                fine = []                                                             # per tile: (U, hot mask, LfU, AfU)
+                Qf = Qr * shf
+                for i, (t0, t1) in enumerate(tiles):
+                    hm = hotm[:, t0:t1]
+                    U = hm.any(0).nonzero()[:, 0]                                     # the row block's hot tokens
+                    if U.numel() == 0:
+                        fine.append(None)
+                        continue
+                    hU = hm[:, U][:, None]                                            # (Rb, 1, |U|)
+                    AfU = self._pf_fovea_levels(d, U + t0, "f")                       # (|U|, 64 + r)
+                    LfU = (Qf @ AfU.t() + QM[:, (U + t0) // blk]).view(Rb, Hh, -1) * irc[:, U + t0]
+                    hot_c += (torch.exp(Ls[i][:, :, U] - mx[..., None]) * hU).sum(-1)
+                    fine.append((U, hU, LfU, AfU))
+                del Qf
+                # mixed normaliser from the first pass: the hot tokens' coarse mass is replaced by their fine mass
+                mx2 = mx
+                for f in fine:
+                    if f is not None:
+                        mx2 = torch.maximum(mx2, f[2].masked_fill(~f[1], float("-inf")).amax(-1))
+                hot_f = sum((torch.exp(f[2] - mx2[..., None]) * f[1]).sum(-1) for f in fine if f is not None)
+                se2 = (se_x + (se_c - hot_c).clamp_min(0)) * torch.exp(mx - mx2) + hot_f
+                lse = mx2 + torch.log(se2)
+                hots = (hotm, fine)
+            lse = lse[..., None]
+            o = torch.exp(Le - lse).view(Rb * Hh, -1) @ Ce                            # exact part
+            orot = torch.zeros(Rb * Hh, r, device=DEV)                                # coded values, rotated domain
+            Pb = torch.empty(Rb * Hh, nb, device=DEV)                                 # coded mass per block (x M_b)
+            for i, (t0, t1) in enumerate(tiles):
+                Pt = Ls[i].sub_(lse).exp_()                                           # weights in place (coarse logits)
+                f = hots[1][i] if hots is not None else None
+                if f is not None:                                                     # hot tokens: fine weights
+                    U, hU, LfU, AfU = f
+                    PU = torch.exp(LfU - lse) * hU
+                    Pt[:, :, U] = torch.where(hU, PU, Pt[:, :, U])
+                    Pb[:, t0 // blk:t1 // blk] = Pt.view(Rb * Hh, -1, blk).sum(-1)
+                    orot += (PU.view(Rb * Hh, -1) @ AfU[:, 64:]) * (sfv / scv)
+                    Pt.masked_fill_(hots[0][:, None, t0:t1], 0.0)
                 else:
-                    o += Pt.reshape(Rb * Hh, -1) @ Vc
+                    Pb[:, t0 // blk:t1 // blk] = Pt.view(Rb * Hh, -1, blk).sum(-1)
+                orot += Pt.view(Rb * Hh, -1) @ lev_c(i)[:, 64:]
+                Ls[i] = None
                 del Pt
+            orot *= scv
+            o += Pb @ Mc
+            o += (orot.view(Rb * Hh, nh, 128) @ self.f_R).view(Rb * Hh, r)
             olat[m0:m0 + Rb] = o.view(Rb, Hh, r)
-            del L
+            del Ls, orot, Pb, hots
 
     @torch.no_grad()
     def prefill(self, prompt, mtp=False, chunk=1024, on_chunk=None):

@@ -87,6 +87,18 @@ books = sorted(os.path.join(PG19, f) for f in os.listdir(PG19) if f.endswith(".t
 arms = [tuple(x.split(":")) for x in a.arms.split(",")]
 rss = RssPeak()
 e = PackedMercuriusEngine(a.ckpt, Tmax=T + 64, maxM=a.rows)
+if os.environ.get("PF_PROFILE_CHUNK"):                       # profile one compressed chunk (all layers) and print
+    from torch.profiler import ProfilerActivity, profile
+    _rows, _want = e._pf_rows, int(os.environ["PF_PROFILE_CHUNK"])
+
+    def _prof_rows(M):
+        if e.f_pfmode == "compressed" and e.pf["c0"] == _want * 1024:
+            with profile(activities=[ProfilerActivity.CUDA]) as pr:
+                _rows(M); torch.cuda.synchronize()
+            print(pr.key_averages().table(sort_by="cuda_time_total", row_limit=25), flush=True)
+        else:
+            _rows(M)
+    e._pf_rows = _prof_rows
 SB = 64                                                       # prompt rows scored per head call
 lg_buf = torch.empty(SB, e.V, device="cuda")
 

@@ -53,8 +53,9 @@ class Cache:
         nb = -(-T // BLK)
         self.Mc, self.Mr = torch.zeros(nb, r, device=DEV).half(), torch.zeros(nb, 64, device=DEV).half()
         s = torch.arange(0, T // BLK * BLK, device=DEV)
-        self.cod_c.encode_codes(lambda i: self.xc[i], s, self.cc, self.gc, self.Mc)
-        self.cod_r.encode_codes(lambda i: self.xr[i], s, self.cr, self.gr, self.Mr)
+        for s0 in range(0, len(s), 256):
+            self.cod_c.encode_codes(lambda i: self.xc[i], s[s0:s0 + 256], self.cc, self.gc, self.Mc)
+            self.cod_r.encode_codes(lambda i: self.xr[i], s[s0:s0 + 256], self.cr, self.gr, self.Mr)
         bnd16, lut16, lut4, Df, Dc = nested_codebook()
         ext().fovea_set_luts(lut16.to(DEV, torch.float32), lut4.to(DEV, torch.float32), bnd16.to(DEV, torch.float32))
         self.lut16, self.lut4 = lut16.to(DEV, torch.float32), lut4.to(DEV, torch.float32)
