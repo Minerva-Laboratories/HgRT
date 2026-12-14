@@ -3,7 +3,7 @@
     python experiments/mercurius05/glance_bench.py CKPT --read glance --L 32768 --out bench.jsonl
 
 The first L tokens of a PG-19 book are prefilled (exact), the cache switches to the read (glance: Glance + FoveaKV
-2+2+2; 0.3.1: HgRT 0.3.1 FoveaKV; exact: the bf16 cache), the prefill buffers and the exact prompt cache are released
+2+2+2; fovea / 0.3.1: the FoveaKV read (--fovea_read); fovea-offload: the same with its refinement planes on pinned host; exact: the bf16 cache), the prefill buffers and the exact prompt cache are released
 (the deployed state), and the M = 1 decode graph is replayed --steps times on its own greedy picks (device-side, no host
 sync), timed with CUDA events after --warm steps. Memory (GPU, MiB): the MLA cache (per-layer tensors of the read: codes,
 gains, means, ring, sinks, 1/rms, Glance summaries / layout / page 0, or the exact cache), the read's scratch (engine-level
@@ -22,7 +22,7 @@ from hgrt.mercurius_packed import PackedMercuriusEngine
 
 ap = argparse.ArgumentParser()
 ap.add_argument("ckpt", nargs="?", default=os.environ.get("HGRT_MERCURIUS05"))
-ap.add_argument("--read", default="glance", choices=["glance", "glance-memory", "0.3.1", "exact"])
+ap.add_argument("--read", default="glance", choices=["glance", "glance-memory", "fovea", "fovea-offload", "0.3.1", "exact"])
 ap.add_argument("--sbits", type=int, default=4, choices=[4, 32])
 ap.add_argument("--cache", type=float, default=4)
 ap.add_argument("--L", type=int, default=32768)
@@ -44,7 +44,7 @@ gl = ({"summary_bits": a.sbits, "mode": "memory" if a.read == "glance-memory" el
        "cache": a.cache} if a.read.startswith("glance") else None)
 fkw = {} if a.read == "exact" else dict(fovea_read=a.fovea_read, fovea_prefill=a.prefill, fovea_ir=a.ir)
 e = PackedMercuriusEngine(a.ckpt, Tmax=a.L + a.steps + a.warm + 64, maxM=8 if a.fill else 1, kv="exact" if a.read == "exact" else None,
-                          glance=gl, **fkw)
+                          glance=gl, fovea_offload=a.read == "fovea-offload", **fkw)
 if e.mtp is not None:                       # decode-only bench: the MTP head's exact KV cache (2 x Tmax x 4 x 256 bf16) is
     e.mtp = None                            # not used; dropped so long contexts fit (0.5 GiB at 128K)
     torch.cuda.empty_cache()
@@ -57,6 +57,7 @@ with torch.no_grad():
     e.prefill(ids[:F], chunk=a.chunk)
     torch.cuda.synchronize()
     t_pf = time.time() - t0
+    pf_peak = torch.cuda.max_memory_allocated()
     t0 = time.time()
     e.calibrate_fovea()
     torch.cuda.synchronize()
@@ -115,7 +116,7 @@ r = {"read": a.read, "sbits": a.sbits if gl else None, "cache_x": a.cache if a.r
      "steps": a.steps, "prefill_s": round(t_pf, 2), "boundary_s": round(t_bd, 3),
      "mla_cache_MiB": {k: round(v / MiB, 2) for k, v in cache.items()},
      "mla_vram_MiB": round(sum(cache.values()) / MiB, 1), "mla_total_MiB": round((sum(cache.values()) + host) / MiB, 1), "read_scratch_MiB": round(scratch / MiB, 2),
-     "allocated_MiB": round(base / MiB, 1), "decode_working_MiB": round((peak - base) / MiB, 2),
+     "allocated_MiB": round(base / MiB, 1), "prefill_peak_MiB": round(pf_peak / MiB, 1), "decode_working_MiB": round((peak - base) / MiB, 2),
      "host_peak_rss_GiB": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20, 2),
      "gpu": torch.cuda.get_device_name()}
 print(json.dumps(r), flush=True)
