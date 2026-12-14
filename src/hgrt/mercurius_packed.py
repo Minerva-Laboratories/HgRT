@@ -897,10 +897,11 @@ class PackedMercuriusEngine:
         if self.kv != "foveakv":
             return
         P, k = int(self.pos), self.kvc
-        if self.f_pfmode == "compressed" and self.glance is not None:
-            self._glance_pf_boundary(P)
-        elif self.f_pfmode == "compressed":                       # ring, 1 / rms and earlier blocks written by the prefill
-            self._pf_fovea_boundary(P)
+        if self.f_pfmode == "compressed":                         # ring, 1 / rms and earlier blocks written by the prefill
+            if self.glance is not None:
+                self._glance_pf_boundary(P)
+            else:
+                self._pf_fovea_boundary(P)
             self.fovea_on = True
             return
         for d in self.layers:
