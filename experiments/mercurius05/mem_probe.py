@@ -7,6 +7,7 @@ chunk: allocated, peak, reserved) and during decode. One JSON line per event.
 import argparse
 import json
 import os
+import resource
 import time
 
 import torch
@@ -29,7 +30,9 @@ def emit(**r):
     free, total = torch.cuda.mem_get_info()
     r.update(alloc_mib=round(torch.cuda.memory_allocated() / MiB, 1), peak_mib=round(torch.cuda.max_memory_allocated() / MiB, 1),
              reserved_mib=round(torch.cuda.memory_reserved() / MiB, 1), device_free_mib=round(free / MiB, 1),
-             device_total_mib=round(total / MiB, 1), t=round(time.time() - t0, 1))
+             device_total_mib=round(total / MiB, 1), t=round(time.time() - t0, 1),
+             host_rss_mib=round(int(open("/proc/self/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / MiB, 1),
+             host_peak_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1))
     print(json.dumps(r), flush=True)
     open(a.out, "a").write(json.dumps(r) + "\n")
 
