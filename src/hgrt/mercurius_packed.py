@@ -86,7 +86,7 @@ def load_packed(path):
 class PackedMercuriusEngine:
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
-                 fovea_prefill=None, fovea_ir="fp16"):
+                 fovea_prefill=None, fovea_ir="fp16", glance=None):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -96,7 +96,11 @@ class PackedMercuriusEngine:
         fovea_prefill: "compressed" (default with the designed read): chunks of PF_CHUNK tokens, each prompt row reads
         the blocks retired before its chunk through the decode read (llama.cpp profile v3); "exact": exact prefill,
         encoded at the prompt boundary (the only choice with the 0.3.1 read or the "prefill" gain).
-        fovea_ir: storage of the per-token 1 / rms of the FoveaKV path: "fp16" (HgRT 0.3.1, default) or "fp32"."""
+        fovea_ir: storage of the per-token 1 / rms of the FoveaKV path: "fp16" (HgRT 0.3.1, default) or "fp32".
+        glance: None (default) = the FoveaKV read above (2+2, every coded token); True or a dict of overrides = the
+        Glance + FoveaKV 2+2+2 read of the training student (glance_mla.GLANCE, docs/PORT_GLANCE_FOVEAKV.md) with the
+        same exact-row rules (fovea_read), 1 / rms storage (fovea_ir) and prefill (fovea_prefill); its own keys: mode
+        "compute" | "memory", summary_bits 32 | 4, cache, keep, pages, depth."""
         from .foveakv_mla import GAINS
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
@@ -107,6 +111,12 @@ class PackedMercuriusEngine:
         if self.kv == "foveakv" and kvc.get("format") != "foveakv":
             raise ValueError("kv='foveakv' needs a checkpoint trained with it (mercurius.kv_cache)")
         self.kvc, self.fovea_gain = kvc, fovea_gain
+        self.glance = None
+        if glance:
+            from .glance_mla import glance_config
+            if fovea_gain != "fixed" or self.kv != "foveakv":
+                raise ValueError("the glance read needs kv='foveakv' and the fixed gain grid")
+            self.glance = glance_config(glance if isinstance(glance, dict) else None)
         self.fovea_read = self.fovea_prefill = self.fovea_ir = None
         self.f_sinks, self.f_rule, self.f_halve = 0, 0, 0
         q = spec["quant"]
@@ -164,8 +174,11 @@ class PackedMercuriusEngine:
                     u8 = lambda *sh: torch.zeros(*sh, device=DEV, dtype=torch.uint8)
                     gw = lambda *sh: torch.zeros(*sh, device=DEV, dtype=d["cod_c"].gdtype)          # gain codes
                     nb = -(-Tmax // k["block"])                                                     # blocks (the last partial too)
-                    d["f_cc"], d["f_gc"] = u8(Tmax, r // 2), gw(Tmax, r // k["head_dim"])          # codes, per token
-                    d["f_cr"], d["f_gr"] = u8(Tmax, nr * rd // 2), gw(Tmax)
+                    d["f_gc"], d["f_gr"] = gw(Tmax, r // k["head_dim"]), gw(Tmax)                   # gain codes
+                    if self.glance is None:
+                        d["f_cc"], d["f_cr"] = u8(Tmax, r // 2), u8(Tmax, nr * rd // 2)             # codes, per token
+                    else:
+                        self._glance_layer(d, Tmax)
                     d["f_Mc"] = torch.zeros(nb, r, device=DEV, dtype=torch.float16)               # block means
                     d["f_Mr"] = torch.zeros(nb, nr * rd, device=DEV, dtype=torch.float16)
                     # f_ir (1 / rms), f_sink_* and f_ring_* (exact rows): set_fovea_read
@@ -228,6 +241,8 @@ class PackedMercuriusEngine:
             sk = lambda D, role: ((1 - D) ** -0.5 if role == "k" else 1.0 / (1 - D)) if k["shrink"] else 1.0
             self.f_shr = [sk(Df, "k"), sk(Df, "v"), sk(Dc, "k"), sk(Dc, "v"), sk(Df, "k"), sk(Dc, "k")]
             self.Pcap = 0
+            if self.glance is not None:
+                self._glance_alloc()
         self.b_qr, self.b_qrr = z(M, 16, 64), z(M, 16, 64)               # per row: q_rope (and FoveaKV-rotated)
         self.b_ql, self.b_qlr = z(M * 16 * rmax), z(M * 16 * rmax)       #          q_lat, viewed (M, 16, r)
         self.b_olat = z(M * 16 * rmax)                                   #          attention output (latent)
@@ -313,6 +328,9 @@ class PackedMercuriusEngine:
                      window=self.kvc["window"], hot_frac=self.kvc["hot_frac"],
                      ring=next(d["f_ring_c"].shape[0] for d in self.layers if d["kind"] == "mla"),
                      **({"prefill_chunk": PF_CHUNK} if self.fovea_prefill == "compressed" else {}))
+            if self.glance is not None:
+                c["glance"] = {k_: (v if not isinstance(v, dict) else {str(x): y for x, y in v.items()})
+                               for k_, v in self.glance.items()}
         return c
 
     def reset(self):
@@ -373,12 +391,16 @@ class PackedMercuriusEngine:
                         self.f_R if fv else E, self.f_R64 if fv else E, *cache],
                        [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(fv),
                         self.f_halve], d["k_eps"])
-        if fv:
+        if fv and self.glance is not None:             # Glance + FoveaKV 2+2+2 (glance_mla, csrc/glance_ops.cu)
+            self._glance_decode(d, M, ql, qlr, olat)
+        elif fv:
             k = self.kvc
             ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]],
                                [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]],
                                self.posM, M, [k["window"], k["block"], self.f_gbits])
-        if fv:                                         # every row at once (row i reads positions <= its own)
+        if fv and self.glance is not None:
+            pass
+        elif fv:                                       # every row at once (row i reads positions <= its own)
             self._fovea_attend(d, self.b_qr[:M], ql, self.b_qrr[:M], qlr, M, olat)
         else:
             ext().mla_lat_attn(self.b_qr[:M], ql, d["kr"], d["c"], d["ir"], self.posM, M, NS, d["D"] ** -0.5,
@@ -523,7 +545,9 @@ class PackedMercuriusEngine:
                 ql = pf["ql"][:M * Hh * r].view(M, Hh, r)
                 olat = pf["olat"][:M * Hh * r].view(M, Hh, r)
                 comp = self.f_pfmode == "compressed"
-                if comp:                                              # blocks retired at this chunk's start
+                if comp and self.glance is not None:                   # Glance: CB6 codes, layout, page summaries
+                    self._glance_pf_retire(d, pf["enc"], pf["c0"])
+                elif comp:                                            # blocks retired at this chunk's start
                     self._pf_fovea_retire(d, pf["enc"])
                 cache = (d["f_ring_r"], d["f_ring_c"], d["f_ir"]) if comp else (d["kr"], d["c"], d["ir"])
                 ext().mla_prep(y, y.stride(0), M,
@@ -531,7 +555,11 @@ class PackedMercuriusEngine:
                                 d["Unope"], pf["qr"], ql, E, E, E, E, *cache],
                                [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(comp),
                                 self.f_halve], d["k_eps"])
-                if comp:
+                if self.glance is not None and (not comp or pf["c0"] == 0):   # clustering metric: the prefill split's
+                    self._glance_moments(d, pf["qr"][:M], ql, pf["pos"][:M])  # queries (compressed: the first chunk)
+                if comp and self.glance is not None:
+                    self._glance_pf_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
+                elif comp:
                     self._pf_fovea_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
                 else:
                     self._pf_attn(d, pf["qr"][:M], ql, M, int(pf["pos"][0]), olat)
@@ -793,6 +821,15 @@ class PackedMercuriusEngine:
             self.ensure_prefill(P)                               # FoveaKV: the exact prompt cache may have been released
         self._pf_alloc(min(chunk, P))
         pf = self.pf
+        if self.glance is not None:
+            for d in self.layers:
+                if d["kind"] != "mla":
+                    continue
+                d.pop("g_S", None)
+                d["g_clu"] = False                               # the clustered layout not built yet
+                d["g_nsum"].zero_()                              # no page summarised yet
+                if self.glance["mode"] == "memory":
+                    self._glance_reset_cache(d)                  # a previous prompt's pages are not this one's
         ids = torch.tensor(prompt, device=DEV)
         for c0 in range(0, P, chunk):
             M = min(chunk, P - c0)
@@ -860,7 +897,9 @@ class PackedMercuriusEngine:
         if self.kv != "foveakv":
             return
         P, k = int(self.pos), self.kvc
-        if self.f_pfmode == "compressed":                         # ring, 1 / rms and earlier blocks written by the prefill
+        if self.f_pfmode == "compressed" and self.glance is not None:
+            self._glance_pf_boundary(P)
+        elif self.f_pfmode == "compressed":                       # ring, 1 / rms and earlier blocks written by the prefill
             self._pf_fovea_boundary(P)
             self.fovea_on = True
             return
@@ -876,7 +915,9 @@ class PackedMercuriusEngine:
             idx = torch.arange(lo, P, device=DEV)
             d["f_ring_c"].index_copy_(0, idx % RW, d["c"][lo:P]); d["f_ring_r"].index_copy_(0, idx % RW, d["kr"][lo:P])
             d["f_ir"][:P].copy_(d["ir"][:P].to(d["f_ir"].dtype))     # fp16: the values mla_prep rounded (halve)
-            if P - k["window"] >= 0:
+            if self.glance is not None:
+                self._glance_boundary(d, P)
+            elif P - k["window"] >= 0:
                 for s0 in range(0, P - k["window"] + 1, 256):        # chunks: each token gathers its block's rows
                     s = torch.arange(s0, min(s0 + 256, P - k["window"] + 1), device=DEV)
                     d["cod_c"].encode_codes(lambda i, x=d["c"]: x[i], s, d["f_cc"], d["f_gc"], d["f_Mc"])
@@ -888,6 +929,319 @@ class PackedMercuriusEngine:
         free_prefill(): those buffers are dropped (pure scratch; the next prefill allocates them again)."""
         if getattr(self, "pf", None) is not None and self.pf.get("arena"):
             self.pf = None
+
+    # ------------------------------------------------------------------------------------------------ Glance read
+    # Glance page selection + FoveaKV 2+2+2 (CB6), the training student's read (glance_mla, csrc/glance_ops.cu,
+    # docs/PORT_GLANCE_FOVEAKV.md). Kept apart from the 0.3.1 read: these methods run only with glance set.
+    def _glance_layer(self, d, Tmax):
+        """per MLA layer: the page layout map, page summaries (fp32 or 4-bit), page 0 exactly, and the codes: compute
+        mode three 2-bit planes per token in VRAM; memory mode a VRAM fill ring of FILL pages plus pinned host page records
+        and refinement records (the cache slots are allocated in _glance_alloc, once maxM is known)."""
+        from . import glance_mla as gm
+        g = self.glance
+        r, G = d["r"], d["G"]
+        NP = -(-Tmax // 128)
+        u8 = lambda *sh: torch.zeros(*sh, device=DEV, dtype=torch.uint8)
+        rows = Tmax if g["mode"] == "compute" else gm.FILL * 128
+        d["g_cmod"] = 0 if g["mode"] == "compute" else rows
+        d["g_cc"], d["g_rc"] = u8(rows, r // 4), u8(rows, 16)            # plane 1 (memory mode: the fill ring)
+        if g["mode"] == "compute":
+            d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = u8(Tmax, r // 4), u8(Tmax, r // 4), u8(Tmax, 16), u8(Tmax, 16)
+        else:
+            # refinement planes token-indexed in pinned host memory, read by the kernels over PCIe (zero-copy), as the
+            # FoveaKV GQA offload (third_party/foveakv/gpu/foveakv_gpu.py offload=True) keeps its residual planes
+            h8 = lambda *sh: torch.zeros(*sh, dtype=torch.uint8).pin_memory()
+            d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = h8(Tmax, r // 4), h8(Tmax, r // 4), h8(Tmax, 16), h8(Tmax, 16)
+            d["f_gc"] = torch.zeros(rows, r // 128, device=DEV, dtype=d["f_gc"].dtype)     # gain codes: the fill ring
+            d["f_gr"] = torch.zeros(rows, device=DEV, dtype=d["f_gr"].dtype)
+            d["g_hrec"] = torch.zeros(NP, gm.rec_bytes(r), dtype=torch.uint8).pin_memory()  # plane-1 page records
+            d["g_pcie"] = torch.zeros(4, device=DEV, dtype=torch.int64)    # fetch, refine, write bytes
+        d["g_tmap"] = torch.arange(NP * 128, device=DEV, dtype=torch.int32)
+        Da = 64 + r
+        if g["summary_bits"] == 32:
+            d["g_mu"] = torch.zeros(G, NP, Da, device=DEV)
+            d["g_U"] = torch.zeros(G, NP, 8, Da, device=DEV)
+            d["g_sq"] = d["g_ss"] = self._E if hasattr(self, "_E") else torch.zeros(0, device=DEV)
+        else:
+            d["g_mu"] = d["g_U"] = torch.zeros(0, device=DEV)
+            d["g_sq"] = torch.zeros(G, NP, 9, Da // 2, device=DEV, dtype=torch.uint8)
+            d["g_ss"] = torch.zeros(G, NP, 9, device=DEV, dtype=torch.float16)
+        d["g_lr"] = torch.zeros(G, NP, 9, device=DEV)
+        d["g_p0c"] = torch.zeros(128, r, device=DEV, dtype=BF16)
+        d["g_p0r"] = torch.zeros(128, 64, device=DEV, dtype=BF16)
+        d["g_nsum"] = torch.zeros(1, device=DEV, dtype=torch.int32)
+
+    def _glance_alloc(self):
+        from . import glance_mla as gm
+        g, k, M = self.glance, self.kvc, self.maxM
+        NP = -(-self.Tmax // 128)
+        self.g_NP = NP
+        z = lambda *s, dt=torch.float32: torch.zeros(*s, dtype=dt, device=DEV)
+        self.g_est, self.g_blse, self.g_psc = z(M * 16 * NP), z(M * 16), z(M * NP)
+        self.g_plist, self.g_npsel = z(M * NP, dt=torch.int32), z(M, dt=torch.int32)
+        self.g_nslot, self.g_cnt = z(M, dt=torch.int32), z(M, dt=torch.int32)
+        self.g_qmb, self.g_thr = z(M * 16 * NP), z(M * 4)    # thresholds + tie slots (4 per row)
+        gm.set_luts(DEV)
+        self.g_glut128, self.g_glut64 = gm.gain_table(128, dev=DEV), gm.gain_table(64, dev=DEV)
+        sk, sv = gm.shrinkage(k["shrink"])
+        self.g_shr = list(sk) + list(sv)
+        b = g["budgets"]
+        self.g_f = (b[4] if g["depth"] >= 4 else 0.0, b[6] if g["depth"] >= 6 else 0.0)
+        self.g_S0 = {}
+        for d in self.layers:
+            if d["kind"] == "mla" and 64 + d["r"] not in self.g_S0:
+                self.g_S0[64 + d["r"]] = gm.summary_start(d["G"], 64 + d["r"], DEV)
+        if g["mode"] == "memory":
+            # VRAM page cache per layer: C slots >= every row's kept set (page 0 included) for all M rows
+            mk = min(NP, max(1, math.ceil(g["keep"] * NP))) + 1
+            self.g_C = C = min(NP, max(int(g["cache"] * mk), M * mk))
+            self.g_key = z(C)
+            for d in self.layers:
+                if d["kind"] != "mla":
+                    continue
+                d["g_cache"] = torch.zeros(C, d["g_hrec"].shape[1], device=DEV, dtype=torch.uint8)
+                d["g_pslot"] = torch.full((NP,), -1, device=DEV, dtype=torch.int32)
+                d["g_spage"] = torch.full((C,), -1, device=DEV, dtype=torch.int32)
+                d["g_sstamp"] = torch.full((C,), -1, device=DEV, dtype=torch.int32)
+                d["g_pused"] = torch.full((NP,), -1, device=DEV, dtype=torch.int32)
+                d["g_stepc"] = z(1, dt=torch.int32)
+                d["g_miss"] = z(2 * C, dt=torch.int32)
+                d["g_nmiss"] = z(1, dt=torch.int32)
+
+    def _glance_reset_cache(self, d):
+        d["g_pslot"].fill_(-1); d["g_spage"].fill_(-1); d["g_sstamp"].fill_(-1); d["g_pused"].fill_(-1)
+        d["g_stepc"].zero_()
+
+    def _glance_moments(self, d, qr, ql, pos):
+        """prefill rows at positions divisible by 4: S_h += qa qa^T per head, qa = [q_rope | q_lat] (unscaled, absorbed)
+        -- the clustering metric (selector.cluster_map: M_g = the mean over the group's heads of S_h / n)."""
+        if self.glance["pages"] != "clustered":
+            return
+        sel = (pos % 4 == 0).nonzero()[:, 0]
+        n = sel.numel()
+        if n == 0:
+            return
+        qa = torch.cat([qr[sel], ql[sel]], -1).transpose(0, 1)                   # (16, n, Da)
+        S = torch.einsum("hnd,hne->hde", qa, qa)                                  # per head, as the selector
+        if "g_S" in d:
+            d["g_S"] += S
+            d["g_n"] += n
+        else:
+            d["g_S"], d["g_n"] = S, n
+
+    def _glance_enc_args(self, d, rows_c, rows_r, planes=None):
+        cc, c2, c3, rc, r2, r3, gc, gr = planes or (d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"],
+                                                    d["f_gc"], d["f_gr"])
+        return ([rows_c, self.f_R, d["cod_c"].lo, d["cod_c"].span, cc, c2, c3, gc, d["f_Mc"]],
+                [rows_r, self.f_R64, d["cod_r"].lo, d["cod_r"].span, rc, r2, r3, gr, d["f_Mr"]])
+
+    def _glance_sum_args(self, d, rows_c, rows_r):
+        return [rows_c, rows_r, d["f_ir"], d["g_tmap"], self.g_S0[64 + d["r"]], d["g_mu"], d["g_U"], d["g_lr"],
+                d["g_p0c"], d["g_p0r"], d["g_nsum"], self.posM, d["g_sq"], d["g_ss"]]
+
+    @torch.no_grad()
+    def _glance_boundary(self, d, P):
+        """prompt boundary (exact prompt cache d["c"] / d["kr"] / d["ir"]): CB6 codes of tokens 0 .. P - 128, the
+        clustered layout of pages 1 .. Pp - 1 from the prefill queries' moments, summaries of pages 0 .. Pp - 1.
+        Memory mode: the prompt is encoded into temporary per-token planes, the page records of pages 0 .. Pp - 1 go to
+        the host in layout order, the encoded tokens of later pages into the fill ring, and the page cache is emptied."""
+        from . import glance_mla as gm
+        gx, k, mem = gm.gext(), self.kvc, self.glance["mode"] == "memory"
+        r = d["r"]
+        n = P - k["window"] + 1
+        if mem:
+            tmp = self._glance_tmp_planes(d, max(n, 1))
+        a, b = self._glance_enc_args(d, d["c"], d["kr"], tmp if mem else None)
+        for s0 in range(0, max(n, 0), 4096):
+            pos = torch.arange(s0, min(n, s0 + 4096), device=DEV)
+            gx.glance_encode(a, b, pos, pos.numel(), [0, self.f_gbits], 0, 0)
+        Pp = max(0, (P + 1 - 128) // 128)
+        d["g_tmap"].copy_(torch.arange(d["g_tmap"].numel(), device=DEV, dtype=torch.int32))
+        if self.glance["pages"] == "clustered" and "g_S" in d and Pp >= 3:
+            s_ = d["g_S"] / max(d["g_n"], 1)                                       # selector.cluster_map's metric
+            Mg = s_.view(d["G"], 16 // d["G"], *s_.shape[1:]).mean(1)
+            T = Pp * 128
+            x = torch.cat([d["kr"][:T].float(), d["c"][:T].float()], -1)
+            tm = gm.cluster_map(x, d["ir"][:T].float(), Mg, Pp, T)
+            d["g_tmap"][:T].copy_(tm)
+            del x
+        d.pop("g_S", None)
+        gx.glance_summarize(self._glance_sum_args(d, d["c"], d["kr"]), [0, 0, Pp, 1, 0])
+        d["g_nsum"].fill_(Pp)
+        if mem:
+            self._glance_records(d, tmp, lambda t: t, 0, Pp)
+            self._glance_fill(d, tmp, lambda t: t, Pp * 128, n)
+            torch.cuda.synchronize()
+            del tmp
+            self._glance_reset_cache(d)
+            d["g_pcie"].zero_()
+
+    def _glance_decode(self, d, M, ql, qlr, olat):
+        """in the decode graph, every row at once: encode the token leaving the window, summarise a page that became
+        complete (memory mode: and flush its codes to the host), then the Glance + FoveaKV 2+2+2 read."""
+        from . import glance_mla as gm
+        gx, k, mem = gm.gext(), self.kvc, self.glance["mode"] == "memory"
+        RW = d["f_ring_c"].shape[0]
+        a, b = self._glance_enc_args(d, d["f_ring_c"], d["f_ring_r"])
+        gx.glance_encode(a, b, self.posM, M, [k["window"], self.f_gbits], RW, d["g_cmod"])
+        gx.glance_summarize(self._glance_sum_args(d, d["f_ring_c"], d["f_ring_r"]), [1, 0, 0, M, RW] + ([1] if mem else []))
+        if mem:
+            gx.glance_flush([d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"], d["g_hrec"], d["g_pcie"], self.posM, d["g_nsum"]],
+                            [d["g_cmod"], M])
+        sel = [d["g_mu"], d["g_U"], d["g_lr"], self.g_est, self.g_blse, self.g_psc, d["g_p0c"], d["g_p0r"], self.g_cnt,
+               self.f_lse, self.f_sc, self.pm, self.pl, self.f_pax, self.f_par, self.f_R, olat, d["g_sq"], d["g_ss"]]
+        t = [d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"], d["f_gc"], d["f_gr"], self.g_glut128,
+             self.g_glut64, d["f_Mc"], d["f_Mr"], d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"],
+             d["g_tmap"], self.g_plist, self.g_npsel, self.g_nslot, self.g_qmb, self.f_lp, self.g_thr]
+        if mem:
+            sel += [d["g_spage"], d["g_sstamp"], d["g_pused"], d["g_stepc"], self.g_key, d["g_miss"], d["g_nmiss"],
+                    d["g_hrec"]]
+            t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
+        g = self.glance
+        gx.glance_attn([self.b_qr[:M], ql, self.b_qrr[:M], qlr], self.posM, M, self.nsf, sel, t,
+                       [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)], self.g_shr,
+                       [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]])
+
+    # ---- Glance with the chunked compressed prefill (fovea_prefill "compressed"): a prompt row of the chunk at c0 reads
+    # [0, nc) through Glance + FoveaKV 2+2+2 (pages 1 .. nc / 128 - 1 selectable, page 0 always) and [nc, row] exactly
+    # from the ring, nc = max(0, (c0 - 128) // 128 * 128); the clustered layout covers the first chunk's pages, metric
+    # = the first chunk's queries (the pipeline's compressed-prefill arm: prefill split = the first chunk)
+    def _glance_tmp_planes(self, d, n):
+        """memory mode: plane 1 / gain codes for n tokens (a ring of n rows) before the host page records; the refinement
+        planes go straight to their token rows in pinned host memory."""
+        r = d["r"]
+        u8 = lambda c: torch.empty(n, c, device=DEV, dtype=torch.uint8)
+        return (u8(r // 4), d["g_c2"], d["g_c3"], u8(16), d["g_r2"], d["g_r3"],
+                torch.empty(n, r // 128, device=DEV, dtype=d["f_gc"].dtype), torch.empty(n, device=DEV, dtype=d["f_gr"].dtype))
+
+    def _glance_records(self, d, tmp, rows, p0, p1):
+        """memory mode: the host page records (plane 1 + gain codes) of layout pages p0 .. p1 - 1 from tmp planes;
+        rows(tok) -> tmp row of each token."""
+        cc, _, _, rc, _, _, gc, gr = tmp
+        for a in range(p0, p1, 64):
+            b = min(p1, a + 64)
+            tok = rows(d["g_tmap"][a * 128:b * 128].long())
+            n_ = b - a
+            rec = torch.cat([cc[tok].view(n_, -1), rc[tok].view(n_, -1), gc[tok].view(n_, -1).view(torch.uint8),
+                             gr[tok].view(n_, -1).view(torch.uint8)], 1)
+            d["g_hrec"][a:b].copy_(rec)
+
+    def _glance_fill(self, d, tmp, rows, t0, t1):
+        """memory mode: tokens t0 .. t1 - 1 (encoded, page not complete) from tmp planes into the VRAM fill ring."""
+        if t1 <= t0:
+            return
+        t_ = torch.arange(t0, t1, device=DEV)
+        fr, src = t_ % d["g_cmod"], rows(t_)
+        cc, _, _, rc, _, _, gc, gr = tmp
+        for dst, x in zip((d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"]), (cc, rc, gc, gr)):
+            dst[fr] = x[src]
+
+    def _glance_ring_cluster(self, d, Pp):
+        """the clustered layout of pages 1 .. Pp - 1 from the exact keys still in the ring (the first chunk's tokens)."""
+        from . import glance_mla as gm
+        d["g_tmap"].copy_(torch.arange(d["g_tmap"].numel(), device=DEV, dtype=torch.int32))
+        if self.glance["pages"] == "clustered" and "g_S" in d and Pp >= 3:
+            s_ = d["g_S"] / max(d["g_n"], 1)
+            Mg = s_.view(d["G"], 16 // d["G"], *s_.shape[1:]).mean(1)
+            T = Pp * 128
+            RW = d["f_ring_c"].shape[0]
+            i_ = torch.arange(T, device=DEV) % RW
+            x = torch.cat([d["f_ring_r"][i_].float(), d["f_ring_c"][i_].float()], -1)
+            d["g_tmap"][:T].copy_(gm.cluster_map(x, d["f_ir"][:T].float(), Mg, Pp, T))
+            del x
+        d.pop("g_S", None)
+        d["g_clu"] = True
+
+    def _glance_retire(self, d, lo, hi, npg_to):
+        """encode tokens lo .. hi - 1 from the ring (CB6), summarise layout pages nsum .. npg_to - 1 from the ring; memory
+        mode: their host records, and the encoded tokens of pages >= npg_to into the fill ring."""
+        from . import glance_mla as gm
+        gx, k, mem = gm.gext(), self.kvc, self.glance["mode"] == "memory"
+        RW = d["f_ring_c"].shape[0]
+        tmp = self._glance_tmp_planes(d, RW) if mem else None
+        if hi > lo:
+            a, b = self._glance_enc_args(d, d["f_ring_c"], d["f_ring_r"], tmp)
+            pos = torch.arange(lo, hi, device=DEV) + k["window"]
+            gx.glance_encode(a, b, pos, hi - lo, [k["window"], self.f_gbits], RW, RW if mem else 0)
+        p0 = int(d["g_nsum"])
+        if npg_to > p0:
+            gx.glance_summarize(self._glance_sum_args(d, d["f_ring_c"], d["f_ring_r"]), [0, p0, npg_to - p0, 1, RW])
+            d["g_nsum"].fill_(npg_to)
+            if mem:
+                self._glance_records(d, tmp, lambda t: t % RW, p0, npg_to)
+        if mem:
+            self._glance_fill(d, tmp, lambda t: t % RW, max(lo, npg_to * 128), hi)
+
+    def _glance_pf_retire(self, d, enc, c0):
+        lo, hi, _ = enc
+        if c0 >= PF_CHUNK and not d.get("g_clu", False):            # the first chunk was the prefill split
+            self._glance_ring_cluster(d, max(0, (PF_CHUNK + 1 - 128) // 128))
+        self._glance_retire(d, lo, hi, hi // 128)
+
+    @torch.no_grad()
+    def _glance_pf_boundary(self, P):
+        """after a compressed prefill of P tokens: encode up to P - window, the layout (a prompt within the first chunk),
+        summaries up to npg(P); memory mode: host records, fill ring, an empty page cache, zeroed PCIe counters."""
+        k = self.kvc
+        hi = P - k["window"] + 1
+        npg = max(0, (P + 1 - 128) // 128)
+        for d in self.layers:
+            if d["kind"] != "mla":
+                continue
+            if not d.get("g_clu", False):
+                self._glance_ring_cluster(d, npg)
+            self._glance_retire(d, self.f_enc, max(hi, self.f_enc), npg)
+            if self.glance["mode"] == "memory":
+                self._glance_reset_cache(d)
+                d["g_pcie"].zero_()
+        self.f_enc = max(hi, self.f_enc)
+        self.g_pf = None
+        torch.cuda.synchronize()
+
+    def _glance_pf_scratch(self):
+        """compute mode: decode-kernel scratch for R prompt rows at once (R x 16 x Tmax fp32 logits within 64 MiB)."""
+        R = max(self.maxM, min(64, (64 << 20) // (16 * self.Tmax * 4)))
+        if getattr(self, "g_pf", None) is None or self.g_pf["R"] != R:
+            z = lambda *s, dt=torch.float32: torch.zeros(*s, dtype=dt, device=DEV)
+            NP, rmax = self.g_NP, max(d["r"] for d in self.layers if d["kind"] == "mla")
+            self.g_pf = dict(R=R, est=z(R * 16 * NP), blse=z(R * 16), psc=z(R * NP), plist=z(R * NP, dt=torch.int32),
+                             npsel=z(R, dt=torch.int32), nslot=z(R, dt=torch.int32), cnt=z(R, dt=torch.int32),
+                             qmb=z(R * 16 * NP), thr=z(R * 4), sc=z(R * 16 * self.Tmax), lse=z(R * 16), rank=z(R * self.Tmax),
+                             pm=z(R * NS * 16), pl=z(R * NS * 16), pax=z(R * NS * 16 * rmax), par=z(R * NS * 16 * rmax))
+        return self.g_pf
+
+    def _glance_pf_attn(self, d, qr, ql, M, c0, olat):
+        """the chunk's M prompt rows (positions c0 ..) through the Glance decode kernels in row blocks (compute mode: the
+        prefill scratch's R rows; memory mode: maxM rows, so the union of a block's pages fits the page cache), with
+        the chunk-start rule (cs = c0). Queries rotated as the decode path does (q_rope @ R64^T, q_lat per 128 @ R^T)."""
+        from . import glance_mla as gm
+        gx, mem, g = gm.gext(), self.glance["mode"] == "memory", self.glance
+        r = d["r"]
+        qrr = (qr @ self.f_R64.t()).contiguous()
+        qlr = (ql.view(M, 16, r // 128, 128) @ self.f_R.t()).reshape(M, 16, r).contiguous()
+        pos = self.pf["pos"]
+        if mem:
+            R = self.maxM
+            S = dict(est=self.g_est, blse=self.g_blse, psc=self.g_psc, plist=self.g_plist, npsel=self.g_npsel,
+                     nslot=self.g_nslot, cnt=self.g_cnt, qmb=self.g_qmb, thr=self.g_thr, sc=self.f_sc, lse=self.f_lse,
+                     rank=self.f_lp, pm=self.pm, pl=self.pl, pax=self.f_pax, par=self.f_par)
+        else:
+            S = self._glance_pf_scratch()
+            R = S["R"]
+        for a in range(0, M, R):
+            b = min(M, a + R)
+            sel = [d["g_mu"], d["g_U"], d["g_lr"], S["est"], S["blse"], S["psc"], d["g_p0c"], d["g_p0r"], S["cnt"],
+                   S["lse"], S["sc"], S["pm"], S["pl"], S["pax"], S["par"], self.f_R, olat[a:b], d["g_sq"], d["g_ss"]]
+            t = [d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"], d["f_gc"], d["f_gr"], self.g_glut128,
+                 self.g_glut64, d["f_Mc"], d["f_Mr"], d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"],
+                 d["f_ir"], d["g_tmap"], S["plist"], S["npsel"], S["nslot"], S["qmb"], S["rank"], S["thr"]]
+            if mem:
+                sel += [d["g_spage"], d["g_sstamp"], d["g_pused"], d["g_stepc"], self.g_key, d["g_miss"], d["g_nmiss"],
+                        d["g_hrec"]]
+                t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
+            gx.glance_attn([qr[a:b], ql[a:b], qrr[a:b], qlr[a:b]], pos[a:b], b - a, self.nsf, sel, t,
+                           [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem), c0], self.g_shr,
+                           [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]])
 
     def _graph(self, M, slots):
         self._drop_arena_prefill()
@@ -908,11 +1262,14 @@ class PackedMercuriusEngine:
         return self.graphs[key]
 
     def _snapshot(self):
+        self._nsum_snap = [d["g_nsum"].clone() for d in self.layers if "g_nsum" in d]   # glance: pages summarised
         return [(d["conv"].clone(), d["S"].clone()) for d in self.layers if d["kind"] == "gdn2"]
 
     def _restore(self, snap):
         for d, (cv, S) in zip([d for d in self.layers if d["kind"] == "gdn2"], snap):
             d["conv"].copy_(cv); d["S"].copy_(S)
+        for d, n in zip([d for d in self.layers if "g_nsum" in d], getattr(self, "_nsum_snap", [])):
+            d["g_nsum"].copy_(n)
 
     @torch.no_grad()
     def capture(self, ks=None):

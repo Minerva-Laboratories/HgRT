@@ -1,0 +1,1252 @@
+// Glance page selection + FoveaKV 2+2+2 (CB6) decode read for the Mercurius-0.5 MLA cache (kv="glance").
+//
+// The read is the training student's (Mercurius-Pipeline src/mercurius/quant/glance: reference.py / kernels.py /
+// selector.py / codec.py; docs/PORT_GLANCE_FOVEAKV.md lists every difference). Per decode row m at position t
+// (device-side npos[m]), npg = max(0, (t + 1 - 128) / 128) complete pages older than the window:
+//   1. page estimates   est_h(p) = qs.mu + sigma/2 (sum_r lam_r (qs.U_r)^2 + rho (|qs|^2 - sum_r (qs.U_r)^2)),
+//                       qs = scale [q_rope | q_lat], summaries of KV group g(h) (glance_summarize), pages 1 .. npg-1
+//   2. base lse         exact logits of page 0 + the partial region t' >= npg 128 (page 0 kept exactly for this)
+//   3. selection        'sum' rule: logZ_h = logaddexp(base_h, lse_p(est + ln 128)), psc(p) = lse_h(est + ln 128 -
+//                       logZ_h); page 0 + the top (m - 1) pages, m = min(npg, max(1, ceil(keep npg))), ties included
+//   4. read set (slots) page 0, the selected pages through the layout map tmap, the partial region t' >= npg 128;
+//                       exact: t' < sinks or t' >= exact_from(t) (rule 0: t - 127, rule 1: (t + 1 - 128) / 128 128)
+//   5. coarse pass      every slot: coded at 2 bits (CB6 coarse level), exact from the bf16 ring / sinks
+//   6. rank             per head coarse log-softmax, 'sum' rule rank = lse_h(lp_h) - ln H; coded slots only
+//   7. nested sets      exactly k4 = ceil(f4 cnt), k6 = ceil(f6 cnt) coded slots (cnt = coded slots) by rank, equal
+//                       ranks by ascending slot (the training kernels' exact-n selection; the 6-bit set inside the 4-bit)
+//   8. final pass       every slot at its level, online softmax over splits; merge rotates the coded values back.
+// Codes: per token three 2-bit planes c | p2 | p3 (6-bit CB6 index i6 = c << 4 | p2 << 2 | p3; channel 4j + i at
+// bits 2i of byte j, so 32-bit word w holds channels 16 w + k at bits 2k), int16 gain codes on the fixed 10-bit
+// grid (a 1024-entry fp32 table per chunk width), fp16 unrotated 128-token block means. x_hat = M_b + (g lev s) @ R.
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+namespace {
+constexpr int AH = 16, ARD = 64, PG = 128, RK = 8, CH = 16;
+constexpr float LN128 = 4.852030263919617f;          // log(128)
+
+__constant__ float g_bnd64[63];
+__constant__ float g_lev[84];                           // l2 (4) | l4 (16) | l6 (64), unshrunk
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+  return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+  for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
+  return v;
+}
+// lane l returns the warp sum of v[l >> 1] (HgRT packed_ops.cu warp_sum16_t)
+__device__ __forceinline__ float warp_sum16_t(const float (&v)[16]) {
+  const int lane = threadIdx.x & 31;
+  float a8[8], a4[4], a2[2];
+  const bool u16 = lane & 16, u8 = lane & 8, u4 = lane & 4, u2 = lane & 2;
+#pragma unroll
+  for (int i = 0; i < 8; i++) a8[i] = (u16 ? v[i + 8] : v[i]) + __shfl_xor_sync(0xffffffff, u16 ? v[i] : v[i + 8], 16);
+#pragma unroll
+  for (int i = 0; i < 4; i++) a4[i] = (u8 ? a8[i + 4] : a8[i]) + __shfl_xor_sync(0xffffffff, u8 ? a8[i] : a8[i + 4], 8);
+#pragma unroll
+  for (int i = 0; i < 2; i++) a2[i] = (u4 ? a4[i + 2] : a4[i]) + __shfl_xor_sync(0xffffffff, u4 ? a4[i] : a4[i + 2], 4);
+  float a1 = (u2 ? a2[1] : a2[0]) + __shfl_xor_sync(0xffffffff, u2 ? a2[0] : a2[1], 2);
+  return a1 + __shfl_xor_sync(0xffffffff, a1, 1);
+}
+__device__ __forceinline__ int npg_of(long t) { const long v = (t + 1 - PG) / PG; return v > 0 ? (int)v : 0; }
+// 1 / rms stored fp16 or fp32 (the engine's fovea_ir)
+__device__ __forceinline__ float ldir(const void* p, size_t i, int ir32) {
+  return ir32 ? __ldg(reinterpret_cast<const float*>(p) + i) : __half2float(reinterpret_cast<const half*>(p)[i]);
+}
+// a prompt row of a compressed-prefill chunk starting at cs (cs >= 0) reads [0, nc) coded and [nc, t] exactly, with
+// nc = max(0, (cs - 128) / 128 128) (blocks retire at chunk starts); a decode row (cs < 0) its own rule
+__device__ __forceinline__ int npg_cs(int cs) { const int v = (cs - PG) / PG; return v > 0 ? v : 0; }
+__device__ __forceinline__ long exact_from(long t, int rule) {
+  const long v = rule ? (t + 1 - PG) / PG * PG : t - (PG - 1);
+  return v > 0 ? v : 0;
+}
+__device__ __forceinline__ unsigned fkey(float f) { unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+__device__ __forceinline__ float kfloat(unsigned k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k); }
+
+// k-th largest of v[lo .. hi) (exact radix select over the order-preserving keys; one block, all threads call it).
+// Returns +inf for k <= 0. Integer histograms: the result does not depend on the order of the atomics.
+__device__ float block_kth(const float* v, int lo, int hi, long kk, unsigned* hist, unsigned* sbk) {
+  if (kk <= 0) return INFINITY;
+  unsigned prefix = 0u, mask = 0u, k = (unsigned)kk;
+  for (int sh = 24; sh >= 0; sh -= 8) {
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
+    __syncthreads();
+    for (int s = lo + threadIdx.x; s < hi; s += blockDim.x) {
+      const unsigned key = fkey(v[s]);
+      if ((key & mask) == prefix) atomicAdd(&hist[(key >> sh) & 255u], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+      const int l = threadIdx.x;
+      unsigned c[8], sum = 0u;
+#pragma unroll
+      for (int j = 0; j < 8; j++) { c[j] = hist[255 - 8 * l - j]; sum += c[j]; }
+      unsigned inc = sum;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) { const unsigned x = __shfl_up_sync(0xffffffff, inc, o); if (l >= o) inc += x; }
+      const unsigned hit = __ballot_sync(0xffffffff, inc >= k);
+      if (l == __ffs(hit) - 1) {
+        unsigned above = inc - sum;
+        int j = 0;
+        while (above + c[j] < k) { above += c[j]; j++; }
+        sbk[0] = 255u - 8u * l - j; sbk[1] = k - above;
+      }
+    }
+    __syncthreads();
+    prefix |= sbk[0] << sh; mask |= 255u << sh; k = sbk[1];
+    __syncthreads();
+  }
+  return kfloat(prefix);
+}
+
+// ------------------------------------------------------------------------------------------------ encode (CB6)
+// row m encodes token s = max(pos_m - window, 0) from rows[(.) % RW] (the exact ring in decode; the prompt cache with
+// window 0 and RW >= its length at the prompt boundary): per 128-channel chunk of the latent (and the 64-wide RoPE
+// key as one chunk) the fp16 block mean, y = (x - M) @ R^T, g = |y|, i6 = #(bnd64 < y / g sqrt(w)), the three planes,
+// gain code clamp(floor((log g - lo) / span 2^bits)). Arithmetic as HgRT's fovea_encode (FoveaCodec.encode_codes).
+struct GlEnc {
+  const __nv_bfloat16* rows; int RW, C, hd; const float* R; const float* lo; const float* span;
+  uint8_t* pc; uint8_t* p2; uint8_t* p3; short* gains; int gstride; half* means;
+  int cmod;     // coarse plane / gain rows: s % cmod (0: s); refinement planes p2, p3: row s (memory mode: pinned host)
+};
+
+__global__ void __launch_bounds__(128) glance_encode_k(GlEnc E0, GlEnc E1, int nh0, const long* __restrict__ pos,
+                                                       int window, int nbits) {
+  __shared__ float red[4], sx[128];
+  __shared__ int sidx[128];
+  const int m = blockIdx.x, hb = blockIdx.y, j = threadIdx.x;
+  const GlEnc& E = hb < nh0 ? E0 : E1;
+  const int hh = hb < nh0 ? hb : 0, hd = E.hd, ch = hh * hd + j;
+  const long p = pos[m];
+  const long s = p - window > 0 ? p - window : 0, b0 = s / PG * PG;
+  auto row = [&](long t) { return E.RW ? (size_t)(t % E.RW) : (size_t)t; };
+  if (j < hd) {
+    float a = 0.f;
+    for (int t = 0; t < PG; t++) a += __bfloat162float(E.rows[row(b0 + t) * E.C + ch]);
+    const half mh = __float2half_rn(__fdiv_rn(a, (float)PG));
+    E.means[(size_t)(s / PG) * E.C + ch] = mh;
+    sx[j] = __bfloat162float(E.rows[row(s) * E.C + ch]) - __half2float(mh);
+  }
+  __syncthreads();
+  float yv = 0.f;
+  if (j < hd) for (int k = 0; k < hd; k++) yv = fmaf(sx[k], E.R[j * hd + k], yv);
+  float ss = warp_sum(j < hd ? yv * yv : 0.f);
+  if ((j & 31) == 0) red[j >> 5] = ss;
+  __syncthreads();
+  const float g = __fsqrt_rn(red[0] + red[1] + red[2] + red[3]);
+  const float gc = fmaxf(g, 1e-30f);
+  if (j < hd) {
+    const float z = __fmul_rn(__fdiv_rn(yv, gc), __fsqrt_rn((float)hd));
+    int idx = 0;
+#pragma unroll
+    for (int b = 0; b < 63; b++) idx += g_bnd64[b] < z;
+    sidx[j] = idx;
+  }
+  __syncthreads();
+  if (j < hd && (j & 3) == 0) {
+    uint8_t bc = 0, b2 = 0, b3 = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const int v = sidx[j + i];
+      bc |= (uint8_t)(((v >> 4) & 3) << (2 * i)); b2 |= (uint8_t)(((v >> 2) & 3) << (2 * i)); b3 |= (uint8_t)((v & 3) << (2 * i));
+    }
+    const size_t col = (hh * hd + j) / 4;
+    E.pc[(size_t)(E.cmod ? s % E.cmod : s) * (E.C / 4) + col] = bc;
+    E.p2[(size_t)s * (E.C / 4) + col] = b2; E.p3[(size_t)s * (E.C / 4) + col] = b3;
+  }
+  if (j == 0) {
+    const float n = (float)(1 << nbits);
+    float c = floorf(__fmul_rn(__fdiv_rn((float)log((double)gc) - E.lo[hh], E.span[hh]), n));
+    c = fminf(fmaxf(c, 0.f), n - 1.f);
+    E.gains[(size_t)(E.cmod ? s % E.cmod : s) * E.gstride + hh] = (short)c;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ page summaries
+// One block per (KV group g, page p): keys k_t = ir[t, g] [k_rope_t | c_t] of the page's 128 tokens (layout order
+// tmap[128 p ..]); mean, 6 subspace iterations U <- orth(X^T (X U) / 128) from the start S0[g 128 + p % 128]
+// (selector._start of a complete 128-page group), orth = Cholesky QR twice (fp32), entries whose Cholesky fails or
+// whose result is off orthonormal by > 1e-5 redone by modified Gram-Schmidt twice (= the QR up to column sign);
+// variances lam = |X U_r|^2 / 128, isotropic remainder max(0, (tr - sum lam) / (Da - 8)).
+// mode 0: pages p0 + blockIdx.y. mode 1 (decode): p = nsum[0] if nsum[0] < npg(npos[M - 1]), else nothing.
+// Page 0 is also copied exactly into p0c / p0r (base lse). rows: bf16 (RW: ring modulus, 0 = direct index).
+struct GlSum {
+  const __nv_bfloat16* rc; const __nv_bfloat16* rr; int RW, r, G; const void* ir; int ir32; const int* tmap;
+  const float* S0; float* mu; float* U; float* lr; int NP;
+  uint8_t* sq; half* ss;                // sb 4: (G, NP, 9, Da / 2) nibbles (q + 8, dim 2k low), (G, NP, 9) fp16 scales
+  __nv_bfloat16* p0c; __nv_bfloat16* p0r;
+};
+
+__device__ __forceinline__ void gram36(const float* X, int Da, float* red, float* Gm) {
+  // Gm (8x8) = X^T X, X [d][8] in shared memory
+  float a[36];
+#pragma unroll
+  for (int i = 0; i < 36; i++) a[i] = 0.f;
+  for (int d = threadIdx.x; d < Da; d += blockDim.x) {
+    float x[RK];
+#pragma unroll
+    for (int k = 0; k < RK; k++) x[k] = X[d * RK + k];
+    int q = 0;
+#pragma unroll
+    for (int i = 0; i < RK; i++)
+#pragma unroll
+      for (int j = i; j < RK; j++) { a[q] = fmaf(x[i], x[j], a[q]); q++; }
+  }
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+#pragma unroll
+  for (int i = 0; i < 36; i++) { const float v = warp_sum(a[i]); if (lane == 0) red[w * 36 + i] = v; }
+  __syncthreads();
+  if (threadIdx.x < 36) {
+    float s = 0.f;
+    for (int k = 0; k < nw; k++) s += red[k * 36 + threadIdx.x];
+    int q = threadIdx.x, i = 0;
+    while (q >= RK - i) { q -= RK - i; i++; }
+    const int j = i + q;
+    Gm[i * RK + j] = s; Gm[j * RK + i] = s;
+  }
+  __syncthreads();
+}
+
+// X (Da x 8, shared) <- X R^-1 with R^T R = X^T X (upper Cholesky); returns false if the Cholesky fails
+__device__ bool cholqr_pass(float* X, int Da, float* red, float* Gm, float* Ri, int* flag) {
+  gram36(X, Da, red, Gm);
+  if (threadIdx.x == 0) {
+    float R[RK][RK];
+    int ok = 1;
+    for (int i = 0; i < RK; i++) for (int j = 0; j < RK; j++) R[i][j] = 0.f;
+    for (int j = 0; j < RK; j++) {
+      float s = Gm[j * RK + j];
+      for (int k = 0; k < j; k++) s -= R[k][j] * R[k][j];
+      if (!(s > 0.f)) { ok = 0; break; }
+      const float d = sqrtf(s);
+      R[j][j] = d;
+      for (int i = j + 1; i < RK; i++) {
+        float t = Gm[j * RK + i];
+        for (int k = 0; k < j; k++) t -= R[k][j] * R[k][i];
+        R[j][i] = t / d;
+      }
+    }
+    for (int i = 0; i < RK * RK; i++) Ri[i] = 0.f;
+    if (ok) {                                           // R^-1 (upper), column by column
+      for (int c = 0; c < RK; c++) {
+        for (int i = c; i >= 0; i--) {
+          float t = (i == c) ? 1.f : 0.f;
+          for (int k = i + 1; k <= c; k++) t -= R[i][k] * Ri[k * RK + c];
+          Ri[i * RK + c] = t / R[i][i];
+        }
+      }
+    }
+    flag[0] = ok;
+  }
+  __syncthreads();
+  const bool ok = flag[0];
+  if (ok) {
+    for (int d = threadIdx.x; d < Da; d += blockDim.x) {
+      float x[RK], y[RK];
+#pragma unroll
+      for (int k = 0; k < RK; k++) x[k] = X[d * RK + k];
+#pragma unroll
+      for (int k = 0; k < RK; k++) { float s = 0.f; for (int j = 0; j <= k; j++) s = fmaf(x[j], Ri[j * RK + k], s); y[k] = s; }
+#pragma unroll
+      for (int k = 0; k < RK; k++) X[d * RK + k] = y[k];
+    }
+  }
+  __syncthreads();
+  return ok;
+}
+
+__device__ void mgs(float* X, int Da, float* red) {         // modified Gram-Schmidt on the columns of X (Da x 8)
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  auto bdot = [&](int a, int b) {
+    float s = 0.f;
+    for (int d = threadIdx.x; d < Da; d += blockDim.x) s = fmaf(X[d * RK + a], X[d * RK + b], s);
+    s = warp_sum(s);
+    __syncthreads();
+    if (lane == 0) red[w] = s;
+    __syncthreads();
+    float t = 0.f;
+    for (int k = 0; k < nw; k++) t += red[k];
+    __syncthreads();
+    return t;
+  };
+  for (int k = 0; k < RK; k++) {
+    for (int j = 0; j < k; j++) {
+      const float c = bdot(j, k);
+      for (int d = threadIdx.x; d < Da; d += blockDim.x) X[d * RK + k] -= c * X[d * RK + j];
+      __syncthreads();
+    }
+    const float n = sqrtf(bdot(k, k));
+    const float inv = 1.f / fmaxf(n, 1e-30f);
+    for (int d = threadIdx.x; d < Da; d += blockDim.x) X[d * RK + k] *= inv;
+    __syncthreads();
+  }
+}
+
+__global__ void __launch_bounds__(256) glance_summarize_k(GlSum S, int mode, int p0, const long* __restrict__ npos, int M,
+                                                          int* __restrict__ nsum) {
+  extern __shared__ float sm[];
+  const int g = blockIdx.x, r = S.r, Da = ARD + r;
+  int p;
+  if (mode == 1) {
+    p = nsum[0];
+    if (p >= npg_of(npos[M - 1])) return;
+  } else p = p0 + blockIdx.y;
+  float* U = sm;                       // [Da][8]
+  float* A = U + Da * RK;              // [Da][8] the orthonormalisation's input (fallback)
+  float* W = A + Da * RK;              // [128][8]
+  float* mu = W + PG * RK;             // [Da]
+  float* sir = mu + Da;                // [128]
+  float* red = sir + PG;               // [8 * 36]
+  float* Gm = red + 8 * 36;            // [64]
+  float* Ri = Gm + RK * RK;            // [64]
+  __shared__ int stok[PG], flag[1];
+  const int tid = threadIdx.x;
+  for (int j = tid; j < PG; j += blockDim.x) {
+    const int t = S.tmap[(size_t)p * PG + j];
+    stok[j] = t;
+    sir[j] = ldir(S.ir, (size_t)t * S.G + g, S.ir32);
+  }
+  __syncthreads();
+  auto rowi = [&](int t) { return S.RW ? (size_t)(t % S.RW) : (size_t)t; };
+  auto X = [&](int j, int d) {         // ir_t x_t[d] (fp32 product of the bf16 value and the cached 1/rms)
+    const size_t ri = rowi(stok[j]);
+    const float x = d < ARD ? __bfloat162float(S.rr[ri * ARD + d]) : __bfloat162float(S.rc[ri * r + d - ARD]);
+    return x * sir[j];
+  };
+  if (p == 0 && g == 0) {              // page 0 exactly (contiguous tokens 0..127)
+    for (int i = tid; i < PG * r; i += blockDim.x) S.p0c[i] = S.rc[rowi(i / r) * r + i % r];
+    for (int i = tid; i < PG * ARD; i += blockDim.x) S.p0r[i] = S.rr[rowi(i / ARD) * ARD + i % ARD];
+  }
+  for (int d = tid; d < Da; d += blockDim.x) {
+    float a = 0.f;
+    for (int j = 0; j < PG; j++) a += X(j, d);
+    mu[d] = a / (float)PG;
+  }
+  const float* s0 = S.S0 + ((size_t)g * PG + (p % PG)) * Da * RK;
+  for (int i = tid; i < Da * RK; i += blockDim.x) U[i] = s0[i];
+  __syncthreads();
+  for (int it = 0; it <= 6; it++) {
+    // W = Xc U
+    for (int o = tid; o < PG * RK; o += blockDim.x) {
+      const int j = o / RK, k = o % RK;
+      float a = 0.f;
+      for (int d = 0; d < Da; d++) a = fmaf(X(j, d) - mu[d], U[d * RK + k], a);
+      W[o] = a;
+    }
+    __syncthreads();
+    if (it == 6) break;
+    // A = Xc^T W / 128
+    for (int d = tid; d < Da; d += blockDim.x) {
+      float a[RK];
+#pragma unroll
+      for (int k = 0; k < RK; k++) a[k] = 0.f;
+      for (int j = 0; j < PG; j++) {
+        const float x = X(j, d) - mu[d];
+#pragma unroll
+        for (int k = 0; k < RK; k++) a[k] = fmaf(x, W[j * RK + k], a[k]);
+      }
+#pragma unroll
+      for (int k = 0; k < RK; k++) { A[d * RK + k] = a[k] / (float)PG; U[d * RK + k] = a[k] / (float)PG; }
+    }
+    __syncthreads();
+    bool ok = cholqr_pass(U, Da, red, Gm, Ri, flag);
+    if (ok) ok = cholqr_pass(U, Da, red, Gm, Ri, flag);
+    if (ok) {                                        // orthonormal to 1e-5?
+      gram36(U, Da, red, Gm);
+      if (tid == 0) {
+        float e = 0.f;
+        for (int i = 0; i < RK; i++) for (int j = 0; j < RK; j++) e = fmaxf(e, fabsf(Gm[i * RK + j] - (i == j ? 1.f : 0.f)));
+        flag[0] = e <= 1e-5f;
+      }
+      __syncthreads();
+      ok = flag[0];
+      __syncthreads();
+    }
+    if (!ok) {
+      for (int i = tid; i < Da * RK; i += blockDim.x) U[i] = A[i];
+      __syncthreads();
+      mgs(U, Da, red);
+      mgs(U, Da, red);
+    }
+  }
+  // variances, total variance, outputs
+  const int lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
+  float tr = 0.f;
+  for (int i = tid; i < PG * Da; i += blockDim.x) { const float x = X(i / Da, i % Da) - mu[i % Da]; tr = fmaf(x, x, tr); }
+  tr = warp_sum(tr);
+  if (lane == 0) red[w] = tr;
+  __syncthreads();
+  if (tid < RK) {
+    float l = 0.f;
+    for (int j = 0; j < PG; j++) l = fmaf(W[j * RK + tid], W[j * RK + tid], l);
+    Gm[tid] = l / (float)PG;
+  }
+  __syncthreads();
+  const size_t pg = (size_t)g * S.NP + p;
+  if (tid == 0) {
+    float t = 0.f, ls = 0.f;
+    for (int k = 0; k < nw; k++) t += red[k];
+    t /= (float)PG;
+    for (int k = 0; k < RK; k++) { S.lr[pg * (RK + 1) + k] = Gm[k]; ls += Gm[k]; }
+    S.lr[pg * (RK + 1) + RK] = fmaxf((t - ls) / (float)(Da - RK), 0.f);
+  }
+  if (!S.sq) {
+    for (int d = tid; d < Da; d += blockDim.x) {
+      S.mu[pg * Da + d] = mu[d];
+#pragma unroll
+      for (int k = 0; k < RK; k++) S.U[(pg * RK + k) * Da + d] = U[d * RK + k];
+    }
+    return;
+  }
+  // 4-bit ("s4", FoveaKV-paper-work e2e_ppl._qsym): per vector s = fp16(absmax / 7), q = round(x / s) in [-7, 7]
+  for (int v = 0; v < RK + 1; v++) {
+    __syncthreads();
+    float a = 0.f;
+    for (int d = tid; d < Da; d += blockDim.x) a = fmaxf(a, fabsf(v == 0 ? mu[d] : U[d * RK + v - 1]));
+    a = warp_max(a);
+    if (lane == 0) red[w] = a;
+    __syncthreads();
+    float am = 0.f;
+    for (int k = 0; k < nw; k++) am = fmaxf(am, red[k]);
+    const half sh = __float2half_rn(__fdiv_rn(am, 7.f));
+    const float sc = fmaxf(__half2float(sh), 1e-30f);
+    if (tid == 0) S.ss[pg * (RK + 1) + v] = sh;
+    uint8_t* dst = S.sq + (pg * (RK + 1) + v) * (size_t)(Da / 2);
+    for (int d2 = tid; d2 < Da / 2; d2 += blockDim.x) {
+      int q[2];
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        const float x = v == 0 ? mu[2 * d2 + i] : U[(2 * d2 + i) * RK + v - 1];
+        q[i] = (int)fminf(fmaxf(rintf(__fdiv_rn(x, sc)), -7.f), 7.f) + 8;
+      }
+      dst[d2] = (uint8_t)(q[0] | (q[1] << 4));
+    }
+  }
+}
+
+__global__ void glance_sum_commit_k(const long* __restrict__ npos, int M, int* __restrict__ nsum) {
+  if (threadIdx.x == 0 && nsum[0] < npg_of(npos[M - 1])) nsum[0] += 1;
+}
+
+// ------------------------------------------------------------------------------------------------ selection
+// est[m][h][p] for candidate pages 1 <= p < npg (grid (ns, M), 16 warps = heads)
+__global__ void __launch_bounds__(16 * 32) glance_score_k(const float* __restrict__ qr, const float* __restrict__ ql, int r,
+    const long* __restrict__ npos, float scale, float sigma, const float* __restrict__ smu, const float* __restrict__ sU,
+    const float* __restrict__ slr, int NP, int G, float* __restrict__ est, int ns, const uint8_t* __restrict__ sq,
+    const half* __restrict__ ss, int cs) {
+  const int m = blockIdx.y, h = threadIdx.x >> 5, lane = threadIdx.x & 31, g = h / (AH / G);
+  const int npg = cs >= 0 ? npg_cs(cs) : npg_of(npos[m]), Da = ARD + r, NE = (ARD + 640) / 32;
+  if (npg < 2) return;
+  float q[NE];
+  float qq = 0.f;
+#pragma unroll
+  for (int e = 0; e < NE; e++) {
+    const int d = lane + 32 * e;
+    float v = 0.f;
+    if (d < Da) v = scale * (d < ARD ? qr[((size_t)m * AH + h) * ARD + d] : ql[((size_t)m * AH + h) * r + d - ARD]);
+    q[e] = v;
+    qq = fmaf(v, v, qq);
+  }
+  qq = warp_sum(qq);
+  for (int p = 1 + blockIdx.x; p < npg; p += ns) {
+    const size_t pg = (size_t)g * NP + p;
+    float a = 0.f, z[RK];
+    if (sq) {                                          // 4-bit summaries: value = (nibble - 8) * fp16 scale
+      const uint8_t* qv = sq + pg * (RK + 1) * (size_t)(Da / 2);
+      const half* sv_ = ss + pg * (RK + 1);
+      float acc[RK + 1];
+#pragma unroll
+      for (int v = 0; v < RK + 1; v++) {
+        const float sc = fmaxf(__half2float(sv_[v]), 1e-30f);
+        const uint8_t* row = qv + (size_t)v * (Da / 2);
+        float b = 0.f;
+#pragma unroll
+        for (int e = 0; e < NE; e++) {
+          const int d = lane + 32 * e;
+          if (d < Da) b = fmaf(q[e], (float)((int)((row[d >> 1] >> (4 * (d & 1))) & 15) - 8) * sc, b);
+        }
+        acc[v] = b;
+      }
+      a = acc[0];
+#pragma unroll
+      for (int k = 0; k < RK; k++) z[k] = acc[k + 1];
+    } else {
+      const float* mu = smu + pg * Da;
+      const float* U = sU + pg * RK * Da;
+#pragma unroll
+      for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; if (d < Da) a = fmaf(q[e], mu[d], a); }
+#pragma unroll
+      for (int k = 0; k < RK; k++) {
+        float b = 0.f;
+#pragma unroll
+        for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; if (d < Da) b = fmaf(q[e], U[k * Da + d], b); }
+        z[k] = b;
+      }
+    }
+    a = warp_sum(a);
+#pragma unroll
+    for (int k = 0; k < RK; k++) z[k] = warp_sum(z[k]);
+    if (lane == 0) {
+      const float* l = slr + pg * (RK + 1);
+      float s1 = 0.f, s2 = 0.f;
+#pragma unroll
+      for (int k = 0; k < RK; k++) { const float z2 = z[k] * z[k]; s1 = fmaf(l[k], z2, s1); s2 += z2; }
+      const float quad = s1 + l[RK] * (qq - s2);
+      est[((size_t)m * AH + h) * NP + p] = a + sigma / 2.f * quad;
+    }
+  }
+}
+
+// base lse per (row, head): exact logits of page 0 (p0c / p0r) + the partial region (ring), grid M, 16 warps
+__global__ void __launch_bounds__(16 * 32) glance_blse_k(const float* __restrict__ qr, const float* __restrict__ ql, int r,
+    const long* __restrict__ npos, float scale, const __nv_bfloat16* __restrict__ p0c, const __nv_bfloat16* __restrict__ p0r,
+    const __nv_bfloat16* __restrict__ ring_c, const __nv_bfloat16* __restrict__ ring_r, int RW, const void* __restrict__ ir, int ir32, int cs,
+    int G, float* __restrict__ blse) {
+  const int m = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31, g = h / (AH / G);
+  const long t = npos[m];
+  const int npg = cs >= 0 ? npg_cs(cs) : npg_of(t);
+  if (npg < 1) return;
+  constexpr int NE = 640 / 32;
+  float q[NE], qk[2];
+#pragma unroll
+  for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; q[e] = d < r ? scale * ql[((size_t)m * AH + h) * r + d] : 0.f; }
+#pragma unroll
+  for (int e = 0; e < 2; e++) qk[e] = scale * qr[((size_t)m * AH + h) * ARD + lane + 32 * e];
+  float mx = -INFINITY, sm = 0.f;
+  const long lo = (long)npg * PG;
+  const long n = PG + (t - lo + 1);
+  for (long i = 0; i < n; i++) {
+    const long tok = i < PG ? i : lo + (i - PG);
+    const __nv_bfloat16* xc = i < PG ? p0c + (size_t)i * r : ring_c + (size_t)(tok % RW) * r;
+    const __nv_bfloat16* xr = i < PG ? p0r + (size_t)i * ARD : ring_r + (size_t)(tok % RW) * ARD;
+    float a = 0.f;
+#pragma unroll
+    for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; if (d < r) a = fmaf(q[e], __bfloat162float(xc[d]), a); }
+#pragma unroll
+    for (int e = 0; e < 2; e++) a = fmaf(qk[e], __bfloat162float(xr[lane + 32 * e]), a);
+    a = warp_sum(a) * ldir(ir, (size_t)tok * G + g, ir32);
+    const float nm = fmaxf(mx, a);
+    sm = sm * __expf(mx - nm) + __expf(a - nm);
+    mx = nm;
+  }
+  if (lane == 0) blse[m * AH + h] = mx + logf(sm);
+}
+
+// per row (one block of 1024): page scores, top (m - 1) candidates + page 0, the ascending page list, slot count
+__global__ void __launch_bounds__(1024) glance_select_k(const float* __restrict__ est, const float* __restrict__ blse,
+    const long* __restrict__ npos, int NP, float keep, float* __restrict__ psc, int* __restrict__ plist,
+    int* __restrict__ npsel, int* __restrict__ nslot, int* __restrict__ cnt, int cs) {
+  const int m = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  const long t = npos[m];
+  const int npg = cs >= 0 ? npg_cs(cs) : npg_of(t);
+  __shared__ float logZ[AH];
+  __shared__ unsigned hist[256], sbk[2];
+  __shared__ int wcnt[32], base;
+  if (tid == 0) cnt[m] = 0;
+  if (npg < 1) {
+    if (tid == 0) { npsel[m] = 0; nslot[m] = (int)(t + 1); }
+    return;
+  }
+  const float* E = est + (size_t)m * AH * NP;
+  float* ps = psc + (size_t)m * NP;
+  if (w < AH) {                                          // warp h: logZ_h
+    float mx = -INFINITY;
+    for (int p = 1 + lane; p < npg; p += 32) mx = fmaxf(mx, E[w * NP + p] + LN128);
+    mx = warp_max(mx);
+    float s = 0.f;
+    if (mx > -INFINITY) for (int p = 1 + lane; p < npg; p += 32) s += expf(E[w * NP + p] + LN128 - mx);
+    s = warp_sum(s);
+    const float lp = mx > -INFINITY ? mx + logf(s) : -INFINITY;
+    const float b = blse[m * AH + w];
+    const float hi = fmaxf(b, lp);
+    if (lane == 0) logZ[w] = hi == -INFINITY ? -INFINITY : hi + log1pf(expf(-fabsf(b - lp)));
+  }
+  __syncthreads();
+  for (int p = 1 + tid; p < npg; p += blockDim.x) {
+    float v[AH], mx = -INFINITY;
+#pragma unroll
+    for (int h = 0; h < AH; h++) { v[h] = E[h * NP + p] + LN128 - logZ[h]; mx = fmaxf(mx, v[h]); }
+    float s = 0.f;
+#pragma unroll
+    for (int h = 0; h < AH; h++) s += expf(v[h] - mx);
+    ps[p] = mx + logf(s);
+  }
+  __syncthreads();
+  int mm = (int)ceilf(keep * (float)npg);
+  mm = mm < 1 ? 1 : mm;
+  mm = mm < npg ? mm : npg;
+  const float th = block_kth(ps, 1, npg, mm - 1, hist, sbk);
+  if (tid == 0) { plist[(size_t)m * NP] = 0; base = 1; }
+  __syncthreads();
+  for (int p0 = 1; p0 < npg; p0 += blockDim.x) {
+    const int p = p0 + tid;
+    const bool f = p < npg && ps[p] >= th;
+    const unsigned b = __ballot_sync(0xffffffff, f);
+    if (lane == 0) wcnt[w] = __popc(b);
+    __syncthreads();
+    int off = base;
+    for (int k = 0; k < w; k++) off += wcnt[k];
+    if (f) plist[(size_t)m * NP + off + __popc(b & ((1u << lane) - 1u))] = p;
+    __syncthreads();
+    if (tid == 0) { int s = 0; for (int k = 0; k < 32; k++) s += wcnt[k]; base += s; }
+    __syncthreads();
+  }
+  if (tid == 0) { npsel[m] = base; nslot[m] = base * PG + (int)(t + 1 - (long)npg * PG); }
+}
+
+// q . M_b (unrotated, fp16 means) per row, head and block b <= t / 128: grid (NB / 8, M), 8 warps = blocks
+__global__ void __launch_bounds__(256) glance_qmb_k(const float* __restrict__ qr, const float* __restrict__ ql, int r,
+    const long* __restrict__ npos, const half* __restrict__ Mc, const half* __restrict__ Mr, int NB, float* __restrict__ qmb) {
+  const int m = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, b = blockIdx.x * 8 + w;
+  if ((long)b * PG > npos[m] || b >= NB) return;
+  constexpr int NE = 640 / 32;
+  float mc[NE], mr[2];
+#pragma unroll
+  for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; mc[e] = d < r ? __half2float(Mc[(size_t)b * r + d]) : 0.f; }
+#pragma unroll
+  for (int e = 0; e < 2; e++) mr[e] = __half2float(Mr[(size_t)b * ARD + lane + 32 * e]);
+  for (int h = 0; h < AH; h++) {
+    float a = 0.f;
+#pragma unroll
+    for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; if (d < r) a = fmaf(ql[((size_t)m * AH + h) * r + d], mc[e], a); }
+#pragma unroll
+    for (int e = 0; e < 2; e++) a = fmaf(qr[((size_t)m * AH + h) * ARD + lane + 32 * e], mr[e], a);
+    a = warp_sum(a);
+    if (lane == 0) qmb[((size_t)m * AH + h) * NB + b] = a;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ the read
+struct GlRead {
+  const uint8_t* cc; const uint8_t* c2; const uint8_t* c3;       // latent planes (Tmax, r / 4)
+  const uint8_t* rc; const uint8_t* r2; const uint8_t* r3;       // RoPE planes (Tmax, 16)
+  const short* gc; const short* gr;                              // gain codes (Tmax, r / 128), (Tmax)
+  const float* glut128; const float* glut64;                     // gain tables: g / sqrt(w)
+  const half* Mc; const half* Mr;                                // block means
+  const __nv_bfloat16* sink_c; const __nv_bfloat16* sink_r; const __nv_bfloat16* ring_c; const __nv_bfloat16* ring_r;
+  const void* ir; const int* tmap; const int* plist; const int* npsel; const int* nslot;
+  const float* qmb; const float* rank; const float* thr;
+  int RW, sinks, rule, G, NP, NB, Tmax;
+  float sk[3], sv[3];                                            // shrinkage per level (2, 4, 6 bits): keys, values
+  // storage: cmod > 0: the plane-1 / gain arrays above are a ring of cmod rows (row = token % cmod: memory mode's fill
+  // ring; the refinement planes c2 / c3 / r2 / r3 stay token-indexed, in pinned host memory in memory mode);
+  // mem: page slots read plane 1 / gains from the VRAM cache slot of their page (record layout below); pcie: [fetch,
+  // refine, write] byte counters
+  int cmod, mem, RB, ir32, cs;                                  // cs >= 0: prompt rows of the chunk at cs
+  const uint8_t* cache; const int* page_slot; unsigned long long* pcie;
+};
+// page record (host pool and VRAM cache slots), one per layout page, 128-B multiple for r = 384 / 512 / 640:
+//   [latent plane 1: 128 x r/4][RoPE plane 1: 128 x 16][latent gain codes: 128 x r/128 int16][RoPE gain codes: 128 int16]
+__host__ __device__ __forceinline__ int rec_bytes(int r) { return PG * (r / 4 + 16) + PG * (r / 128 + 1) * 2; }
+__host__ __device__ __forceinline__ int ref_bytes(int r) { return 2 * (r / 4 + 16); }
+
+__device__ __forceinline__ long slot_tok(const GlRead& F, int m, int s, int nps, int npg) {
+  return s < nps * PG ? (long)F.tmap[(size_t)F.plist[(size_t)m * F.NP + (s >> 7)] * PG + (s & (PG - 1))]
+                      : (long)npg * PG + (s - nps * PG);
+}
+
+// PASS 1: coarse scores of every slot -> sc. PASS 2: every slot at its level -> split partials (m, l, ax, ar).
+template <int AR, int PASS>
+__global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict__ qr, const float* __restrict__ ql,
+    const float* __restrict__ qrr, const float* __restrict__ qlr, const long* __restrict__ npos, float scale, GlRead F,
+    float* __restrict__ sc, int ns, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pax,
+    float* __restrict__ par) {
+  constexpr int NH = AR / 128, WPT = AR / 16, NE = AR / 32;
+  const int m = blockIdx.y, tid = threadIdx.x, lane = tid & 31, h = tid >> 5;
+  const long t = npos[m];
+  const int npg = F.cs >= 0 ? npg_cs(F.cs) : npg_of(t), nps = F.npsel[m], nsl = F.nslot[m], nun = (nsl + CH - 1) / CH;
+  const long exf = F.cs >= 0 ? (long)npg * PG : exact_from(t, F.rule);
+  __shared__ float sv[CH][AR + 4], svr[CH][ARD + 4];
+  __shared__ float sg[CH][NH], sgr[CH], sir[CH][AH], slut[84];
+  __shared__ long stok[CH];
+  __shared__ int tier[CH], sblk[CH], uni;
+  __shared__ const uint8_t *pa1[CH], *pa2[CH], *pa3[CH], *pb1[CH], *pb2[CH], *pb3[CH];
+  __shared__ const short* pgl[CH];
+  unsigned long long rfb = 0;                           // refinement bytes read from the host (memory mode)
+  if (tid < 84) slut[tid] = g_lev[tid];
+  float qv[NE], qk[2], qvr[NE], qkr[2];
+#pragma unroll
+  for (int e = 0; e < NE; e++) {
+    qv[e] = ql[((size_t)m * AH + h) * AR + lane + 32 * e];
+    qvr[e] = qlr[((size_t)m * AH + h) * AR + lane + 32 * e];
+  }
+#pragma unroll
+  for (int e = 0; e < 2; e++) {
+    qk[e] = qr[((size_t)m * AH + h) * ARD + lane + 32 * e];
+    qkr[e] = qrr[((size_t)m * AH + h) * ARD + lane + 32 * e];
+  }
+  const float th4 = PASS == 2 ? F.thr[m * 4] : 0.f, th6 = PASS == 2 ? F.thr[m * 4 + 1] : 0.f;
+  const int tie4 = PASS == 2 ? __float_as_int(F.thr[m * 4 + 2]) : -1, tie6 = PASS == 2 ? __float_as_int(F.thr[m * 4 + 3]) : -1;
+  float rm = -INFINITY, rl = 0.f, ax[NE], ar[NE];
+#pragma unroll
+  for (int e = 0; e < NE; e++) { ax[e] = 0.f; ar[e] = 0.f; }
+  float* scr = sc + ((size_t)m * AH + h) * F.Tmax;
+  const float* qmbr = F.qmb + ((size_t)m * AH + h) * F.NB;
+  for (int u = blockIdx.x; u < nun; u += ns) {
+    const int s0 = u * CH, tn = min(CH, nsl - s0);
+    __syncthreads();
+    if (tid < CH) {
+      int tr = -1;
+      long tok = 0;
+      if (tid < tn) {
+        const int sl = s0 + tid;
+        tok = slot_tok(F, m, sl, nps, npg);
+        const bool A = tok < F.sinks || tok >= exf;
+        if (A) tr = 0;
+        else if (PASS == 1) tr = 1;
+        else { const float rk = F.rank[(size_t)m * F.Tmax + sl];
+               const bool in6 = rk > th6 || (rk == th6 && sl <= tie6), in4 = rk > th4 || (rk == th4 && sl <= tie4);
+               tr = in6 ? 3 : (in4 ? 2 : 1); }
+        const uint8_t *a1, *b1; const short *gl, *gr_;
+        if (F.mem && sl < nps * PG) {                   // a page slot: plane 1 and gains from its page's cache slot
+          const int pg = F.plist[(size_t)m * F.NP + (sl >> 7)], j = sl & (PG - 1);
+          const uint8_t* base = F.cache + (size_t)F.page_slot[pg] * F.RB;
+          a1 = base + (size_t)j * (AR / 4); b1 = base + (size_t)PG * (AR / 4) + j * 16;
+          gl = reinterpret_cast<const short*>(base + (size_t)PG * (AR / 4 + 16)) + j * NH;
+          gr_ = reinterpret_cast<const short*>(base + (size_t)PG * (AR / 4 + 16) + PG * NH * 2) + j;
+        } else {                                        // per-token arrays (memory mode: the VRAM fill ring)
+          const size_t row = F.cmod ? (size_t)(tok % F.cmod) : (size_t)tok;
+          a1 = F.cc + row * (AR / 4); b1 = F.rc + row * (ARD / 4);
+          gl = F.gc + row * NH; gr_ = F.gr + row;
+        }
+        // refinement planes at the token row: VRAM (compute mode) or pinned host, read over PCIe (memory mode, as the
+        // FoveaKV GQA offload reads its residual planes)
+        const uint8_t *a2 = F.c2 + (size_t)tok * (AR / 4), *a3 = F.c3 + (size_t)tok * (AR / 4);
+        const uint8_t *b2 = F.r2 + (size_t)tok * (ARD / 4), *b3 = F.r3 + (size_t)tok * (ARD / 4);
+        if (F.mem && PASS == 2 && tr >= 2) rfb += tr == 2 ? AR / 4 + 16 : 2 * (AR / 4 + 16);
+        pa1[tid] = a1; pa2[tid] = a2; pa3[tid] = a3; pb1[tid] = b1; pb2[tid] = b2; pb3[tid] = b3; pgl[tid] = gl;
+        if (tr != 0) sgr[tid] = F.glut64[*gr_];
+      }
+      stok[tid] = tok; tier[tid] = tr; sblk[tid] = (int)(tok / PG);
+    }
+    __syncthreads();
+    if (tid < tn * NH) { const int tt = tid / NH, c = tid % NH; if (tier[tt] != 0) sg[tt][c] = F.glut128[pgl[tt][c]]; }
+    if (tid < tn * AH) { const int tt = tid / AH, hh = tid % AH; sir[tt][hh] = ldir(F.ir, stok[tt] * F.G + hh / (AH / F.G), F.ir32); }
+    if (tid == 0) {                                     // one block mean for every coded token of the unit?
+      int b = -1, ok = 1, ref = 0;
+      for (int tt = 0; tt < tn; tt++) if (tier[tt] > 0) { if (b < 0) b = sblk[tt]; else if (sblk[tt] != b) ok = 0; }
+      for (int tt = 0; tt < tn; tt++) ref |= tier[tt] > 1;
+      uni = (ok ? 1 : 0) | (ref ? 2 : 0) | (b < 0 ? 4 : 0);
+    }
+    __syncthreads();
+    // decode: coded -> g lev (rotated, unshrunk); exact -> the bf16 row (unrotated)
+    for (int wi = tid; wi < tn * WPT; wi += 16 * 32) {
+      const int tt = wi / WPT, wj = wi % WPT, tr = tier[tt];
+      const long tok = stok[tt];
+      float* dst = &sv[tt][wj * 16];
+      if (tr == 0) {
+        const __nv_bfloat16* src = tok < F.sinks ? F.sink_c + (size_t)tok * AR : F.ring_c + (size_t)(tok % F.RW) * AR;
+#pragma unroll
+        for (int k = 0; k < 16; k++) dst[k] = __bfloat162float(src[wj * 16 + k]);
+      } else {
+        const float g = sg[tt][wj >> 3];
+        const uint32_t c = reinterpret_cast<const uint32_t*>(pa1[tt])[wj];
+        uint32_t a2 = 0, a3 = 0;
+        if (tr >= 2) a2 = reinterpret_cast<const uint32_t*>(pa2[tt])[wj];
+        if (tr == 3) a3 = reinterpret_cast<const uint32_t*>(pa3[tt])[wj];
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+          const int ci = (c >> (2 * k)) & 3;
+          const int li = tr == 1 ? ci : (tr == 2 ? 4 + ((ci << 2) | ((a2 >> (2 * k)) & 3))
+                                                 : 20 + ((ci << 4) | (((a2 >> (2 * k)) & 3) << 2) | ((a3 >> (2 * k)) & 3)));
+          dst[k] = slut[li] * g;
+        }
+      }
+    }
+    if (tid < tn * 4) {                                 // RoPE key: 4 words of 16 channels per token
+      const int tt = tid / 4, wj = tid % 4, tr = tier[tt];
+      const long tok = stok[tt];
+      float* dst = &svr[tt][wj * 16];
+      if (tr == 0) {
+        const __nv_bfloat16* src = tok < F.sinks ? F.sink_r + (size_t)tok * ARD : F.ring_r + (size_t)(tok % F.RW) * ARD;
+#pragma unroll
+        for (int k = 0; k < 16; k++) dst[k] = __bfloat162float(src[wj * 16 + k]);
+      } else {
+        const float g = sgr[tt];
+        const uint32_t c = reinterpret_cast<const uint32_t*>(pb1[tt])[wj];
+        uint32_t a2 = 0, a3 = 0;
+        if (tr >= 2) a2 = reinterpret_cast<const uint32_t*>(pb2[tt])[wj];
+        if (tr == 3) a3 = reinterpret_cast<const uint32_t*>(pb3[tt])[wj];
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+          const int ci = (c >> (2 * k)) & 3;
+          const int li = tr == 1 ? ci : (tr == 2 ? 4 + ((ci << 2) | ((a2 >> (2 * k)) & 3))
+                                                 : 20 + ((ci << 4) | (((a2 >> (2 * k)) & 3) << 2) | ((a3 >> (2 * k)) & 3)));
+          dst[k] = slut[li] * g;
+        }
+      }
+    }
+    __syncthreads();
+    const int my = lane >> 1;
+    const bool valid = my < tn;
+    float dm;
+    if (PASS == 2 && !(uni & 2)) {                      // nothing refined: the coarse pass's scores (same arithmetic)
+      dm = valid ? scr[s0 + my] : 0.f;
+    } else {
+      float s[CH];
+#pragma unroll
+      for (int tt = 0; tt < CH; tt++) {
+        float a = 0.f;
+        if (tt < tn) {
+          if (tier[tt] == 0) {
+#pragma unroll
+            for (int e = 0; e < NE; e++) a = fmaf(qv[e], sv[tt][lane + 32 * e], a);
+#pragma unroll
+            for (int e = 0; e < 2; e++) a = fmaf(qk[e], svr[tt][lane + 32 * e], a);
+          } else {
+#pragma unroll
+            for (int e = 0; e < NE; e++) a = fmaf(qvr[e], sv[tt][lane + 32 * e], a);
+#pragma unroll
+            for (int e = 0; e < 2; e++) a = fmaf(qkr[e], svr[tt][lane + 32 * e], a);
+          }
+        }
+        s[tt] = a;
+      }
+      dm = warp_sum16_t(s);
+      if (valid) {
+        const int tr = tier[my];
+        if (tr != 0) dm = qmbr[sblk[my]] + F.sk[tr - 1] * dm;
+        dm *= scale * sir[my][h];
+      }
+    }
+    if (PASS == 1) {
+      if (!(lane & 1) && valid) scr[s0 + my] = dm;
+      continue;
+    }
+    float mx = valid ? dm : -INFINITY;
+    mx = warp_max(mx);
+    const float nm = fmaxf(rm, mx), al = __expf(rm - nm);
+#pragma unroll
+    for (int e = 0; e < NE; e++) { ax[e] *= al; ar[e] *= al; }
+    const float pme = valid ? __expf(dm - nm) : 0.f;
+    float pv = (lane & 1) ? 0.f : pme;
+    pv = warp_sum(pv);
+    rl = rl * al + pv;
+    float pc = 0.f;
+#pragma unroll 4
+    for (int tt = 0; tt < CH; tt++) {
+      const float p = __shfl_sync(0xffffffff, pme, 2 * tt);
+      if (tt >= tn) continue;
+      const int tr = tier[tt];
+      if (tr == 0) {
+#pragma unroll
+        for (int e = 0; e < NE; e++) ax[e] = fmaf(p, sv[tt][lane + 32 * e], ax[e]);
+      } else {
+        const float pw = p * F.sv[tr - 1];
+#pragma unroll
+        for (int e = 0; e < NE; e++) ar[e] = fmaf(pw, sv[tt][lane + 32 * e], ar[e]);
+        if (uni & 1) pc += p;
+        else {
+          const half* Mb = F.Mc + (size_t)sblk[tt] * AR;
+#pragma unroll
+          for (int e = 0; e < NE; e++) ax[e] = fmaf(p, __half2float(Mb[lane + 32 * e]), ax[e]);
+        }
+      }
+    }
+    if ((uni & 1) && !(uni & 4)) {
+      int b = 0;
+      for (int tt = 0; tt < tn; tt++) if (tier[tt] > 0) { b = sblk[tt]; break; }
+      const half* Mb = F.Mc + (size_t)b * AR;
+#pragma unroll
+      for (int e = 0; e < NE; e++) ax[e] = fmaf(pc, __half2float(Mb[lane + 32 * e]), ax[e]);
+    }
+    rm = nm;
+  }
+  if (PASS == 1) return;
+  if (F.pcie && tid < CH && rfb) atomicAdd(F.pcie + 1, rfb);
+  const size_t o = ((size_t)m * ns + blockIdx.x) * AH + h;
+  if (lane == 0) { pm[o] = rm; pl[o] = rl; }
+#pragma unroll
+  for (int e = 0; e < NE; e++) { pax[o * AR + lane + 32 * e] = ax[e]; par[o * AR + lane + 32 * e] = ar[e]; }
+}
+
+// lse per (head, row) over the row's slots
+__global__ void glance_lse_k(const float* __restrict__ sc, const int* __restrict__ nslot, int Tmax, float* __restrict__ lse) {
+  const int h = blockIdx.x, m = blockIdx.y, n = nslot[m];
+  sc += ((size_t)m * AH + h) * Tmax;
+  __shared__ float red[32];
+  float mx = -INFINITY;
+  for (int s = threadIdx.x; s < n; s += blockDim.x) mx = fmaxf(mx, sc[s]);
+  mx = warp_max(mx);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+  __syncthreads();
+  if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : -INFINITY; v = warp_max(v); if (threadIdx.x == 0) red[0] = v; }
+  __syncthreads();
+  const float M = red[0];
+  __syncthreads();
+  float acc = 0.f;
+  for (int s = threadIdx.x; s < n; s += blockDim.x) acc += expf(sc[s] - M);
+  acc = warp_sum(acc);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) { float tot = 0.f; for (int w = 0; w < (int)blockDim.x / 32; w++) tot += red[w]; lse[m * AH + h] = M + logf(tot); }
+}
+
+// refinement rank per slot ('sum' rule: lse_h(sc_h - lse_h) - ln H; -inf for exact slots); coded slots counted
+__global__ void __launch_bounds__(256) glance_rank_k(const float* __restrict__ sc, const float* __restrict__ lse,
+    const long* __restrict__ npos, GlRead F, float* __restrict__ rank, int* __restrict__ cnt) {
+  const int m = blockIdx.y, s = blockIdx.x * blockDim.x + threadIdx.x;
+  const long t = npos[m];
+  const int npg = F.cs >= 0 ? npg_cs(F.cs) : npg_of(t), nsl = F.nslot[m], nps = F.npsel[m];
+  const long exf = F.cs >= 0 ? (long)npg * PG : exact_from(t, F.rule);
+  int coded = 0;
+  if (s < nsl) {
+    const long tok = slot_tok(F, m, s, nps, npg);
+    float rk = -INFINITY;
+    if (!(tok < F.sinks || tok >= exf)) {
+      float v[AH], mx = -INFINITY;
+#pragma unroll
+      for (int h = 0; h < AH; h++) { v[h] = sc[((size_t)m * AH + h) * F.Tmax + s] - lse[m * AH + h]; mx = fmaxf(mx, v[h]); }
+      float a = 0.f;
+#pragma unroll
+      for (int h = 0; h < AH; h++) a += expf(v[h] - mx);
+      rk = mx + logf(a) - logf((float)AH);
+      coded = 1;
+    }
+    rank[(size_t)m * F.Tmax + s] = rk;
+  }
+  const int c = __syncthreads_count(coded);
+  if (threadIdx.x == 0 && c) atomicAdd(cnt + m, c);
+}
+
+// the two nested sets per row, exactly k4 = ceil(f4 cnt) and k6 = ceil(f6 cnt) coded slots (fp64 products, as torch),
+// as the training kernels select (kernels.mla_fwd / _resolve: exactly n_k per unit, not reference.topk_mask's ties):
+// by rank descending, equal ranks by ascending slot. Per level: thr = the k-th largest rank and tie = the last slot
+// with rank == thr that is taken (the first k - #(rank > thr) such slots in slot order); -1 = none. The 6-bit set is a
+// prefix of the same order, so it lies inside the 4-bit set. thr[4 m + {0, 1}] = thresholds, {2, 3} = tie slots
+// (int bits).
+__device__ int block_tie(const float* v, int n, float th, long k, int* sw, int* sbase) {
+  if (k <= 0) return -1;
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = blockDim.x >> 5;
+  int gt = 0;
+  for (int s = tid; s < n; s += blockDim.x) gt += v[s] > th;
+  // block sum of gt
+  for (int o = 16; o; o >>= 1) gt += __shfl_xor_sync(0xffffffff, gt, o);
+  if (lane == 0) sw[w] = gt;
+  __syncthreads();
+  int tot = 0;
+  for (int k_ = 0; k_ < nw; k_++) tot += sw[k_];
+  __syncthreads();
+  const long q = k - tot;                                    // ties to take, >= 1 (thr is the k-th largest)
+  if (tid == 0) { sbase[0] = 0; sbase[1] = -1; }
+  __syncthreads();
+  for (int s0 = 0; s0 < n; s0 += blockDim.x) {
+    const int s = s0 + tid;
+    const bool e = s < n && v[s] == th;
+    const unsigned b = __ballot_sync(0xffffffff, e);
+    if (lane == 0) sw[w] = __popc(b);
+    __syncthreads();
+    int off = sbase[0];
+    for (int k_ = 0; k_ < w; k_++) off += sw[k_];
+    const int idx = off + __popc(b & ((1u << lane) - 1u));   // 0-based order of this equal slot
+    if (e && idx == q - 1) sbase[1] = s;
+    __syncthreads();
+    if (tid == 0) { int t_ = 0; for (int k_ = 0; k_ < nw; k_++) t_ += sw[k_]; sbase[0] += t_; }
+    __syncthreads();
+    if (sbase[1] >= 0) break;
+  }
+  return sbase[1];
+}
+
+__global__ void __launch_bounds__(1024) glance_thr_k(const float* __restrict__ rank, const int* __restrict__ nslot,
+    const int* __restrict__ cnt, int Tmax, double f4, double f6, float* __restrict__ thr) {
+  const int m = blockIdx.x;
+  __shared__ unsigned hist[256], sbk[2];
+  __shared__ int sw[32], sbase[2];
+  const int n = nslot[m];
+  const float* v = rank + (size_t)m * Tmax;
+  const long k4 = f4 > 0 ? (long)ceil(f4 * (double)cnt[m]) : 0, k6 = f6 > 0 ? (long)ceil(f6 * (double)cnt[m]) : 0;
+  const float a = block_kth(v, 0, n, k4, hist, sbk);
+  const int ta = block_tie(v, n, a, k4, sw, sbase);
+  const float b = block_kth(v, 0, n, k6, hist, sbk);
+  const int tb = block_tie(v, n, b, k6, sw, sbase);
+  if (threadIdx.x == 0) { thr[4 * m] = a; thr[4 * m + 1] = b; thr[4 * m + 2] = __int_as_float(ta); thr[4 * m + 3] = __int_as_float(tb); }
+}
+
+// merge (grid (H, M)): o[h] = (sum_k w_k ax_k + (sum_k w_k ar_k) @ R) / sum_k w_k l_k, R per 128-channel chunk
+template <int AR>
+__global__ void glance_merge_k(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pax,
+    const float* __restrict__ par, const int* __restrict__ nslot, int ns, const float* __restrict__ R, float* __restrict__ out) {
+  const int h = blockIdx.x, m = blockIdx.y, nb = min(ns, (nslot[m] + CH - 1) / CH);
+  pm += (size_t)m * ns * AH; pl += (size_t)m * ns * AH; pax += (size_t)m * ns * AH * AR; par += (size_t)m * ns * AH * AR;
+  out += (size_t)m * AH * AR;
+  __shared__ float rot[AR];
+  float mx = -INFINITY;
+  for (int k = 0; k < nb; k++) mx = fmaxf(mx, pm[(size_t)k * AH + h]);
+  float l = 0.f;
+  for (int k = 0; k < nb; k++) l += pl[(size_t)k * AH + h] * __expf(pm[(size_t)k * AH + h] - mx);
+  for (int e = threadIdx.x; e < AR; e += blockDim.x) {
+    float a = 0.f, r = 0.f;
+    for (int k = 0; k < nb; k++) {
+      const float w = __expf(pm[(size_t)k * AH + h] - mx);
+      a += pax[((size_t)k * AH + h) * AR + e] * w;
+      r += par[((size_t)k * AH + h) * AR + e] * w;
+    }
+    out[h * AR + e] = a / l;
+    rot[e] = r / l;
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < AR; e += blockDim.x) {
+    const int j = e >> 7, c = e & 127;
+    float v = 0.f;
+    for (int d = 0; d < 128; d++) v = fmaf(rot[j * 128 + d], R[d * 128 + c], v);
+    out[h * AR + e] += v;
+  }
+}
+
+
+// ------------------------------------------------------------------------------------------------ memory mode
+// flush (decode, with the summary's condition): page p = nsum[0] (contiguous tokens 128 p ..) leaves the fill ring for
+// its host page record and refinement record (the kernel writes the mapped pinned memory). grid 128 (one token each).
+__global__ void __launch_bounds__(128) glance_flush_k(const uint8_t* __restrict__ cc, const uint8_t* __restrict__ rc,
+    const short* __restrict__ gc, const short* __restrict__ gr, int cmod, int r, const long* __restrict__ npos, int M,
+    const int* __restrict__ nsum, uint8_t* hrec, unsigned long long* pcie) {
+  const int p = nsum[0];
+  if (p >= npg_of(npos[M - 1])) return;
+  const int j = blockIdx.x, tid = threadIdx.x, NH = r / 128, L = r / 4;
+  const size_t row = (size_t)(((long)p * PG + j) % cmod);
+  uint8_t* rec = hrec + (size_t)p * rec_bytes(r);
+  for (int i = tid; i < L; i += blockDim.x) rec[(size_t)j * L + i] = cc[row * L + i];
+  if (tid < 16) rec[(size_t)PG * L + j * 16 + tid] = rc[row * 16 + tid];
+  short* g = reinterpret_cast<short*>(rec + (size_t)PG * (L + 16));
+  if (tid < NH) g[j * NH + tid] = gc[row * NH + tid];
+  if (tid == 0) g[PG * NH + j] = gr[row];
+  if (j == 0 && tid == 0) atomicAdd(pcie + 2, (unsigned long long)rec_bytes(r));
+}
+
+// page cache (one block per layer and step): the union of the M rows' page lists gets this step's stamp; pages not in a
+// slot get victims = the nmiss least recently used slots not used this step (exact: radix select on -stamp, equal
+// stamps by slot order; empty slots (stamp -1) first); writes the miss list (page, slot) and counts the fetch bytes.
+__global__ void __launch_bounds__(1024) glance_cache_k(const int* __restrict__ plist, const int* __restrict__ npsel, int M,
+    int NP, int C, int* page_slot, int* slot_page, int* slot_stamp, int* pused, int* stepc, float* key, int* miss,
+    int* nmiss, int RB, unsigned long long* pcie) {
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  __shared__ int sstep, base, nm, sw[32], sbase[2];
+  __shared__ unsigned hist[256], sbk[2];
+  if (tid == 0) { sstep = stepc[0] + 1; stepc[0] = sstep; base = 0; }
+  __syncthreads();
+  const int step = sstep;
+  int maxp = 0;
+  for (int m = 0; m < M; m++) {
+    const int n = npsel[m];
+    for (int i = tid; i < n; i += blockDim.x) { const int p = plist[(size_t)m * NP + i]; pused[p] = step; maxp = max(maxp, p); }
+  }
+  __syncthreads();
+  // union in page order: hits stamped, misses compacted
+  for (int p0 = 0; p0 < NP; p0 += blockDim.x) {
+    const int p = p0 + tid;
+    bool mi = false;
+    if (p < NP && pused[p] == step) {
+      const int sl = page_slot[p];
+      if (sl >= 0) slot_stamp[sl] = step; else mi = true;
+    }
+    const unsigned b = __ballot_sync(0xffffffff, mi);
+    if (lane == 0) sw[w] = __popc(b);
+    __syncthreads();
+    int off = base;
+    for (int k = 0; k < w; k++) off += sw[k];
+    if (mi) miss[2 * (off + __popc(b & ((1u << lane) - 1u)))] = p;
+    __syncthreads();
+    if (tid == 0) { int t_ = 0; for (int k = 0; k < 32; k++) t_ += sw[k]; base += t_; }
+    __syncthreads();
+  }
+  nm = base;
+  __syncthreads();
+  const int n_miss = nm;
+  if (tid == 0) nmiss[0] = n_miss;
+  if (n_miss == 0) return;
+  for (int i = tid; i < C; i += blockDim.x) { const int st = slot_stamp[i]; key[i] = st == step ? -INFINITY : -(float)st; }
+  __syncthreads();
+  const float th = block_kth(key, 0, C, n_miss, hist, sbk);
+  const int tie = block_tie(key, C, th, n_miss, sw, sbase);
+  if (tid == 0) base = 0;
+  __syncthreads();
+  for (int i0 = 0; i0 < C; i0 += blockDim.x) {          // victims in slot order, paired with the misses in page order
+    const int i = i0 + tid;
+    const bool v = i < C && (key[i] > th || (key[i] == th && i <= tie));
+    const unsigned b = __ballot_sync(0xffffffff, v);
+    if (lane == 0) sw[w] = __popc(b);
+    __syncthreads();
+    int off = base;
+    for (int k = 0; k < w; k++) off += sw[k];
+    if (v) {
+      const int q = off + __popc(b & ((1u << lane) - 1u));
+      if (q < n_miss) {
+        const int p = miss[2 * q], old = slot_page[i];
+        if (old >= 0) page_slot[old] = -1;
+        page_slot[p] = i; slot_page[i] = p; slot_stamp[i] = step; miss[2 * q + 1] = i;
+      }
+    }
+    __syncthreads();
+    if (tid == 0) { int t_ = 0; for (int k = 0; k < 32; k++) t_ += sw[k]; base += t_; }
+    __syncthreads();
+  }
+  if (tid == 0) atomicAdd(pcie, (unsigned long long)n_miss * RB);
+}
+
+// fetch: the misses' page records from pinned host to their cache slots (SM-driven zero-copy, 16-B loads), a fixed grid
+__global__ void __launch_bounds__(256) glance_fetch_k(const uint8_t* hrec, uint8_t* cache, const int* __restrict__ miss,
+    const int* __restrict__ nmiss, int RB) {
+  const int n = nmiss[0];
+  for (int i = blockIdx.x; i < n; i += gridDim.x) {
+    const uint4* src = reinterpret_cast<const uint4*>(hrec + (size_t)miss[2 * i] * RB);
+    uint4* dst = reinterpret_cast<uint4*>(cache + (size_t)miss[2 * i + 1] * RB);
+    for (int k = threadIdx.x; k < RB / 16; k += blockDim.x) dst[k] = src[k];
+  }
+}
+
+template <typename T> T* ptr(const torch::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
+
+GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::vector<double>& f) {
+  // t: [cc, c2, c3, rc, r2, r3, gc, gr, glut128, glut64, Mc, Mr, sink_c, sink_r, ring_c, ring_r, ir, tmap, plist, npsel,
+  //     nslot, qmb, rank, thr]; i: [sinks, rule, NP, NB]; f: [sk2, sk4, sk6, sv2, sv4, sv6]
+  TORCH_CHECK((t.size() == 24 || t.size() == 28) && i.size() >= 4 && i.size() <= 7 && f.size() == 6, "glance: argument lists");
+  GlRead F;
+  F.cc = ptr<uint8_t>(t[0]); F.c2 = ptr<uint8_t>(t[1]); F.c3 = ptr<uint8_t>(t[2]);
+  F.rc = ptr<uint8_t>(t[3]); F.r2 = ptr<uint8_t>(t[4]); F.r3 = ptr<uint8_t>(t[5]);
+  F.gc = ptr<short>(t[6]); F.gr = ptr<short>(t[7]); F.glut128 = ptr<float>(t[8]); F.glut64 = ptr<float>(t[9]);
+  F.Mc = ptr<half>(t[10]); F.Mr = ptr<half>(t[11]);
+  F.sink_c = ptr<__nv_bfloat16>(t[12]); F.sink_r = ptr<__nv_bfloat16>(t[13]);
+  F.ring_c = ptr<__nv_bfloat16>(t[14]); F.ring_r = ptr<__nv_bfloat16>(t[15]);
+  F.ir = t[16].data_ptr(); F.ir32 = t[16].scalar_type() == torch::kFloat; F.tmap = ptr<int>(t[17]); F.plist = ptr<int>(t[18]); F.npsel = ptr<int>(t[19]);
+  F.nslot = ptr<int>(t[20]); F.qmb = ptr<float>(t[21]); F.rank = ptr<float>(t[22]); F.thr = ptr<float>(t[23]);
+  F.RW = t[14].size(0); F.G = t[16].size(1); F.Tmax = t[16].size(0);   // 1/rms rows = Tmax (the code planes may be a fill ring)
+  F.sinks = i[0]; F.rule = i[1]; F.NP = i[2]; F.NB = i[3];
+  for (int k = 0; k < 3; k++) { F.sk[k] = f[k]; F.sv[k] = f[3 + k]; }
+  // t[24..27] = [cache, page_slot, (unused), pcie] (memory mode; empty = absent), i[4] = cmod, i[5] = mem
+  F.cmod = i.size() > 4 ? (int)i[4] : 0; F.mem = i.size() > 5 ? (int)i[5] : 0; F.cs = i.size() > 6 ? (int)i[6] : -1;
+  F.cache = t.size() > 24 && t[24].numel() ? ptr<uint8_t>(t[24]) : nullptr;
+  F.page_slot = t.size() > 24 && t[25].numel() ? ptr<int>(t[25]) : nullptr;
+  F.pcie = t.size() > 24 && t[27].numel() ? ptr<unsigned long long>(t[27]) : nullptr;
+  F.RB = t.size() > 24 && t[24].numel() ? (int)t[24].size(1) : 0;
+  TORCH_CHECK(!F.mem || (F.cache && F.page_slot && F.pcie), "glance: memory mode needs cache / tables / counters");
+  TORCH_CHECK((t[16].scalar_type() == torch::kHalf || t[16].scalar_type() == torch::kFloat) && t[6].scalar_type() == torch::kShort,
+              "glance: fp16 / fp32 1/rms, int16 gains");
+  return F;
+}
+}  // namespace
+
+void glance_set_luts(torch::Tensor bnd64, torch::Tensor lev84) {
+  cudaMemcpyToSymbol(g_bnd64, bnd64.data_ptr<float>(), 63 * sizeof(float));
+  cudaMemcpyToSymbol(g_lev, lev84.data_ptr<float>(), 84 * sizeof(float));
+}
+
+// latent / k_rope encoders: [rows, R, lo, span, pc, p2, p3, gains, means] each; i = [window, gain_bits]
+void glance_encode(std::vector<torch::Tensor> a, std::vector<torch::Tensor> b, torch::Tensor pos, int64_t M, std::vector<int64_t> i,
+                   int64_t RW, int64_t cmod) {
+  auto mk = [RW, cmod](std::vector<torch::Tensor>& v) {
+    GlEnc E;
+    E.rows = ptr<__nv_bfloat16>(v[0]); E.RW = (int)RW; E.C = v[0].size(1);
+    E.hd = v[1].size(0); E.R = ptr<float>(v[1]); E.lo = ptr<float>(v[2]); E.span = ptr<float>(v[3]);
+    E.pc = ptr<uint8_t>(v[4]); E.p2 = ptr<uint8_t>(v[5]); E.p3 = ptr<uint8_t>(v[6]);
+    E.gains = ptr<short>(v[7]); E.gstride = v[7].dim() == 2 ? v[7].size(1) : 1; E.means = ptr<half>(v[8]); E.cmod = (int)cmod;
+    TORCH_CHECK(E.hd <= 128 && E.C % E.hd == 0 && v[7].scalar_type() == torch::kShort, "glance_encode: head size / gains");
+    return E;
+  };
+  GlEnc E0 = mk(a), E1 = mk(b);
+  if (M == 0) return;
+  dim3 grid(M, E0.C / E0.hd + E1.C / E1.hd);
+  glance_encode_k<<<grid, 128, 0, c10::cuda::getCurrentCUDAStream()>>>(E0, E1, E0.C / E0.hd, pos.data_ptr<long>(), i[0], i[1]);
+}
+
+// t: [rc, rr, ir, tmap, S0, mu, U, lr, p0c, p0r, nsum, npos]; i: [mode, p0, npages, M, RW]
+void glance_summarize(std::vector<torch::Tensor> t, std::vector<int64_t> i) {
+  GlSum S;
+  S.rc = ptr<__nv_bfloat16>(t[0]); S.rr = ptr<__nv_bfloat16>(t[1]); S.r = t[0].size(1);
+  S.ir = t[2].data_ptr(); S.ir32 = t[2].scalar_type() == torch::kFloat; S.G = t[2].size(1); S.tmap = ptr<int>(t[3]); S.S0 = ptr<float>(t[4]);
+  S.mu = ptr<float>(t[5]); S.U = ptr<float>(t[6]); S.lr = ptr<float>(t[7]); S.NP = t[7].size(1);
+  S.p0c = ptr<__nv_bfloat16>(t[8]); S.p0r = ptr<__nv_bfloat16>(t[9]); S.RW = (int)i[4];
+  // t[12], t[13] (optional): 4-bit summary storage (nibbles, scales); then mu / U are unused (may be empty)
+  S.sq = t.size() > 12 && t[12].numel() ? ptr<uint8_t>(t[12]) : nullptr;
+  S.ss = t.size() > 13 && t[13].numel() ? ptr<half>(t[13]) : nullptr;
+  if (S.sq) S.NP = t[13].size(1);
+  const int Da = ARD + S.r;
+  const size_t smem = (size_t)(2 * Da * RK + PG * RK + Da + PG + 8 * 36 + 2 * RK * RK) * sizeof(float);
+  static bool attr = false;
+  if (!attr) { cudaFuncSetAttribute(glance_summarize_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024); attr = true; }
+  auto st = c10::cuda::getCurrentCUDAStream();
+  const int mode = (int)i[0];
+  if (mode == 0 && i[2] == 0) return;
+  dim3 grid(S.G, mode == 1 ? 1 : (int)i[2]);
+  glance_summarize_k<<<grid, 256, smem, st>>>(S, mode, (int)i[1], ptr<long>(t[11]), (int)i[3], ptr<int>(t[10]));
+  if (mode == 1 && i.size() < 6) glance_sum_commit_k<<<1, 32, 0, st>>>(ptr<long>(t[11]), (int)i[3], ptr<int>(t[10]));
+}
+
+// memory mode, decode: the summarised page's codes from the fill ring to its host records, then the summary commit.
+// f: [cc, rc, gc, gr, hrec, pcie, npos, nsum]; i: [cmod, M]
+void glance_flush(std::vector<torch::Tensor> f, std::vector<int64_t> i) {
+  auto st = c10::cuda::getCurrentCUDAStream();
+  const int r = f[0].size(1) * 4;
+  glance_flush_k<<<PG, 128, 0, st>>>(ptr<uint8_t>(f[0]), ptr<uint8_t>(f[1]), ptr<short>(f[2]), ptr<short>(f[3]), (int)i[0],
+      r, ptr<long>(f[6]), (int)i[1], ptr<int>(f[7]), ptr<uint8_t>(f[4]), ptr<unsigned long long>(f[5]));
+  glance_sum_commit_k<<<1, 32, 0, st>>>(ptr<long>(f[6]), (int)i[1], ptr<int>(f[7]));
+}
+
+// the whole decode read of one layer for M rows.
+// q: [qr, ql, qrr, qlr] fp32; sel: [smu, sU, slr, est, blse, psc, p0c, p0r, cnt, lse, sc, pm, pl, pax, par, R, out]
+// t, i, f: make_read; g: [scale, sigma, keep, f4, f6]
+void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, int64_t ns, std::vector<torch::Tensor> sel,
+                 std::vector<torch::Tensor> t, std::vector<int64_t> i, std::vector<double> f, std::vector<double> g) {
+  GlRead F = make_read(t, i, f);
+  const int r = q[1].size(-1);
+  const float scale = g[0], sigma = g[1], keep = g[2];
+  auto st = c10::cuda::getCurrentCUDAStream();
+  const long* np_ = npos.data_ptr<long>();
+  float *qr = ptr<float>(q[0]), *ql = ptr<float>(q[1]), *qrr = ptr<float>(q[2]), *qlr = ptr<float>(q[3]);
+  float *est = ptr<float>(sel[3]), *blse = ptr<float>(sel[4]), *psc = ptr<float>(sel[5]);
+  int* cnt = ptr<int>(sel[8]);
+  float *lse = ptr<float>(sel[9]), *sc = ptr<float>(sel[10]);
+  float *pm = ptr<float>(sel[11]), *pl = ptr<float>(sel[12]), *pax = ptr<float>(sel[13]), *par = ptr<float>(sel[14]);
+  TORCH_CHECK(sel[10].numel() >= M * AH * F.Tmax && sel[13].numel() >= M * ns * AH * r && sel[3].numel() >= M * AH * F.NP,
+              "glance_attn: scratch");
+  // sel[17], sel[18] (optional): 4-bit summaries (nibbles, scales); sel[19..]: memory mode cache state
+  // [slot_page, slot_stamp, pused, stepc, key, miss, nmiss, hrec]
+  const uint8_t* sq = sel.size() > 17 && sel[17].numel() ? ptr<uint8_t>(sel[17]) : nullptr;
+  const half* ssc = sel.size() > 18 && sel[18].numel() ? ptr<half>(sel[18]) : nullptr;
+  glance_score_k<<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, r, np_, scale, sigma, sq ? nullptr : ptr<float>(sel[0]),
+                                                  sq ? nullptr : ptr<float>(sel[1]), ptr<float>(sel[2]), F.NP, F.G, est, ns,
+                                                  sq, ssc, F.cs);
+  glance_blse_k<<<M, 16 * 32, 0, st>>>(qr, ql, r, np_, scale, ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
+                                       F.ring_c, F.ring_r, F.RW, F.ir, F.ir32, F.cs, F.G, blse);
+  glance_select_k<<<M, 1024, 0, st>>>(est, blse, np_, F.NP, keep, psc, const_cast<int*>(F.plist), const_cast<int*>(F.npsel),
+                                      const_cast<int*>(F.nslot), cnt, F.cs);
+  glance_qmb_k<<<dim3((F.NB + 7) / 8, M), 256, 0, st>>>(qr, ql, r, np_, F.Mc, F.Mr, F.NB, const_cast<float*>(F.qmb));
+  if (F.mem) {
+    TORCH_CHECK(sel.size() == 27, "glance_attn: memory mode cache state");
+    const int C = sel[19].size(0);
+    glance_cache_k<<<1, 1024, 0, st>>>(F.plist, F.npsel, (int)M, F.NP, C, const_cast<int*>(F.page_slot), ptr<int>(sel[19]),
+        ptr<int>(sel[20]), ptr<int>(sel[21]), ptr<int>(sel[22]), ptr<float>(sel[23]), ptr<int>(sel[24]), ptr<int>(sel[25]),
+        F.RB, F.pcie);
+    glance_fetch_k<<<64, 256, 0, st>>>(ptr<uint8_t>(sel[26]), const_cast<uint8_t*>(F.cache), ptr<int>(sel[24]),
+        ptr<int>(sel[25]), F.RB);
+  }
+#define GL_RANK(AR)                                                                                                   \
+  glance_read_k<AR, 1><<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, qrr, qlr, np_, scale, F, sc, ns, nullptr, nullptr,    \
+                                                         nullptr, nullptr);                                           \
+  glance_lse_k<<<dim3(AH, M), 256, 0, st>>>(sc, F.nslot, F.Tmax, lse);                                                \
+  glance_rank_k<<<dim3((F.Tmax + 255) / 256, M), 256, 0, st>>>(sc, lse, np_, F, const_cast<float*>(F.rank), cnt);     \
+  glance_thr_k<<<M, 1024, 0, st>>>(F.rank, F.nslot, cnt, F.Tmax, g[3], g[4], const_cast<float*>(F.thr));              \
+  glance_read_k<AR, 2><<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, qrr, qlr, np_, scale, F, sc, ns, pm, pl, pax, par);   \
+  glance_merge_k<AR><<<dim3(AH, M), 256, 0, st>>>(pm, pl, pax, par, F.nslot, ns, ptr<float>(sel[15]), ptr<float>(sel[16]));
+  switch (r) {
+    case 384: { GL_RANK(384) break; }
+    case 512: { GL_RANK(512) break; }
+    case 640: { GL_RANK(640) break; }
+    default: TORCH_CHECK(false, "glance_attn: unsupported latent rank ", r);
+  }
+#undef GL_RANK
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glance_set_luts", &glance_set_luts);
+  m.def("glance_encode", &glance_encode);
+  m.def("glance_summarize", &glance_summarize);
+  m.def("glance_attn", &glance_attn);
+  m.def("glance_flush", &glance_flush);
+}
