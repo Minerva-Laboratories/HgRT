@@ -186,7 +186,7 @@ Single runs; the auto column depends on the acceptance of each run (0.74-0.85). 
 compressed 42.1 / 142-144 s; GPU peak during the prompt 4.55 / 5.07 GiB exact, 4.72 / 4.83 GiB compressed.
 
 Where the compressed prefill's time goes (torch profiler, fw 16K, chunk 14 = rows 14336..15359, nc = 14,208, all 8
-layers, before the last two optimisations): of 4.7 s, fp32 SGEMMs 1.4 s, PyTorch elementwise / index kernels over
+layers, measured before the contiguous per-tile logits change): of 4.7 s, fp32 SGEMMs 1.4 s, PyTorch elementwise / index kernels over
 the logits ~1.9 s, the rest of the model ~0.8 s. Not yet done: fused kernels for the logits epilogue (q . M_b add,
 1 / rms scale, max / exp-sum, block sums, hot replacement), which are memory-bound passes in separate PyTorch kernels
 now; TF32 / bf16 GEMMs (they change the selection; would need their own reference, as in the llama.cpp port).
