@@ -346,3 +346,39 @@ def test_ties_exact_k(read):
         for i in (0, 150, 199):
             ref, _ = c.oracle(qr[0], ql[0], c0 + i, c0 - 128, 0, hot, scale)
             assert ((olat[i].double() - ref).abs().max() / ref.abs().max()).item() < 2e-5, i
+
+
+def test_planes_split_join():
+    """the offload's two 2-bit planes hold the 4-bit codes exactly; the coarse plane alone gives the coarse level"""
+    from hgrt import fovea_planes as fp
+    x = torch.randint(0, 256, (9, 256), dtype=torch.uint8)
+    c, r = fp.split(x)
+    assert c.shape == r.shape == (9, 128)
+    assert torch.equal(fp.join(c, r), x) and torch.equal(fp.join(c) & 0xCC, x & 0xCC)
+
+
+@cuda
+@pytest.mark.skipif(not os.environ.get("HGRT_MERCURIUS05"), reason="set HGRT_MERCURIUS05 to a mercurius-packed-v1 dir")
+@pytest.mark.parametrize("pre", ["compressed", "exact"])
+def test_engine_offload_equals_gpu(pre):
+    """fovea_offload (refinement planes on pinned host, read over PCIe for hot tokens): the same greedy tokens and
+    logits as the planes on the GPU, plain (CUDA graph) and MTP speculative, compressed and exact prefill."""
+    from hgrt.mercurius_packed import PackedMercuriusEngine
+    g = torch.Generator().manual_seed(2)
+    prompt = torch.randint(1000, 30000, (2600,), generator=g).tolist()
+    out = {}
+    for off in (False, True):
+        e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=2800, fovea_prefill=pre, fovea_offload=off)
+        e.capture(ks=(0, 2))
+        toks, _ = e.generate(prompt, 60, k=0)
+        lg = e.logits[0].clone().cpu()
+        spec, _ = e.generate(prompt, 60, k=2)
+        out[off] = (toks, spec, lg)
+        if off:
+            d = next(d for d in e.layers if d["kind"] == "mla")
+            assert not d["f_ccr"].is_cuda and d["f_ccr"].is_pinned() and int(d["f_ccr"][:2000].sum()) > 0
+            assert e.config()["fovea_offload"]
+        del e
+        torch.cuda.empty_cache()
+    assert out[False][0] == out[True][0] == out[False][1] == out[True][1]
+    assert torch.equal(out[False][2], out[True][2])

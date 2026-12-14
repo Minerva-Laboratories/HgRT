@@ -40,6 +40,7 @@ def _vcost_fn(vab):
     """V(M, T) from the calibrated (A_M, B_M), without a reference to the engine (no cycle: a deleted engine frees its
     GPU memory at once)."""
     return lambda M, T: vab[M][0] + vab[M][1] * T
+from . import fovea_planes
 from .packed_kernels import PackedLin, ext
 
 DEV = "cuda"
@@ -84,9 +85,11 @@ def load_packed(path):
 
 
 class PackedMercuriusEngine:
+    f_off = False                    # fovea_offload (set in __init__; engines built without __init__ in tests keep False)
+
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
-                 fovea_prefill=None, fovea_ir="fp16", glance=None):
+                 fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=False):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -100,7 +103,11 @@ class PackedMercuriusEngine:
         glance: None (default) = the FoveaKV read above (2+2, every coded token); True or a dict of overrides = the
         Glance + FoveaKV 2+2+2 read of the training student (glance_mla.GLANCE, docs/PORT_GLANCE_FOVEAKV.md) with the
         same exact-row rules (fovea_read), 1 / rms storage (fovea_ir) and prefill (fovea_prefill); its own keys: mode
-        "compute" | "memory", summary_bits 32 | 4, cache, keep, pages, depth."""
+        "compute" | "memory", summary_bits 32 | 4, cache, keep, pages, depth.
+        fovea_offload: the FoveaKV read above (glance None) with its refinement planes (the low 2 bits of every 4-bit
+        code) in pinned host memory, read over PCIe by the decode kernel for the hot tokens only, as the GQA path's
+        FoveaKV offload (third_party/foveakv/gpu/foveakv_gpu.py offload=True); the coarse plane stays on the GPU.
+        Same output as on the GPU (fovea_planes)."""
         from .foveakv_mla import GAINS
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
@@ -112,6 +119,9 @@ class PackedMercuriusEngine:
             raise ValueError("kv='foveakv' needs a checkpoint trained with it (mercurius.kv_cache)")
         self.kvc, self.fovea_gain = kvc, fovea_gain
         self.glance = None
+        self.f_off = bool(fovea_offload)
+        if self.f_off and (glance or self.kv != "foveakv"):
+            raise ValueError("fovea_offload is the FoveaKV read's offload (kv='foveakv', no glance; Glance: mode='memory')")
         if glance:
             from .glance_mla import glance_config
             if fovea_gain != "fixed" or self.kv != "foveakv":
@@ -176,7 +186,12 @@ class PackedMercuriusEngine:
                     nb = -(-Tmax // k["block"])                                                     # blocks (the last partial too)
                     d["f_gc"], d["f_gr"] = gw(Tmax, r // k["head_dim"]), gw(Tmax)                   # gain codes
                     if self.glance is None:
-                        d["f_cc"], d["f_cr"] = u8(Tmax, r // 2), u8(Tmax, nr * rd // 2)             # codes, per token
+                        if self.f_off:     # coarse planes on the GPU, refinement planes pinned host (fovea_planes)
+                            h8 = lambda *sh: torch.zeros(*sh, dtype=torch.uint8).pin_memory()
+                            d["f_cc"], d["f_cr"] = u8(Tmax, r // 4), u8(Tmax, nr * rd // 4)
+                            d["f_ccr"], d["f_crr"] = h8(Tmax, r // 4), h8(Tmax, nr * rd // 4)
+                        else:
+                            d["f_cc"], d["f_cr"] = u8(Tmax, r // 2), u8(Tmax, nr * rd // 2)         # codes, per token
                     else:
                         self._glance_layer(d, Tmax)
                     d["f_Mc"] = torch.zeros(nb, r, device=DEV, dtype=torch.float16)               # block means
@@ -323,7 +338,7 @@ class PackedMercuriusEngine:
         """the engine's cache configuration (reported with measurements)."""
         c = {"kv": self.kv, "Tmax": self.Tmax, "maxM": self.maxM}
         if self.kv == "foveakv":
-            c.update(fovea_gain=self.fovea_gain, fovea_read=self.fovea_read, fovea_prefill=self.fovea_prefill,
+            c.update(fovea_offload=self.f_off, fovea_gain=self.fovea_gain, fovea_read=self.fovea_read, fovea_prefill=self.fovea_prefill,
                      fovea_ir=self.fovea_ir, sinks=self.f_sinks, tail="block-retired" if self.f_rule else "sliding",
                      window=self.kvc["window"], hot_frac=self.kvc["hot_frac"],
                      ring=next(d["f_ring_c"].shape[0] for d in self.layers if d["kind"] == "mla"),
@@ -395,8 +410,8 @@ class PackedMercuriusEngine:
             self._glance_decode(d, M, ql, qlr, olat)
         elif fv:
             k = self.kvc
-            ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]],
-                               [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]],
+            ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]] + self._f_rp(d, "f_ccr"),
+                               [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]] + self._f_rp(d, "f_crr"),
                                self.posM, M, [k["window"], k["block"], self.f_gbits])
         if fv and self.glance is not None:
             pass
@@ -616,12 +631,20 @@ class PackedMercuriusEngine:
         # fovea_encode: row m encodes token pos_m - window, its block taken from the ring
         return lo, hi, torch.arange(lo, hi, device=DEV) + self.kvc["window"]
 
+    def _f_rp(self, d, key):
+        """the encoder's offloaded refinement plane (8th entry), if any"""
+        return [d[key]] if self.f_off else []
+
+    def _f_codes(self, d, key):
+        """the codes target of FoveaCodec.encode_codes: the 4-bit array, or (offload) the two planes"""
+        return fovea_planes.Planes(d[key], d[key + "r"]) if self.f_off else d[key]
+
     def _pf_fovea_retire(self, d, enc):
         lo, hi, pos = enc
         if hi > lo:
             k = self.kvc
-            ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]],
-                               [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]],
+            ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]] + self._f_rp(d, "f_ccr"),
+                               [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]] + self._f_rp(d, "f_crr"),
                                pos, hi - lo, [k["window"], k["block"], self.f_gbits])
 
     @torch.no_grad()
@@ -649,14 +672,15 @@ class PackedMercuriusEngine:
             pick = lambda x: x[sel.to(x.device)].to(DEV, non_blocking=True)
 
         def lev(codes, gains, cod, hd):
-            c = pick(codes)
+            c = pick(d[codes]) if not self.f_off else fovea_planes.join(
+                pick(d[codes]), pick(d[codes + "r"]) if plane == "f" else None)
             n = c.shape[0]
             idx = torch.stack([c & 15, c >> 4], -1).view(n, -1).long()
             nh = idx.shape[1] // hd
             g = torch.exp(cod.lo + (pick(gains).view(n, -1)[:, :nh].float() + 0.5) / cod.n * cod.span) / math.sqrt(hd)
             return (lut[idx if plane == "f" else idx >> 2].view(n, nh, hd) * g.unsqueeze(-1)).view(n, -1)
-        return torch.cat([lev(d["f_cr"], d["f_gr"], d["cod_r"], d["f_cr"].shape[1] * 2),
-                          lev(d["f_cc"], d["f_gc"], d["cod_c"], 128)], -1)
+        return torch.cat([lev("f_cr", d["f_gr"], d["cod_r"], d["f_ring_r"].shape[1]),
+                          lev("f_cc", d["f_gc"], d["cod_c"], 128)], -1)
 
     def _pf_fovea_attn(self, d, qr, ql, M, c0, olat):
         """the chunk's M rows (positions c0 .. c0 + M - 1) through the designed read, in row blocks of R rows, fp32
@@ -859,6 +883,8 @@ class PackedMercuriusEngine:
         k = self.kvc
         t = [d["f_cc"], d["f_gc"], d["f_cr"], d["f_gr"], d["f_Mc"], d["f_Mr"], d["cod_c"].lo, d["cod_c"].span,
              d["cod_r"].lo, d["cod_r"].span, d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"]]
+        if self.f_off:
+            t += [d["f_ccr"], d["f_crr"]]
         ext().fovea_codes_attn(q_rope, q_lat, q_rr, q_lr, self.posM, M, self.nsf, d["D"] ** -0.5, t, self.f_shr,
                                [self.f_sinks, k["window"], k["block"], self.f_gbits, self.f_rule, self.f_rule], k["hot_frac"], self.f_R, self.f_sc,
                                self.f_lse, self.f_lp, self.f_thr, self.pm, self.pl, self.f_pax, self.f_par, olat)
@@ -921,8 +947,8 @@ class PackedMercuriusEngine:
             elif P - k["window"] >= 0:
                 for s0 in range(0, P - k["window"] + 1, 256):        # chunks: each token gathers its block's rows
                     s = torch.arange(s0, min(s0 + 256, P - k["window"] + 1), device=DEV)
-                    d["cod_c"].encode_codes(lambda i, x=d["c"]: x[i], s, d["f_cc"], d["f_gc"], d["f_Mc"])
-                    d["cod_r"].encode_codes(lambda i, x=d["kr"]: x[i], s, d["f_cr"], d["f_gr"], d["f_Mr"])
+                    d["cod_c"].encode_codes(lambda i, x=d["c"]: x[i], s, self._f_codes(d, "f_cc"), d["f_gc"], d["f_Mc"])
+                    d["cod_r"].encode_codes(lambda i, x=d["kr"]: x[i], s, self._f_codes(d, "f_cr"), d["f_gr"], d["f_Mr"])
         self.fovea_on = True
 
     def _drop_arena_prefill(self):

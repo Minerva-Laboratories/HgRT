@@ -1287,8 +1287,14 @@ struct FoveaCodes {
   const __nv_bfloat16* sink_c; const __nv_bfloat16* sink_r;                      // exact sinks (sinks, r) / (sinks, 64)
   const __nv_bfloat16* ring_c; const __nv_bfloat16* ring_r;                      // exact ring (RW, r) / (RW, 64)
   const void* ir; int RW, sinks, window, G, block, nbits, g16, rule, ir32, exactk;   // g16: 16-bit gain codes; ir32: fp32 1 / rms
+  // off: refinement planes offloaded. cc / cr then hold the coarse 2-bit plane and ccr / crr (pinned host, read over PCIe
+  // for hot tokens only) the refinement 2-bit plane, each pair-packed: 32-bit word k of a plane covers nibble words 2k
+  // (bits 4i..4i+1 of nibble i) and 2k+1 (bits 4i+2..4i+3); fv_join rebuilds the 4-bit nibble word.
+  const uint8_t* ccr; const uint8_t* crr; int off;
   float sfk, sfv, sck, scv, srf, src_;                                           // shrinkage: fine / coarse, key / value, rope
 };
+__device__ __forceinline__ uint32_t fv_join_c(uint32_t c, int odd) { return odd ? (c & 0xCCCCCCCCu) : ((c & 0x33333333u) << 2); }
+__device__ __forceinline__ uint32_t fv_join_r(uint32_t r, int odd) { return odd ? ((r & 0xCCCCCCCCu) >> 2) : (r & 0x33333333u); }
 __constant__ float c_lut16[16];
 __constant__ float c_lut4[4];
 __constant__ float c_bnd16[15];
@@ -1367,9 +1373,11 @@ __global__ void __launch_bounds__(16 * 32) fovea_codes_k(const float* __restrict
 #pragma unroll
     for (int k = 0; k < NWC; k++) {
       const int wi = tid + k * PT_;
-      cw[k] = wi < cn * WPT ? __ldg(CC + (size_t)c0 * WPT + wi) : 0u;
+      if (F.off) cw[k] = wi < cn * WPT ? fv_join_c(__ldg(CC + (((size_t)c0 * WPT + wi) >> 1)), wi & 1) : 0u;
+      else cw[k] = wi < cn * WPT ? __ldg(CC + (size_t)c0 * WPT + wi) : 0u;
     }
-    rw = tid < cn * 8 ? __ldg(CR + (size_t)c0 * 8 + tid) : 0u;
+    if (F.off) rw = tid < cn * 8 ? fv_join_c(__ldg(CR + (((size_t)c0 * 8 + tid) >> 1)), tid & 1) : 0u;
+    else rw = tid < cn * 8 ? __ldg(CR + (size_t)c0 * 8 + tid) : 0u;
     if (tid < AR / 2) mcw = __ldg(reinterpret_cast<const uint32_t*>(F.Mc) + (size_t)cb * (AR / 2) + tid);
     if (tid < ARD / 2) mrw = __ldg(reinterpret_cast<const uint32_t*>(F.Mr) + (size_t)cb * (ARD / 2) + tid);
     if (tid < cn * NH) gcb = fv_gcode(F.gc, (size_t)c0 * NH + tid, F.g16);
@@ -1410,6 +1418,8 @@ __global__ void __launch_bounds__(16 * 32) fovea_codes_k(const float* __restrict
         if (tr != 0) {
           const float g = sgc[tt][c0 >> 7];
           const int off = tr == 1 ? 0 : 16, sh = tr == 1 ? 0 : 2;
+          if (F.off && tr == 1)                  // a hot token: its refinement plane from pinned host
+            cw[k] |= fv_join_r(reinterpret_cast<const uint32_t*>(F.ccr)[((size_t)t0 * WPT + wi) >> 1], wi & 1);
           float4 v0, v1;
           v0.x = slut[off + (((cw[k] >> 0) & 15) >> sh)] * g;  v0.y = slut[off + (((cw[k] >> 4) & 15) >> sh)] * g;
           v0.z = slut[off + (((cw[k] >> 8) & 15) >> sh)] * g;  v0.w = slut[off + (((cw[k] >> 12) & 15) >> sh)] * g;
@@ -1425,6 +1435,7 @@ __global__ void __launch_bounds__(16 * 32) fovea_codes_k(const float* __restrict
       if (tr != 0) {
         const float g = sgr[tt];
         const int off = tr == 1 ? 0 : 16, sh = tr == 1 ? 0 : 2;
+        if (F.off && tr == 1) rw |= fv_join_r(reinterpret_cast<const uint32_t*>(F.crr)[((size_t)t0 * 8 + tid) >> 1], tid & 1);
 #pragma unroll
         for (int j = 0; j < 8; j++) svr[tt][c0 + j] = slut[off + (((rw >> (4 * j)) & 15) >> sh)] * g;
       }
@@ -1893,6 +1904,7 @@ void mla_out(torch::Tensor olat, torch::Tensor WvT, torch::Tensor y, int64_t ldy
 struct FoveaEnc {
   const __nv_bfloat16* ring; int RW, C, hd; const float* R; const float* lo; const float* span;
   uint8_t* codes; void* gains; int gstride, g16; half* means;
+  uint8_t* rcodes;   // non-null: offloaded refinement plane (pinned host); codes / rcodes pair-packed 2-bit planes (FoveaCodes)
 };
 
 __global__ void __launch_bounds__(128) fovea_encode_k(FoveaEnc E0, FoveaEnc E1, int nh0, const long* __restrict__ pos,
@@ -1929,8 +1941,20 @@ __global__ void __launch_bounds__(128) fovea_encode_k(FoveaEnc E0, FoveaEnc E1, 
     sidx[j] = idx;
   }
   __syncthreads();
-  if (j < hd && (j & 1) == 0)
-    E.codes[(size_t)s * (E.C / 2) + (hh * hd + j) / 2] = (uint8_t)(sidx[j] | (sidx[j + 1] << 4));
+  if (E.rcodes == nullptr) {
+    if (j < hd && (j & 1) == 0)
+      E.codes[(size_t)s * (E.C / 2) + (hh * hd + j) / 2] = (uint8_t)(sidx[j] | (sidx[j + 1] << 4));
+  } else if (j < hd / 4) {                       // byte j: dims q, q + 1 and q + 8, q + 9 of its 16-dim group (q = 2 (j % 4))
+    const int b0 = (j / 4) * 16 + 2 * (j % 4);
+    uint32_t cb = 0, rb = 0;
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      const int x = sidx[b0 + (u & 1) + 8 * (u >> 1)], sh = 4 * (u & 1) + 2 * (u >> 1);
+      cb |= (uint32_t)(x >> 2) << sh; rb |= (uint32_t)(x & 3) << sh;
+    }
+    const size_t o = (size_t)s * (E.C / 4) + (hh * hd) / 4 + j;
+    E.codes[o] = (uint8_t)cb; E.rcodes[o] = (uint8_t)rb;
+  }
   if (j == 0) {
     const float n = (float)(1 << nbits);
     float c = floorf(__fmul_rn(__fdiv_rn((float)log((double)gc) - E.lo[hh], E.span[hh]), n));
@@ -1950,10 +1974,13 @@ void fovea_encode(std::vector<torch::Tensor> a, std::vector<torch::Tensor> b, to
     E.codes = v[4].data_ptr<uint8_t>(); E.gains = v[5].data_ptr(); E.gstride = v[5].dim() == 2 ? v[5].size(1) : 1;
     E.g16 = v[5].element_size() == 2;
     E.means = reinterpret_cast<half*>(v[6].data_ptr());
+    E.rcodes = v.size() > 7 ? v[7].data_ptr<uint8_t>() : nullptr;
+    TORCH_CHECK(E.hd % 16 == 0, "fovea_encode: head size a multiple of 16");
     TORCH_CHECK(E.hd <= 128 && E.C % E.hd == 0, "fovea_encode: head size");
     return E;
   };
   FoveaEnc E0 = mk(a), E1 = mk(b);
+  TORCH_CHECK((E0.rcodes == nullptr) == (E1.rcodes == nullptr), "fovea_encode: both families offloaded or neither");
   TORCH_CHECK(E0.g16 == E1.g16 && i[2] <= (E0.g16 ? 16 : 8), "fovea_encode: gain codes too narrow for gain_bits");
   dim3 grid(M, E0.C / E0.hd + E1.C / E1.hd);
   TORCH_CHECK(E1.C == E1.hd, "fovea_encode: the second family is one head");
@@ -1975,7 +2002,7 @@ void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, tor
                       std::vector<torch::Tensor> t, std::vector<double> f, std::vector<int64_t> i, double hot_frac,
                       torch::Tensor R, torch::Tensor sc, torch::Tensor lse, torch::Tensor lp, torch::Tensor thr,
                       torch::Tensor pm, torch::Tensor pl, torch::Tensor pax, torch::Tensor par, torch::Tensor out) {
-  TORCH_CHECK(t.size() == 15 && f.size() == 6 && i.size() >= 4 && i.size() <= 6, "fovea_codes_attn: argument lists");
+  TORCH_CHECK((t.size() == 15 || t.size() == 17) && f.size() == 6 && i.size() >= 4 && i.size() <= 6, "fovea_codes_attn: argument lists");
   FoveaCodes F;
   F.cc = t[0].data_ptr<uint8_t>(); F.gc = t[1].data_ptr(); F.cr = t[2].data_ptr<uint8_t>(); F.gr = t[3].data_ptr();
   F.g16 = t[1].element_size() == 2;
@@ -1990,6 +2017,8 @@ void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, tor
   F.RW = t[12].size(0); F.G = t[14].size(1);
   F.sinks = i[0]; F.window = i[1]; F.block = i[2]; F.nbits = i[3]; F.rule = i.size() > 4 ? (int)i[4] : 0;
   F.exactk = i.size() > 5 ? (int)i[5] : 0;
+  F.off = t.size() == 17;                        // refinement planes offloaded: t[15] / t[16] (pinned host)
+  F.ccr = F.off ? t[15].data_ptr<uint8_t>() : nullptr; F.crr = F.off ? t[16].data_ptr<uint8_t>() : nullptr;
   TORCH_CHECK(F.rule == 0 || (F.rule == 1 && F.window == F.block), "fovea_codes_attn: rule 0, or 1 with window = block");
   F.sfk = f[0]; F.sfv = f[1]; F.sck = f[2]; F.scv = f[3]; F.srf = f[4]; F.src_ = f[5];
   const int r = t[12].size(1), Tmax = t[0].size(0);
