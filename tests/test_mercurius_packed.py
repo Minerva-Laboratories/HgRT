@@ -140,7 +140,7 @@ def test_fovea_codes_attn(r, gain):
     q_lrM = (qlM.view(M, H, -1, 128) @ R.T).reshape(M, H, r).contiguous()
     grp = torch.arange(H, device=dev) // (H // G)
     z = lambda n: torch.zeros(n, device=dev)
-    sc, lse, lp, thr = z(M * H * T), z(M * H), z(M * T), z(M)
+    sc, lse, lp, thr = z(M * H * T), z(M * H), z(M * T), z(2 * M)     # thr: threshold + tie cut per row
     pm, pl_, pax, par = z(M * NS * H), z(M * NS * H), z(M * NS * H * r), z(M * NS * H * r)
     outM = torch.empty(M, H, r, device=dev)
     tens = [cc, gc, cr, gr, Mc, Mr, cod_c.lo, cod_c.span, cod_r.lo, cod_r.span, xc[:sinks].contiguous(),
@@ -150,7 +150,7 @@ def test_fovea_codes_attn(r, gain):
     one = torch.empty(1, H, r, device=dev)
     ext().fovea_codes_attn(qrM[1:2].contiguous(), qlM[1:2].contiguous(), q_rrM[1:2].contiguous(), q_lrM[1:2].contiguous(),
                            torch.tensor(ts[1:2], device=dev), 1, NS, 0.0625, tens, shr, [sinks, window, blk, cod_c.bits], hot, R,
-                           z(H * T), z(H), z(T), z(1), z(NS * H), z(NS * H), z(NS * H * r), z(NS * H * r), one)
+                           z(H * T), z(H), z(T), z(2), z(NS * H), z(NS * H), z(NS * H * r), z(NS * H * r), one)
     assert torch.equal(one[0], outM[1])
     for mi, t in enumerate(ts):
         qr, ql, out = qrM[mi], qlM[mi], outM[mi]

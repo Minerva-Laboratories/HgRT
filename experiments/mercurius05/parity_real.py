@@ -123,13 +123,20 @@ for li, d in enumerate(e.layers):
                 lse = torch.logsumexp(torch.cat([scc, sx[:, nc:]], -1), -1, keepdim=True)
                 lp = (scc - lse).amax(0)
                 k = min(math.ceil(e.kvc["hot_frac"] * (t + 1)), nc)
-                hotm = (lp >= lp.topk(k).values[-1]) if k > 0 else torch.zeros(nc, dtype=torch.bool, device="cuda")
+                if k > 0:                                        # exactly k, ties by ascending position
+                    top = lp.topk(min(k + 1, nc)).values
+                    th = top[k - 1]
+                    tie = lp == th
+                    hotm = (lp > th) | (tie & (tie.cumsum(0) <= k - int((lp > th).sum())))
+                    gap = float(top[k - 1] - top[k]) if k < nc else float("inf")   # ranking margin at the boundary
+                else:
+                    hotm, gap = torch.zeros(nc, dtype=torch.bool, device="cuda"), float("inf")
                 S_ = torch.cat([torch.where(hotm, scf, scc), sx[:, nc:]], -1)
                 V = torch.cat([torch.where(hotm[:, None], Xc["f", "v"][:nc], Xc["c", "v"][:nc]), xc[nc:n]], 0)
             else:
-                S_, V = sx, xc[:n]
+                S_, V, gap = sx, xc[:n], float("inf")
             ref = torch.softmax(S_, -1) @ V
-            errs.append(float((out[j].double() - ref).norm() / ref.norm()))
+            errs.append((float((out[j].double() - ref).norm() / ref.norm()), gap, t))
             if ref_mod is not None and nc:
                 T = n
                 cc = torch.cat([Xc["c", "k"][:nc], xc[nc:n]]) if nc else xc[:n]
@@ -149,8 +156,10 @@ for li, d in enumerate(e.layers):
                                                     rule="runtime")
                     perrs.append(float((out[j].double() - o[0]).norm() / o[0].norm()))
     errs.sort()
-    rec = {"layer": li, "ir": a.ir, "hot": e.kvc["hot_frac"], "rows": len(errs), "max_rel_l2": max(errs),
-           "median_rel_l2": errs[len(errs) // 2]}
+    rec = {"layer": li, "ir": a.ir, "hot": e.kvc["hot_frac"], "rows": len(errs), "max_rel_l2": errs[-1][0],
+           "median_rel_l2": errs[len(errs) // 2][0], "worst_row": errs[-1][2],
+           "worst_row_rank_margin": errs[-1][1],        # fp64 lp gap between the k-th and (k+1)-th coded token
+           "rows_above_1e-4": sum(x[0] > 1e-4 for x in errs)}
     if perrs:
         rec.update(pipeline_rows=len(perrs), pipeline_max_rel_l2=max(perrs))
     res.append(rec)

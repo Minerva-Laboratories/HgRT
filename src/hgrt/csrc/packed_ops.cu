@@ -877,21 +877,23 @@ __global__ void fovea_lp_k(const float* __restrict__ sc, const float* __restrict
 }
 
 // threshold = the k-th largest lp over comp (k = min(ceil(hot_frac (t + 1)), |comp|)); +inf if k = 0 (no hot tokens).
+// exact (the designed read): exactly k hot tokens, ties at the threshold by ascending position -- thr[M + m] holds the
+// last tied position taken (int bits); otherwise every token with lp >= threshold is hot (HgRT 0.3.1) and it holds INT_MAX.
 // Exact: radix select over the order-preserving uint32 key of the float, 8 bits per pass from the top (4 passes, one
 // block; integer histogram counts, so the result is the exact k-th largest key whatever the atomic order).
 __device__ __forceinline__ unsigned fkey(float f) { unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 __device__ __forceinline__ float kfloat(unsigned k) { return __uint_as_float((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k); }
 
 __global__ void fovea_select_k(const float* __restrict__ lp, const long* __restrict__ npos, int Tmax, int sinks, int window,
-                               int rule, double hot_frac, float* __restrict__ thr) {
-  const int m = blockIdx.x, t = (int)npos[m];
+                               int rule, double hot_frac, int exact, float* __restrict__ thr) {
+  const int m = blockIdx.x, t = (int)npos[m], M = gridDim.x;
   lp += (size_t)m * Tmax;
   const int lo_s = sinks, hi_s = fv_exact_from(t, window, rule) - 1;   // comp = [sinks, exact_from(t))
   const int ncomp = max(0, hi_s - lo_s + 1);
   const long kk = min((long)ceil(hot_frac * ((double)t + 1.0)), (long)ncomp);
   __shared__ unsigned hist[256];
   __shared__ unsigned sb, sk;
-  if (kk <= 0) { if (threadIdx.x == 0) thr[m] = INFINITY; return; }
+  if (kk <= 0) { if (threadIdx.x == 0) { thr[m] = INFINITY; thr[M + m] = __int_as_float(INT_MAX); } return; }
   unsigned prefix = 0u, mask = 0u, k = (unsigned)kk;       // the k-th largest key among those matching prefix on mask
   for (int sh = 24; sh >= 0; sh -= 8) {
     for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
@@ -921,7 +923,36 @@ __global__ void fovea_select_k(const float* __restrict__ lp, const long* __restr
     prefix |= sb << sh; mask |= 255u << sh; k = sk;
     __syncthreads();
   }
-  if (threadIdx.x == 0) thr[m] = kfloat(prefix);
+  const float th = kfloat(prefix);
+  if (threadIdx.x == 0) thr[m] = th;
+  if (!exact) { if (threadIdx.x == 0) thr[M + m] = __int_as_float(INT_MAX); return; }
+  __shared__ unsigned cgt, base;                            // tokens above the threshold; ties counted so far
+  __shared__ unsigned wsum[32];
+  __shared__ int cut;
+  if (threadIdx.x == 0) { cgt = 0u; base = 0u; cut = hi_s; }
+  __syncthreads();
+  unsigned above = 0u;
+  for (int s = lo_s + threadIdx.x; s <= hi_s; s += blockDim.x) above += lp[s] > th;
+  atomicAdd(&cgt, above);
+  __syncthreads();
+  const unsigned need = (unsigned)kk - cgt;                 // >= 1: the k-th largest key is tied at least once
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  for (int c0 = lo_s; c0 <= hi_s; c0 += blockDim.x) {      // ties in ascending position: the need-th one is the cut
+    const int s = c0 + threadIdx.x;
+    const bool tie = s <= hi_s && lp[s] == th;
+    const unsigned b = __ballot_sync(0xffffffff, tie);
+    if (lane == 0) wsum[w] = __popc(b);
+    __syncthreads();
+    unsigned off = 0u, tot = 0u;
+    for (int j = 0; j < nw; j++) { off += j < w ? wsum[j] : 0u; tot += wsum[j]; }
+    const unsigned rank = base + off + __popc(b & ((1u << lane) - 1u)) + 1u;
+    if (tie && rank == need) cut = s;
+    __syncthreads();
+    if (threadIdx.x == 0) base += tot;
+    __syncthreads();
+    if (base >= need) break;
+  }
+  if (threadIdx.x == 0) thr[M + m] = __int_as_float(cut);
 }
 
 // ---- unrounded Q4_0 / Q8_0 GEMV (llama.cpp / GGUF numerics: w = (q - 8) d exactly, d fp16): the scale factors out of
@@ -1255,7 +1286,7 @@ struct FoveaCodes {
   const float* loc; const float* spc; const float* lor; const float* spr;        // gain grid (per head)
   const __nv_bfloat16* sink_c; const __nv_bfloat16* sink_r;                      // exact sinks (sinks, r) / (sinks, 64)
   const __nv_bfloat16* ring_c; const __nv_bfloat16* ring_r;                      // exact ring (RW, r) / (RW, 64)
-  const void* ir; int RW, sinks, window, G, block, nbits, g16, rule, ir32;    // g16: gain codes are 16-bit; ir32: fp32 1 / rms
+  const void* ir; int RW, sinks, window, G, block, nbits, g16, rule, ir32, exactk;   // g16: 16-bit gain codes; ir32: fp32 1 / rms
   float sfk, sfv, sck, scv, srf, src_;                                           // shrinkage: fine / coarse, key / value, rope
 };
 __constant__ float c_lut16[16];
@@ -1316,6 +1347,7 @@ __global__ void __launch_bounds__(16 * 32) fovea_codes_k(const float* __restrict
     }
   }
   const float th = PASS == 2 ? thr[m] : 0.f;
+  const int tcut = PASS == 2 ? __float_as_int(thr[gridDim.y + m]) : 0;   // last tied position taken (fovea_select_k)
   constexpr int NT = AR / 128;                   // value mma: 8-channel tiles per warp (warp h: channels h * AR / 16 ..)
   float rm = -INFINITY, rl = 0.f, ax[AR / 32], arm[NT][4];   // arm: rotated coded-value accumulator, mma C layout
   float* sp = red + 8 * 16 * RHS;                 // [16 heads][RHS] shrunk token weights of the chunk
@@ -1359,7 +1391,7 @@ __global__ void __launch_bounds__(16 * 32) fovea_codes_k(const float* __restrict
     if (tid < tn) {
       const int sidx = t0 + tid;
       const bool A = sidx < F.sinks || sidx >= xf;
-      fine = !A && PASS == 2 && lpv >= th;
+      fine = !A && PASS == 2 && (lpv > th || (lpv == th && sidx <= tcut));
       tier[tid] = A ? 0 : (fine ? 1 : 2);
       sgr[tid] = fv_gain(grb, F.lor[0], F.spr[0], F.nbits, (float)ARD);
     }
@@ -1613,7 +1645,7 @@ static void fovea_codes_launch(torch::Tensor& qr, torch::Tensor& ql, torch::Tens
   fovea_lp_k<<<dim3(16, M), 256, 0, st>>>(sc.data_ptr<float>(), lse.data_ptr<float>(), npos.data_ptr<long>(), Tmax, AH,
                                           F.sinks, F.window, F.rule, lp.data_ptr<float>());
   fovea_select_k<<<M, 1024, 0, st>>>(lp.data_ptr<float>(), npos.data_ptr<long>(), Tmax, F.sinks, F.window, F.rule, hot_frac,
-                                     thr.data_ptr<float>());
+                                     F.exactk, thr.data_ptr<float>());
   fovea_codes_k<AR, 2, CH><<<dim3(ns, M), 16 * 32, RED, st>>>(qr.data_ptr<float>(), ql.data_ptr<float>(), qrr.data_ptr<float>(),
       qlr.data_ptr<float>(), npos.data_ptr<long>(), (float)scale, F, lp.data_ptr<float>(), thr.data_ptr<float>(), sc.data_ptr<float>(), Tmax,
       ns, pm.data_ptr<float>(), pl.data_ptr<float>(), pax.data_ptr<float>(), par.data_ptr<float>());
@@ -1935,14 +1967,15 @@ void fovea_set_luts(torch::Tensor lut16, torch::Tensor lut4, torch::Tensor bnd16
 }
 
 // t: list of tensors in FoveaCodes order [cc, gc, cr, gr, Mc, Mr, loc, spc, lor, spr, sink_c, sink_r, ring_c, ring_r, ir];
-// f: [sfk, sfv, sck, scv, srf, src]; i: [sinks, window, block, gain_bits(, rule)]: rule 0 = sliding window (HgRT 0.3.1,
-// the default when absent), 1 = block-retired tail (fv_exact_from). ir (t[14]) fp16 or fp32.
+// f: [sfk, sfv, sck, scv, srf, src]; i: [sinks, window, block, gain_bits(, rule(, exact_k))]: rule 0 = sliding window
+// (HgRT 0.3.1, the default when absent), 1 = block-retired tail (fv_exact_from); exact_k 1 = exactly k hot tokens, ties
+// by ascending position (0, default: every tie at the threshold). ir (t[14]) fp16 or fp32. thr: 2 M floats.
 void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, torch::Tensor qlr, torch::Tensor npos, int64_t M,
                       int64_t ns, double scale,
                       std::vector<torch::Tensor> t, std::vector<double> f, std::vector<int64_t> i, double hot_frac,
                       torch::Tensor R, torch::Tensor sc, torch::Tensor lse, torch::Tensor lp, torch::Tensor thr,
                       torch::Tensor pm, torch::Tensor pl, torch::Tensor pax, torch::Tensor par, torch::Tensor out) {
-  TORCH_CHECK(t.size() == 15 && f.size() == 6 && (i.size() == 4 || i.size() == 5), "fovea_codes_attn: argument lists");
+  TORCH_CHECK(t.size() == 15 && f.size() == 6 && i.size() >= 4 && i.size() <= 6, "fovea_codes_attn: argument lists");
   FoveaCodes F;
   F.cc = t[0].data_ptr<uint8_t>(); F.gc = t[1].data_ptr(); F.cr = t[2].data_ptr<uint8_t>(); F.gr = t[3].data_ptr();
   F.g16 = t[1].element_size() == 2;
@@ -1956,11 +1989,12 @@ void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, tor
   TORCH_CHECK(F.ir32 || t[14].scalar_type() == torch::kFloat16, "fovea_codes_attn: 1 / rms fp16 or fp32");
   F.RW = t[12].size(0); F.G = t[14].size(1);
   F.sinks = i[0]; F.window = i[1]; F.block = i[2]; F.nbits = i[3]; F.rule = i.size() > 4 ? (int)i[4] : 0;
+  F.exactk = i.size() > 5 ? (int)i[5] : 0;
   TORCH_CHECK(F.rule == 0 || (F.rule == 1 && F.window == F.block), "fovea_codes_attn: rule 0, or 1 with window = block");
   F.sfk = f[0]; F.sfv = f[1]; F.sck = f[2]; F.scv = f[3]; F.srf = f[4]; F.src_ = f[5];
   const int r = t[12].size(1), Tmax = t[0].size(0);
   TORCH_CHECK(F.block % 16 == 0 && F.block == 128, "fovea_codes_attn: 128-token blocks");
-  TORCH_CHECK(sc.numel() >= M * AH * Tmax && lp.numel() >= M * Tmax && thr.numel() >= M && lse.numel() >= M * AH &&
+  TORCH_CHECK(sc.numel() >= M * AH * Tmax && lp.numel() >= M * Tmax && thr.numel() >= 2 * M && lse.numel() >= M * AH &&
               pm.numel() >= M * ns * AH && pax.numel() >= M * ns * AH * r && par.numel() >= M * ns * AH * r, "fovea_codes_attn: scratch");
   switch (r) {
     case 384: fovea_codes_launch<384>(qr, ql, qrr, qlr, npos, M, ns, scale, F, hot_frac, R, sc, lse, lp, thr, pm, pl, pax, par, out, Tmax); break;

@@ -75,7 +75,7 @@ class Cache:
                    for pl in "fc" for ro in "kv"}
         self.Xr = {pl: decode(self.cr, self.gr, self.Mr, self.cod_r, 64, self.R64, pl, self.cod_r.s[pl, "k"]) for pl in "fc"}
 
-    def oracle(self, qr, ql, t, xf, sinks, hot, scale):
+    def oracle(self, qr, ql, t, xf, sinks, hot, scale, exact=True):
         """fp64 read of one row at position t: exact = sinks + [xf, t], coded [sinks, xf): the top
         min(|coded|, ceil(hot (t + 1))) by max over heads of the coarse log probability (normaliser: all it reads) at
         4 bits, the rest at 2 bits. -> (out (H, r), hot mask)."""
@@ -92,7 +92,12 @@ class Cache:
         scf, scc = f(z0(self.Xr["f"]), z0(self.Xc["f", "k"])), f(z0(self.Xr["c"]), z0(self.Xc["c", "k"]))
         lp = (scc - torch.logsumexp(torch.where(comp, scc, sx), -1, keepdim=True)).amax(0).masked_fill(~comp, -math.inf)
         k = min(math.ceil(hot * (t + 1)), int(comp.sum()))
-        hotm = (lp >= lp.topk(k).values[-1]) & comp if k > 0 else torch.zeros(n, dtype=torch.bool, device=DEV)
+        if k > 0:
+            th = lp.topk(k).values[-1]
+            tie = (lp == th) & comp
+            hotm = ((lp > th) | (tie & (tie.cumsum(0) <= k - int((lp > th).sum())))) if exact else (lp >= th) & comp
+        else:
+            hotm = torch.zeros(n, dtype=torch.bool, device=DEV)
         S = torch.where(A, sx, torch.where(hotm, scf, scc))
         V = torch.where(A[:, None], d(self.xc[:n].float()),
                         torch.where(hotm[:, None], d(z0(self.Xc["f", "v"][:n])), d(z0(self.Xc["c", "v"][:n]))))
@@ -106,13 +111,15 @@ class Cache:
         qlr = (ql.view(M, H, -1, 128) @ self.R.T).reshape(M, H, r).contiguous()
         z = lambda n: torch.zeros(n, device=DEV)
         out = torch.empty(M, H, r, device=DEV)
-        lp, thr = z(M * T), z(M)
+        lp, thr = z(M * T), z(2 * M)
         tens = [self.cc, self.gc, self.cr, self.gr, self.Mc, self.Mr, self.cod_c.lo, self.cod_c.span, self.cod_r.lo,
                 self.cod_r.span, self.xc[:sinks].contiguous(), self.xr[:sinks].contiguous(), self.xc, self.xr, self.ir]
         ext().fovea_codes_attn(qr.contiguous(), ql.contiguous(), qrr, qlr, torch.tensor(ts, device=DEV), M, ns, scale, tens,
-                               self.shr, [sinks, 128, BLK, self.cod_c.bits, rule], hot, self.R, z(M * H * T), z(M * H), lp,
+                               self.shr, [sinks, 128, BLK, self.cod_c.bits, rule, rule], hot, self.R, z(M * H * T), z(M * H), lp,
                                thr, z(M * ns * H), z(M * ns * H), z(M * ns * H * r), z(M * ns * H * r), out)
-        sel = [(lp[i * T:i * T + t + 1] >= thr[i]) for i, t in enumerate(ts)]
+        cut = thr[M:].view(torch.int32)
+        sel = [(lp[i * T:i * T + t + 1] > thr[i]) | ((lp[i * T:i * T + t + 1] == thr[i]) &
+               (torch.arange(t + 1, device=DEV) <= cut[i])) for i, t in enumerate(ts)]
         return out, sel
 
 
@@ -134,7 +141,7 @@ def test_decode_read_rules(r, read):
     qr, ql = torch.randn(M, H, 64, device=DEV), torch.randn(M, H, r, device=DEV) * 0.1
     out, sel = c.kernel(qr, ql, ts, sinks, rule, hot, scale)
     for i, t in enumerate(ts):
-        ref, hotm = c.oracle(qr[i], ql[i], t, exact_from(t, rule), sinks, hot, scale)
+        ref, hotm = c.oracle(qr[i], ql[i], t, exact_from(t, rule), sinks, hot, scale, exact=rule == 1)
         assert (sel[i] & ~hotm).sum().item() + (hotm & ~sel[i]).sum().item() <= 1, t   # a near-tie may round apart
         if bool((sel[i] == hotm).all()):
             assert ((out[i].double() - ref).abs().max() / ref.abs().max()).item() < 2e-4, t
@@ -306,3 +313,31 @@ def test_engine_reads_graph_and_lossless():
         outs[read, pre, ir] = plain
     with pytest.raises(ValueError):
         e.set_fovea_read("0.3.1", "compressed")
+
+
+@cuda
+@pytest.mark.parametrize("read", READS[:2], ids=[x[0] for x in READS[:2]])
+def test_ties_exact_k(read):
+    """zero queries: every coded token ties. Designed read: exactly k hot tokens, the lowest positions (the decided
+    tie rule, as the training kernels and llama.cpp); 0.3.1: every tied token is hot. Decode kernel and the compressed
+    prefill (designed) against the oracle."""
+    _, sinks, rule, irdt = read
+    r, T, scale, hot = 512, 1400, 0.0625, 0.1
+    c = Cache(r, T, irdt, seed=3)
+    ts = [700, 1100, 1300]
+    qr, ql = torch.zeros(len(ts), H, 64, device=DEV), torch.zeros(len(ts), H, r, device=DEV)
+    out, sel = c.kernel(qr, ql, ts, sinks, rule, hot, scale)
+    for i, t in enumerate(ts):
+        ref, hotm = c.oracle(qr[i], ql[i], t, exact_from(t, rule), sinks, hot, scale, exact=rule == 1)
+        assert torch.equal(sel[i][:hotm.numel()] & (torch.arange(t + 1, device=DEV) < exact_from(t, rule)), hotm), t
+        k = min(math.ceil(hot * (t + 1)), exact_from(t, rule) - sinks)
+        assert int(hotm.sum()) == (k if rule else exact_from(t, rule) - sinks), t
+        assert ((out[i].double() - ref).abs().max() / ref.abs().max()).item() < 2e-4, t
+    if rule:
+        e, d = _fake_engine(c, hot)
+        M, c0 = 200, 1024
+        olat = torch.empty(M, H, r, device=DEV)
+        e._pf_fovea_attn(d, torch.zeros(M, H, 64, device=DEV), torch.zeros(M, H, r, device=DEV), M, c0, olat)
+        for i in (0, 150, 199):
+            ref, _ = c.oracle(qr[0], ql[0], c0 + i, c0 - 128, 0, hot, scale)
+            assert ((olat[i].double() - ref).abs().max() / ref.abs().max()).item() < 2e-5, i

@@ -214,7 +214,7 @@ class PackedMercuriusEngine:
         if self.kv == "foveakv":
             from .foveakv_mla import nested_codebook, rht
             self.f_sc, self.f_lse = z(M * 16 * self.Tmax), z(M * 16)      # per row: scores, logsumexp per head,
-            self.f_lp, self.f_thr = z(M * self.Tmax), z(M)                # ranking key, hot threshold
+            self.f_lp, self.f_thr = z(M * self.Tmax), z(2 * M)            # ranking key, hot threshold + tie cut
             self.f_pax, self.f_par = z(M * NS * 16 * rmax), z(M * NS * 16 * rmax)
             self.nsf = _fovea_splits()                     # <= NS: fits the split buffers
             k = self.kvc
@@ -276,7 +276,8 @@ class PackedMercuriusEngine:
             raise ValueError("the designed read retires whole blocks: kv_cache window = block")
         self.fovea_read, self.fovea_prefill, self.fovea_ir = read, prefill, ir
         self.f_sinks = 0 if read == "designed" else k["sinks"]
-        self.f_rule = int(read == "designed")                    # fovea_codes_attn: 1 = block-retired tail
+        self.f_rule = int(read == "designed")                    # fovea_codes_attn: 1 = block-retired tail, and exactly
+                                                                 # k hot tokens (ties by ascending position); 0.3.1: ties in
         self.f_halve = int(ir == "fp16")                         # mla_prep: 1 / rms rounded through fp16
         RW = 2 * k["block"] + self.maxM                          # ring: the encoder's block span + M rows ahead
         if prefill == "compressed":                              # + a chunk's rows after its 128-token tail
@@ -593,7 +594,11 @@ class PackedMercuriusEngine:
         [g_rope lev_rope | g_head lev_latent] (n, 64 + r) fp32 without shrinkage (plane "f": the 4-bit level, "c": the
         2-bit level; the gain as fv_gain). The key / value is M_b + s (g lev) @ R: a query is rotated instead."""
         lut = self.f_lut[0] if plane == "f" else self.f_lut[1]
-        pick = (lambda x: x[sel[0]:sel[1]]) if isinstance(sel, tuple) else (lambda x: x[sel])
+        # codes / gains may live on the device or (memory-saving mode) on pinned host: fetched to the device here
+        if isinstance(sel, tuple):
+            pick = lambda x: x[sel[0]:sel[1]].to(DEV, non_blocking=True)
+        else:
+            pick = lambda x: x[sel.to(x.device)].to(DEV, non_blocking=True)
 
         def lev(codes, gains, cod, hd):
             c = pick(codes)
@@ -625,12 +630,12 @@ class PackedMercuriusEngine:
         ire = (d["f_ir"][nc:c0 + M].float() * scale).t()[grp]                           # (Hh, ne)
         Q = torch.cat([qr, ql], -1)                                                    # (M, Hh, 64 + r) fp32
         if nc:
-            irc = (d["f_ir"][:nc].float() * scale).t()[grp]                             # (Hh, nc)
+            irc = (d["f_ir"][:nc].to(DEV).float() * scale).t()[grp]                     # (Hh, nc)
             Qrot = torch.cat([qr @ self.f_R64.t(), (ql.view(M, Hh, nh, 128) @ self.f_R.t()).reshape(M, Hh, r)], -1)
             sh = lambda a, b: torch.cat([torch.full((64,), a, device=DEV), torch.full((r,), b, device=DEV)])
             shc, shf = sh(src, sck), sh(srf, sfk)                                     # key shrinkage per plane
-            Mc = d["f_Mc"][:nb].float()
-            Mcat = torch.cat([d["f_Mr"][:nb].float(), Mc], -1)                        # (nb, 64 + r)
+            Mc = d["f_Mc"][:nb].to(DEV).float()
+            Mcat = torch.cat([d["f_Mr"][:nb].to(DEV).float(), Mc], -1)                # (nb, 64 + r)
         R = max(1, min(M, PF_BUDGET // max(1, Hh * nc * 4)))
         tiles = [(t0, min(t0 + PF_TILE, nc)) for t0 in range(0, nc, PF_TILE)]
         # coarse levels expanded once per chunk when they fit the budget (else per tile and use)
@@ -668,7 +673,10 @@ class PackedMercuriusEngine:
             if kmax > 0:
                 lp = torch.cat([(Lt - lse[..., None]).amax(1) for Lt in Ls], -1)      # (Rb, nc)
                 thr = lp.topk(kmax, -1).values.gather(1, (kk - 1).clamp_min(0)[:, None])
-                hotm = (lp >= thr) & (kk > 0)[:, None]                                 # ties at the threshold included
+                above = lp > thr                                                      # exactly k, ties by position
+                tie = lp == thr
+                need = (kk - above.sum(-1))[:, None]
+                hotm = (above | (tie & (tie.cumsum(-1) <= need))) & (kk > 0)[:, None]
                 del lp
                 hot_c = torch.zeros_like(mx)
                 fine = []                                                             # per tile: (U, hot mask, LfU, AfU)
@@ -764,7 +772,7 @@ class PackedMercuriusEngine:
         t = [d["f_cc"], d["f_gc"], d["f_cr"], d["f_gr"], d["f_Mc"], d["f_Mr"], d["cod_c"].lo, d["cod_c"].span,
              d["cod_r"].lo, d["cod_r"].span, d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"]]
         ext().fovea_codes_attn(q_rope, q_lat, q_rr, q_lr, self.posM, M, self.nsf, d["D"] ** -0.5, t, self.f_shr,
-                               [self.f_sinks, k["window"], k["block"], self.f_gbits, self.f_rule], k["hot_frac"], self.f_R, self.f_sc,
+                               [self.f_sinks, k["window"], k["block"], self.f_gbits, self.f_rule, self.f_rule], k["hot_frac"], self.f_R, self.f_sc,
                                self.f_lse, self.f_lp, self.f_thr, self.pm, self.pl, self.f_pax, self.f_par, olat)
 
     @torch.no_grad()
