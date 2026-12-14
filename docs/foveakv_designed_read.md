@@ -102,13 +102,23 @@ per-token NLLs bitwise equal (PG-19 books 0, 1: 1.716912 / 2.613719).
 
 1,331-token fw text: compressed prefill of 1,300 tokens (rows 1024..1299 read 896 coded tokens) + 30 decode rows; every
 MLA layer's attention output vs an fp64 reference of the read computed from the same cache state (codes decoded
-unrotated, exact rows from the ring, 1 / rms as stored). 306 rows x 8 layers per setting.
+unrotated, exact rows from the ring, 1 / rms as stored, exactly k hot tokens). 306 rows x 8 layers per setting.
 
-| setting | max relative L2 over layers | median |
+| setting | max relative L2 over rows | median |
 |---|---|---|
-| fp16 1/rms, hot 0.1 | 1.3e-5 (7 layers); layer 3: 2.6e-3 on one row (run before the exact-k tie rule; see below) | ~1e-6 |
-| fp32 1/rms, hot 0.1 | 1.1e-5 | ~1e-6 |
-| fp16 / fp32, hot 0 and 1, and vs Mercurius-Pipeline `mla_reference` (157 rows / layer whose decode-rule exact set equals the read's) | 1.4e-5 (both references agree to 1e-15) | ~1e-6 |
+| fp16 1/rms, hot 0.1 | <= 1.2e-5 in 7 layers; layer 7: 1.2e-3 on one row (t = 1327) whose fp64 ranking margin between the k-th and (k+1)-th coded token is 2.5e-7, below fp32 resolution of the key (one hot token swapped) | ~1e-6 |
+| fp32 1/rms, hot 0.1 | 1.05e-5 (no row above 1e-4) | ~1e-6 |
+| fp16 / fp32, hot 0 and 1 (run before the tie change, which does not affect them), also vs Mercurius-Pipeline `mla_reference` on the 157 rows / layer whose decode-rule exact set equals the read's | 1.4e-5 (the two references agree to 1e-15) | ~1e-6 |
+
+### Ties
+
+Exact fp32 ties at the hot threshold do occur on real data: the decode rows P .. P + 199 of fw 16K window 0 (designed
+read, 8 layers) had two (t = 15535 layer 27, t = 15552 layer 7; 2 tokens tied for the last hot place each). With the
+ties-included rule both were refined; with exactly k only the lower position. The continuation of that window changed
+from row 175 on (mean NLL +0.0004), the compressed-prefill arm in most rows (prompt -0.00005, continuation -0.0013):
+single-window NLL differences of ~1e-3 follow from one refined token more or less. The tables below are from the final
+code (exactly k); the earlier ties-included run is kept in the logs (`q16k.jsonl`, `q32k.jsonl`) and differed from it
+by up to 0.0024 in the per-text continuation means.
 
 ### Quality: `prefill_ab.py`
 
@@ -116,33 +126,67 @@ Windows of T tokens (fw: consecutive windows of fw_smoke.txt; PG-19: one book pe
 first T - 1,024, continuation = last 1,024 teacher-forced through the decode kernels (8-row verification blocks, which
 equal single-token decoding). NLL of every prompt row >= 1024 and every continuation row; KL(reference arm || arm) per
 continuation row and on every 16th (16K) / 64th (32K) prompt row. Reference arm: designed read, exact prefill, fp16
-1 / rms. Mean ± sd [min, max] over windows (3 at 16K, 2 at 32K). Run before the exact-k tie rule (ties do not occur in
-these windows: see the bitwise re-check below).
+1 / rms. Mean ± sd [min, max] over windows (3 at 16K, 2 at 32K).
 
 | text, T | arm | ΔNLL prompt rows | ΔNLL continuation | KL prompt / continuation (mean) | KL cont. p99 |
 |---|---|---|---|---|---|
-| fw 16K | compressed, fp16 | +0.0010 ± 0.0008 [+0.0002, +0.0018] | -0.0006 ± 0.0021 [-0.0020, +0.0018] | 0.00168 / 0.00143 | 0.015 |
-| PG-19 16K | compressed, fp16 | +0.0016 ± 0.0008 [+0.0007, +0.0022] | -0.0012 ± 0.0009 [-0.0022, -0.0006] | 0.00167 / 0.00115 | 0.012 |
-| fw 32K | compressed, fp16 | +0.0009 ± 0.0007 [+0.0004, +0.0014] | -0.0004 ± 0.0018 [-0.0017, +0.0008] | 0.00147 / 0.00114 | 0.013 |
-| PG-19 32K | compressed, fp16 | +0.0018 ± 0.0004 [+0.0015, +0.0020] | -0.0007 ± 0.0005 [-0.0010, -0.0003] | 0.00202 / 0.00187 | 0.016 |
-| fw 16K | exact, fp32 1/rms | -0.0001 ± 0.0002 | -0.0006 ± 0.0005 | 0.00013 / 0.00056 | 0.005 |
-| PG-19 16K | exact, fp32 1/rms | +0.0000 ± 0.0000 | +0.0001 ± 0.0011 | 0.00017 / 0.00056 | 0.005 |
-| fw 32K | exact, fp32 1/rms | +0.0000 ± 0.0001 | -0.0008 ± 0.0021 | 0.00014 / 0.00046 | 0.004 |
-| PG-19 32K | exact, fp32 1/rms | +0.0002 ± 0.0000 | -0.0008 ± 0.0008 | 0.00014 / 0.00062 | 0.005 |
-| fw 16K | 0.3.1 read (exact prefill) | 0 (same prefill) | -0.0009 ± 0.0011 | 0 / 0.00051 | 0.005 |
-| PG-19 16K | 0.3.1 read | 0 | +0.0006 ± 0.0012 | 0 / 0.00053 | 0.005 |
-| fw 32K | 0.3.1 read | 0 | +0.0001 ± 0.0004 | 0 / 0.00054 | 0.005 |
-| PG-19 32K | 0.3.1 read | 0 | +0.0004 ± 0.0000 | 0 / 0.00040 | 0.004 |
+| fw 16K | compressed, fp16 | +0.0011 ± 0.0008 [+0.0002, +0.0017] | +0.0009 ± 0.0017 [-0.0003, +0.0029] | 0.00161 / 0.00143 | 0.013 |
+| PG-19 16K | compressed, fp16 | +0.0013 ± 0.0007 [+0.0005, +0.0020] | +0.0005 ± 0.0015 [-0.0006, +0.0023] | 0.00161 / 0.00110 | 0.010 |
+| fw 32K | compressed, fp16 | +0.0011 ± 0.0009 [+0.0004, +0.0017] | +0.0015 ± 0.0001 [+0.0014, +0.0016] | 0.00157 / 0.00229 | 0.015 |
+| PG-19 32K | compressed, fp16 | +0.0015 ± 0.0004 [+0.0012, +0.0018] | -0.0023 ± 0.0013 [-0.0032, -0.0014] | 0.00189 / 0.00180 | 0.015 |
+| fw 16K | compressed, fp32 | +0.0010 ± 0.0004 | -0.0006 ± 0.0016 | 0.00163 / 0.00155 | 0.017 |
+| PG-19 16K | compressed, fp32 | +0.0011 ± 0.0006 | +0.0001 ± 0.0016 | 0.00177 / 0.00118 | 0.014 |
+| fw 32K | compressed, fp32 | +0.0008 ± 0.0005 | +0.0004 ± 0.0004 | 0.00145 / 0.00115 | 0.011 |
+| PG-19 32K | compressed, fp32 | +0.0016 ± 0.0007 | -0.0009 ± 0.0002 | 0.00197 / 0.00186 | 0.016 |
+| fw 16K | exact, fp32 | -0.0001 ± 0.0002 | -0.0003 ± 0.0008 | 0.00013 / 0.00056 | 0.005 |
+| PG-19 16K | exact, fp32 | +0.0000 ± 0.0000 | +0.0001 ± 0.0019 | 0.00017 / 0.00056 | 0.005 |
+| fw 32K | exact, fp32 | +0.0000 ± 0.0001 | -0.0007 ± 0.0020 | 0.00014 / 0.00047 | 0.005 |
+| PG-19 32K | exact, fp32 | +0.0002 ± 0.0000 | -0.0015 ± 0.0005 | 0.00014 / 0.00061 | 0.005 |
+| fw 16K | 0.3.1 read (exact prefill, fp16) | 0 (same prefill) | -0.0008 ± 0.0015 | 0 / 0.00051 | 0.005 |
+| PG-19 16K | 0.3.1 read | 0 | +0.0012 ± 0.0011 | 0 / 0.00053 | 0.005 |
+| fw 32K | 0.3.1 read | 0 | +0.0003 ± 0.0012 | 0 / 0.00054 | 0.005 |
+| PG-19 32K | 0.3.1 read | 0 | +0.0001 ± 0.0002 | 0 / 0.00042 | 0.004 |
 
-Paired from the same runs (per-token NLL files): compressed fp32 - compressed fp16 1 / rms: prompt -0.0006..+0.0002,
-continuation -0.0004..+0.0002 (means per text and length, all within one sd of 0 except PG-19 16K: -0.0006 ± 0.0002
-prompt, -0.0004 ± 0.0002 continuation). Absolute NLL (exact prefill, designed, fp16): fw 16K 2.2857 / 2.1907, PG-19
-16K 2.1759 / 2.2830, fw 32K 2.2006 / 1.7249, PG-19 32K 2.2078 / 2.3461 (prompt rows / continuation).
+Paired, same runs: compressed fp32 - compressed fp16: prompt -0.0003..+0.0000, continuation -0.0015, -0.0004, -0.0011,
++0.0014 (fw 16K, PG-19 16K, fw 32K, PG-19 32K). Exact prefill fp32 - fp16: prompt -0.0001..+0.0002 (KL 0.00013-0.00017),
+continuation -0.0003, +0.0001, -0.0007, -0.0015 (KL ~0.0005). No consistent sign beyond the window-to-window spread and
+the ~1e-3 sensitivity shown under "Ties". Absolute NLL (reference arm, prompt rows / continuation): fw 16K 2.2857 /
+2.1906, PG-19 16K 2.1759 / 2.2825, fw 32K 2.2006 / 1.7247, PG-19 32K 2.2078 / 2.3464.
 
-The llama.cpp v3 A/B (same texts and windows, its own build) reported continuation ΔNLL +0.0007 / +0.0005 (fw / PG-19,
-16K) and +0.0001 / -0.0000 (32K), continuation KL 0.0011 / 0.0010 / 0.0014 / 0.0019; HgRT: -0.0006 / -0.0012 /
--0.0004 / -0.0007 and KL 0.0014 / 0.0012 / 0.0011 / 0.0019. Both are within about one to two window sd of zero; the
-KL magnitudes agree. Neither run measured a rounding floor in this table for HgRT (both arms are deterministic).
+Compared with the llama.cpp v3 A/B (same texts and windows; its continuation ΔNLL +0.0007 / +0.0005 at 16K and
++0.0001 / -0.0000 at 32K, KL 0.0011 / 0.0010 / 0.0014 / 0.0019): HgRT +0.0009 / +0.0005 / +0.0015 / -0.0023, KL
+0.0014 / 0.0011 / 0.0023 / 0.0018. The KL magnitudes are of the same order; the NLL differences are within about 2 sd
+of the window spread in both runtimes, and the two runtimes are not expected to agree token for token (different
+GEMMs, tie rule and exact-prefill numerics). No rounding floor was measured for HgRT (both arms are deterministic).
 
-1 / rms storage: fp16 stores 2 bytes per KV group and token (4 groups: 8 B / token / MLA layer, 64 B / token over the 8
-MLA layers), fp32 16 B / token / layer (128 B / token): +64 B per token, +1 MiB at 16K, +2 MiB at 32K, +8 MiB at 128K.
+1 / rms storage: fp16 stores 2 B per KV group and token (8 B / token / MLA layer), fp32 4 B (16 B): +64 B per token over
+the 8 MLA layers (+1 MiB at 16K, +2 MiB at 32K, +8 MiB at 128K), about +2 % of the FoveaKV store
+(~370 B / token / layer at rank 640).
+
+### Speed and memory (`bench.py`, one process per arm and length)
+
+Prompt = HgRT's source repeated to T plus a question, chat template; prefill = `generate(prompt, 1)`; decode =
+128 greedy tokens, plain (k = 0) and adaptive MTP (auto), CUDA graphs; GPU peak = max_memory_allocated over the
+process; host peak = VmHWM (dominated by loading the checkpoint). "v0.3.1" = the tag's own checkout.
+
+| T | arm | prefill s | decode ms/token plain / auto | GPU peak GiB | FoveaKV store MiB | host peak GiB |
+|---|---|---|---|---|---|---|
+| 16K | v0.3.1 | 18.3 | 26.7 / 15.9 | 4.51 | 42.2 | 4.34 |
+| 16K | designed, exact prefill | 18.3 | 26.8 / 15.4 | 4.51 | 42.2 | 4.34 |
+| 16K | designed, compressed prefill (default) | 46.7 | 27.2 / 17.1 | 4.65 | 50.0 | 4.34 |
+| 32K | v0.3.1 | 44.8 | 31.0 / 20.3 | 5.02 | 81.6 | 4.34 |
+| 32K | designed, exact prefill | 44.8 | 31.3 / 20.8 | 5.02 | 81.5 | 4.34 |
+| 32K | designed, compressed prefill | 150.3 | 32.4 / 20.3 | 4.76 | 89.3 | 4.34 |
+| 64K | v0.3.1 / designed exact | out of memory in the exact prefill attention | | | | |
+| 64K | designed, compressed prefill | 644.1 | 31.5 / 30.5 | 4.98 | 168.1 | 4.34 |
+| 128K | designed, compressed prefill | out of memory (twice) in the compressed prefill; the MTP head's exact KV cache alone is 0.5 GiB at Tmax 128K | | | | |
+
+Single runs; the auto column depends on the acceptance of each run (0.74-0.85). The store grows by the 1,152-row ring
+(+7.8 MiB over 8 layers). Prefill of the A/B runs (prompt 15,360 / 31,744, same machine): exact 16.7 / 42.8 s,
+compressed 42.1 / 142-144 s; GPU peak during the prompt 4.55 / 5.07 GiB exact, 4.72 / 4.83 GiB compressed.
+
+Where the compressed prefill's time goes (torch profiler, fw 16K, chunk 14 = rows 14336..15359, nc = 14,208, all 8
+layers, before the last two optimisations): of 4.7 s, fp32 SGEMMs 1.4 s, PyTorch elementwise / index kernels over
+the logits ~1.9 s, the rest of the model ~0.8 s. Not yet done: fused kernels for the logits epilogue (q . M_b add,
+1 / rms scale, max / exp-sum, block sums, hot replacement), which are memory-bound passes in separate PyTorch kernels
+now; TF32 / bf16 GEMMs (they change the selection; would need their own reference, as in the llama.cpp port).
