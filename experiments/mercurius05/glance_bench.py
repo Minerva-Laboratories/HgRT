@@ -30,7 +30,8 @@ ap.add_argument("--steps", type=int, default=128)
 ap.add_argument("--warm", type=int, default=16)
 ap.add_argument("--book", default="/home/alex/Desktop/FoveaKV-paper-work/data/long_texts/pg19_262144/pg19_00.txt")
 ap.add_argument("--fovea_read", default="designed", choices=["designed", "0.3.1"])
-ap.add_argument("--prefill", default=None, choices=["compressed", "exact"], help="FoveaKV reads' prefill (default: the engine's)")
+ap.add_argument("--prefill", default=None, choices=["compressed", "dense4", "exact"], help="FoveaKV reads' prefill (default: the engine's)")
+ap.add_argument("--yarn", type=float, default=0, help="YaRN factor over the checkpoint's max_position_embeddings (0: the checkpoint's RoPE)")
 ap.add_argument("--ir", default="fp16", choices=["fp16", "fp32"])
 ap.add_argument("--chunk", type=int, default=1024, help="prefill chunk (smaller: less prefill attention memory)")
 ap.add_argument("--fill", type=int, default=0, help="prefill only this many tokens and feed the rest through the 8-row decode graph (teacher-forced): long contexts whose exact prefill does not fit")
@@ -43,11 +44,10 @@ assert len(ids) == a.L
 gl = ({"summary_bits": a.sbits, "mode": "memory" if a.read == "glance-memory" else "compute",
        "cache": a.cache} if a.read.startswith("glance") else None)
 fkw = {} if a.read == "exact" else dict(fovea_read=a.fovea_read, fovea_prefill=a.prefill, fovea_ir=a.ir)
+# decode-only bench: no MTP head (its exact KV cache, 2 x Tmax x 4 x 256 bf16, is 0.5 GiB at 128K, 4 GiB at 1M)
 e = PackedMercuriusEngine(a.ckpt, Tmax=a.L + a.steps + a.warm + 64, maxM=8 if a.fill else 1, kv="exact" if a.read == "exact" else None,
-                          glance=gl, fovea_offload=a.read == "fovea-offload", **fkw)
-if e.mtp is not None:                       # decode-only bench: the MTP head's exact KV cache (2 x Tmax x 4 x 256 bf16) is
-    e.mtp = None                            # not used; dropped so long contexts fit (0.5 GiB at 128K)
-    torch.cuda.empty_cache()
+                          glance=gl, fovea_offload=a.read == "fovea-offload", mtp=False,
+                          rope_scaling={"type": "yarn", "factor": a.yarn} if a.yarn else None, **fkw)
 MiB = 2 ** 20
 mla = [d for d in e.layers if d["kind"] == "mla"]
 with torch.no_grad():
@@ -80,6 +80,9 @@ with torch.no_grad():
         e.toks[:1].copy_(tgt[p0:p0 + 1] if p0 < a.L else e.pick[7:8])
         del g8
         e.graphs = {}
+    else:                                       # the first decode row: the prompt's greedy pick at position L (posM is
+        e.posM[:1].copy_(e.pos)                 # not set by the prefill: without this the timed steps ran at positions
+        e.toks[:1].copy_(e.pick[:1])            # 0, 1, ... and read an empty context, PCIe counters 0)
     g = e._graph(1, False)
     torch.cuda.synchronize()
     cache, host = {}, 0

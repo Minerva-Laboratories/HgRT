@@ -2373,6 +2373,111 @@ void pf_levp(torch::Tensor C, torch::Tensor R, torch::Tensor g, torch::Tensor lu
       lut.data_ptr<float>(), shift, hd, nh, out.data_ptr<float>(), out.stride(0));
 }
 
+// ---- dense4 prefill (fovea_prefill "dense4"): every coded token at its 4-bit level, f16 flash attention ----------------
+// d4_lev: Glance 2+2+2 (CB6) codes of n token slots -> the 4-bit level in the rotated domain, unshrunk, f16:
+// Yr[i] = glut64[gain_r] l4[(c << 2) | a2] (64 RoPE channels), Yc[i, ch] = glut128[gain_h] l4[...] (r latent channels).
+// Plane 1 + gains: from page records (rec != null: slot i of a record buffer starting at a page boundary, the memory
+// mode's host page records copied to the device) or token-indexed arrays (compute mode). Plane 2: token row tok - tok0 of
+// c2 / r2 (a device copy of the host rows from tok0, or the device planes with tok0 = 0). Channel 4j + q = bits 2q of byte j.
+__global__ void d4_lev_k(const uint8_t* __restrict__ rec, int RB, const uint8_t* __restrict__ cc, const uint8_t* __restrict__ rc,
+                         const short* __restrict__ gc, const short* __restrict__ gr, const uint8_t* __restrict__ c2,
+                         const uint8_t* __restrict__ r2, const int* __restrict__ tok, long tok0, const float* __restrict__ l4,
+                         const float* __restrict__ g128, const float* __restrict__ g64, int r, half* __restrict__ Yr,
+                         half* __restrict__ Yc) {
+  const int i = blockIdx.x, L = r / 4, NH = r / 128;
+  const long t = tok[i];
+  const uint8_t *a1, *b1; const short *gl, *grr;
+  if (rec) {
+    const uint8_t* base = rec + (size_t)(i >> 7) * RB;
+    const int j = i & 127;
+    a1 = base + (size_t)j * L; b1 = base + (size_t)128 * L + j * 16;
+    gl = reinterpret_cast<const short*>(base + (size_t)128 * (L + 16)) + j * NH;
+    grr = reinterpret_cast<const short*>(base + (size_t)128 * (L + 16) + 128 * NH * 2) + j;
+  } else {
+    a1 = cc + (size_t)t * L; b1 = rc + (size_t)t * 16; gl = gc + (size_t)t * NH; grr = gr + t;
+  }
+  const uint8_t* a2 = c2 + (size_t)(t - tok0) * L;
+  const uint8_t* b2 = r2 + (size_t)(t - tok0) * 16;
+  for (int b = threadIdx.x; b < L + 16; b += blockDim.x) {
+    const bool rope = b >= L;
+    const int bb = rope ? b - L : b;
+    const uint8_t c = rope ? b1[bb] : a1[bb], a = rope ? b2[bb] : a2[bb];
+    const float g = rope ? g64[*grr] : g128[gl[(4 * bb) >> 7]];
+    half* o = rope ? Yr + (size_t)i * 64 + 4 * bb : Yc + (size_t)i * r + 4 * bb;
+#pragma unroll
+    for (int q = 0; q < 4; q++) o[q] = __float2half_rn(l4[(((c >> (2 * q)) & 3) << 2) | ((a >> (2 * q)) & 3)] * g);
+  }
+}
+
+void d4_lev(torch::Tensor rec, torch::Tensor cc, torch::Tensor rc, torch::Tensor gc, torch::Tensor gr, torch::Tensor c2,
+            torch::Tensor r2, torch::Tensor tok, int64_t tok0, torch::Tensor l4, torch::Tensor g128, torch::Tensor g64,
+            torch::Tensor Yr, torch::Tensor Yc) {
+  const int n = tok.size(0), r = Yc.size(1);
+  const bool hr = rec.numel() > 0;
+  TORCH_CHECK(tok.scalar_type() == torch::kInt && Yr.is_contiguous() && Yc.is_contiguous() && Yr.size(1) == 64 &&
+              Yr.scalar_type() == torch::kHalf && Yc.scalar_type() == torch::kHalf && r % 128 == 0 &&
+              c2.is_cuda() && r2.is_cuda() && c2.size(1) == r / 4 && r2.size(1) == 16 && c2.is_contiguous() && r2.is_contiguous() &&
+              (hr ? (rec.is_cuda() && rec.is_contiguous() && rec.size(0) * 128 >= n)
+                  : (cc.is_contiguous() && rc.is_contiguous() && gc.scalar_type() == torch::kShort && gc.is_contiguous() &&
+                     gr.is_contiguous())), "d4_lev: layout");
+  if (n == 0) return;
+  d4_lev_k<<<n, 64, 0, c10::cuda::getCurrentCUDAStream()>>>(hr ? rec.data_ptr<uint8_t>() : nullptr, hr ? (int)rec.size(1) : 0,
+      hr ? nullptr : cc.data_ptr<uint8_t>(), hr ? nullptr : rc.data_ptr<uint8_t>(),
+      hr ? nullptr : (const short*)gc.data_ptr(), hr ? nullptr : (const short*)gr.data_ptr(), c2.data_ptr<uint8_t>(),
+      r2.data_ptr<uint8_t>(), tok.data_ptr<int>(), tok0, l4.data_ptr<float>(), g128.data_ptr<float>(), g64.data_ptr<float>(),
+      r, (half*)Yr.data_ptr(), (half*)Yc.data_ptr());
+}
+
+// d4_kv: keys / values of n coded tokens from their 4-bit level (rotated back, unshrunk: Yr (n, 64), Yc (n, r) f16):
+// K[g, i] = (M_b + sk Y) ir_g(tok) scale as [RoPE | latent] (n, 64 + r) per KV group g, V[i] = Mc_b + sv Yc (the latent),
+// b = tok / 128; f16 out (or bf16: out_bf16). ir: fp16 or fp32 (Tmax, G).
+template <typename T>
+__device__ __forceinline__ T d4_cvt(float x);
+template <> __device__ __forceinline__ half d4_cvt<half>(float x) { return __float2half_rn(x); }
+template <> __device__ __forceinline__ __nv_bfloat16 d4_cvt<__nv_bfloat16>(float x) { return __float2bfloat16_rn(x); }
+
+template <typename T>
+__global__ void d4_kv_k(const half* __restrict__ Yr, const half* __restrict__ Yc, const int* __restrict__ tok,
+                        const half* __restrict__ Mr, const half* __restrict__ Mc, const void* __restrict__ ir, bool ir32,
+                        int G, int r, int n, float skr, float skc, float sv, float scale, T* __restrict__ K,
+                        T* __restrict__ V) {
+  const int i = blockIdx.x, E = 64 + r;
+  const long t = tok[i], b = t / 128;
+  float w[8];
+  for (int g = 0; g < G; g++)
+    w[g] = scale * (ir32 ? reinterpret_cast<const float*>(ir)[t * G + g] : __half2float(reinterpret_cast<const half*>(ir)[t * G + g]));
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    float kv, vv = 0.f;
+    if (e < 64) kv = __half2float(Mr[b * 64 + e]) + skr * __half2float(Yr[(size_t)i * 64 + e]);
+    else {
+      const float m = __half2float(Mc[b * r + e - 64]), y = __half2float(Yc[(size_t)i * r + e - 64]);
+      kv = m + skc * y; vv = m + sv * y;
+      V[(size_t)i * r + e - 64] = d4_cvt<T>(vv);
+    }
+    for (int g = 0; g < G; g++) K[((size_t)g * n + i) * E + e] = d4_cvt<T>(kv * w[g]);
+  }
+}
+
+void d4_kv(torch::Tensor Yr, torch::Tensor Yc, torch::Tensor tok, torch::Tensor Mr, torch::Tensor Mc, torch::Tensor ir,
+           double skr, double skc, double sv, double scale, torch::Tensor K, torch::Tensor V) {
+  const int n = tok.size(0), r = Yc.size(1), G = ir.size(1);
+  TORCH_CHECK(Yr.is_contiguous() && Yc.is_contiguous() && K.is_contiguous() && V.is_contiguous() && G <= 8 &&
+              K.size(0) == G && K.size(1) == n && K.size(2) == 64 + r && V.size(0) == n && V.size(1) == r &&
+              Mr.scalar_type() == torch::kHalf && Mc.scalar_type() == torch::kHalf && Mc.size(1) == r && ir.is_contiguous() &&
+              K.scalar_type() == V.scalar_type(), "d4_kv: layout");
+  if (n == 0) return;
+  const bool i32 = ir.scalar_type() == torch::kFloat;
+  auto st = c10::cuda::getCurrentCUDAStream();
+  if (K.scalar_type() == torch::kHalf)
+    d4_kv_k<half><<<n, 128, 0, st>>>((const half*)Yr.data_ptr(), (const half*)Yc.data_ptr(), tok.data_ptr<int>(),
+        (const half*)Mr.data_ptr(), (const half*)Mc.data_ptr(), ir.data_ptr(), i32, G, r, n, skr, skc, sv, scale,
+        (half*)K.data_ptr(), (half*)V.data_ptr());
+  else
+    d4_kv_k<__nv_bfloat16><<<n, 128, 0, st>>>((const half*)Yr.data_ptr(), (const half*)Yc.data_ptr(), tok.data_ptr<int>(),
+        (const half*)Mr.data_ptr(), (const half*)Mc.data_ptr(), ir.data_ptr(), i32, G, r, n, skr, skc, sv, scale,
+        (__nv_bfloat16*)K.data_ptr(), (__nv_bfloat16*)V.data_ptr());
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dequant_bf16", &dequant_bf16);
   m.def("mmb4", &mmb4);
@@ -2395,4 +2500,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pf_weights", &pf_weights);
   m.def("pf_lev", &pf_lev);
   m.def("pf_levp", &pf_levp);
+  m.def("d4_lev", &d4_lev);
+  m.def("d4_kv", &d4_kv);
 }

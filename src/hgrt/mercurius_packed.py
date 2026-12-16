@@ -55,7 +55,10 @@ PF_FUSED = os.environ.get("HGRT_PF_FUSED", "1") != "0"   # compressed prefill: f
 PF_AUTO = os.environ.get("HGRT_PF_AUTO", "1") != "0"   # compressed prefill: row blocks / level cache sized by free VRAM
 PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
-FOVEA_PREFILLS = ("compressed", "exact")
+FOVEA_PREFILLS = ("compressed", "exact", "dense4")
+PF_CHUNKED = ("compressed", "dense4")   # chunked prefills over the codes (blocks retire at chunk starts, ring + codes only)
+D4_SLICE = int(os.environ.get("HGRT_D4_SLICE", "0"))   # dense4: coded tokens per attention slice (0: by free VRAM)
+D4_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}[os.environ.get("HGRT_D4_DTYPE", "fp16")]   # dense4 operands
 FOVEA_IRS = ("fp16", "fp32")
 
 
@@ -86,11 +89,12 @@ def load_packed(path):
 
 
 class PackedMercuriusEngine:
+    rope_scaling, rope_mscale2 = None, 1.0   # rope_scaling (set in __init__)
     f_off = False                    # fovea_offload (set in __init__; engines built without __init__ in tests keep False)
 
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
-                 fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=None):
+                 fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=None, mtp=True, rope_scaling=None):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -98,8 +102,12 @@ class PackedMercuriusEngine:
         (row i reads t >= max(0, (i + 1 - 128) // 128 * 128) exactly, 128..255 tokens; the native runtime's and
         Mercurius-Pipeline's read); "0.3.1": the checkpoint's sinks (4) and the 128 most recent tokens (HgRT 0.3.1).
         fovea_prefill: "compressed" (default with the designed read): chunks of PF_CHUNK tokens, each prompt row reads
-        the blocks retired before its chunk through the decode read (llama.cpp profile v3); "exact": exact prefill,
-        encoded at the prompt boundary (the only choice with the 0.3.1 read or the "prefill" gain).
+        the blocks retired before its chunk through the decode read (llama.cpp profile v3); "dense4": the same chunks,
+        retirement and exact rows (0 sinks, block-retired tail and the chunk's own tokens exact from the ring), but every
+        retired token read densely at its 4-bit level (no hot selection, no Glance page selection) by f16 tensor-core
+        flash attention over slices of reconstructed keys / values (the llama-mercurius prototype prefill,
+        GGML_OP_MERC_TQ_PREFILL); "exact": exact prefill, encoded at the prompt boundary (the only choice with the 0.3.1
+        read or the "prefill" gain).
         fovea_ir: storage of the per-token 1 / rms of the FoveaKV path: "fp16" (HgRT 0.3.1, default) or "fp32".
         glance: None (default) = the FoveaKV read above (2+2, every coded token); True or a dict of overrides = the
         Glance + FoveaKV 2+2+2 read of the training student (glance_mla.GLANCE, docs/PORT_GLANCE_FOVEAKV.md) with the
@@ -109,7 +117,13 @@ class PackedMercuriusEngine:
         code) in pinned host memory, read over PCIe by the decode kernel for the hot tokens only, as the GQA path's
         FoveaKV offload (third_party/foveakv/gpu/foveakv_gpu.py offload=True); the coarse plane stays on the GPU.
         Same output as on the GPU (fovea_planes). Default (None): on for the FoveaKV read (the design point); False
-        keeps every plane on the GPU (an explicit option, not a benchmark target)."""
+        keeps every plane on the GPU (an explicit option, not a benchmark target).
+        mtp: build the checkpoint's MTP draft head (default True); False skips it and its exact KV cache
+        (2 x Tmax x 4 x 256 bf16: 4 GiB at 1M), for prefill / plain-decode runs.
+        rope_scaling: None (default) = the checkpoint's RoPE (config rope_parameters); {"type": "yarn", "factor": s,
+        "original_max_position_embeddings": n (default: config max_position_embeddings), "beta_fast": 32, "beta_slow": 1}
+        = YaRN (HF _compute_yarn_parameters over the rotary_dim frequencies; attention factor 0.1 ln s + 1 on q_rope and
+        k_rope, applied as its square on q_rope: the same logits) for contexts past the trained window."""
         from .foveakv_mla import GAINS
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
@@ -213,7 +227,8 @@ class PackedMercuriusEngine:
         self.graphs = {}
         if self.kv == "foveakv":
             self.set_fovea_read(fovea_read, fovea_prefill, fovea_ir)
-        if "mtp.fc" in q:
+        self.rope_scaling, self.rope_mscale2 = self._rope_setup(rp, rope_scaling, cfg)
+        if "mtp.fc" in q and mtp:
             m = {"fc": lin("mtp.fc"), "pre_e": f32("mtp.pre_fc_norm_embedding.weight"),
                  "pre_h": f32("mtp.pre_fc_norm_hidden.weight"), "ln1": f32("mtp.layer.input_layernorm.weight"),
                  "ln2": f32("mtp.layer.post_attention_layernorm.weight"), "norm": f32("mtp.norm.weight"),
@@ -231,6 +246,26 @@ class PackedMercuriusEngine:
             self.mtp = m
         self._alloc()
         self.graphs = {}
+
+    def _rope_setup(self, rp, rs, cfg):
+        """rope_scaling (see __init__) -> (config entry, q_rope factor = attention factor squared); sets self.inv_freq."""
+        if rs is None:
+            return None, 1.0
+        rs = dict(rs)
+        if rs.get("type") != "yarn" or not rs.get("factor", 0) > 1:
+            raise ValueError(f"rope_scaling: {{'type': 'yarn', 'factor': > 1, ...}}, got {rs!r}")
+        s, base, dim = float(rs["factor"]), float(rp["rope_theta"]), self.rd
+        n0 = int(rs.setdefault("original_max_position_embeddings", cfg["max_position_embeddings"]))
+        bf, bs = float(rs.setdefault("beta_fast", 32)), float(rs.setdefault("beta_slow", 1))
+        corr = lambda nrot: dim * math.log(n0 / (nrot * 2 * math.pi)) / (2 * math.log(base))
+        lo, hi = max(math.floor(corr(bf)), 0), min(math.ceil(corr(bs)), dim - 1)
+        pf = base ** (torch.arange(0, dim, 2, dtype=torch.int64, device=DEV).float() / dim)
+        ramp = ((torch.arange(dim // 2, device=DEV, dtype=torch.float32) - lo) / max(hi - lo, 1e-3)).clamp(0, 1)
+        extra = 1 - ramp                                           # 1: the original frequency (high frequencies)
+        self.inv_freq = (1.0 / (s * pf)) * (1 - extra) + (1.0 / pf) * extra
+        ms = 0.1 * math.log(s) + 1.0
+        rs["attention_factor"] = ms
+        return rs, ms * ms
 
     def _alloc(self):
         z = lambda *s, dt=torch.float32: torch.zeros(*s, dtype=dt, device=DEV)
@@ -310,8 +345,8 @@ class PackedMercuriusEngine:
             prefill = "compressed" if read == "designed" and self.fovea_gain == "fixed" else "exact"
         if prefill not in FOVEA_PREFILLS:
             raise ValueError(f"fovea_prefill must be one of {FOVEA_PREFILLS}, got {prefill!r}")
-        if prefill == "compressed" and (read != "designed" or self.fovea_gain != "fixed"):
-            raise ValueError("fovea_prefill='compressed' needs fovea_read='designed' and fovea_gain='fixed'")
+        if prefill in PF_CHUNKED and (read != "designed" or self.fovea_gain != "fixed"):
+            raise ValueError(f"fovea_prefill={prefill!r} needs fovea_read='designed' and fovea_gain='fixed'")
         if ir not in FOVEA_IRS:
             raise ValueError(f"fovea_ir must be one of {FOVEA_IRS}, got {ir!r}")
         k = self.kvc
@@ -323,7 +358,7 @@ class PackedMercuriusEngine:
                                                                  # k hot tokens (ties by ascending position); 0.3.1: ties in
         self.f_halve = int(ir == "fp16")                         # mla_prep: 1 / rms rounded through fp16
         RW = 2 * k["block"] + self.maxM                          # ring: the encoder's block span + M rows ahead
-        if prefill == "compressed":                              # + a chunk's rows after its 128-token tail
+        if prefill in PF_CHUNKED:                                # + a chunk's rows after its 128-token tail
             RW = max(RW, PF_CHUNK + k["block"])                  # (a chunk's writes never reach an unencoded token)
         for d in self.layers:
             if d["kind"] != "mla":
@@ -340,13 +375,13 @@ class PackedMercuriusEngine:
 
     def config(self):
         """the engine's cache configuration (reported with measurements)."""
-        c = {"kv": self.kv, "Tmax": self.Tmax, "maxM": self.maxM}
+        c = {"kv": self.kv, "Tmax": self.Tmax, "maxM": self.maxM, "rope_scaling": self.rope_scaling}
         if self.kv == "foveakv":
             c.update(fovea_offload=self.f_off, fovea_gain=self.fovea_gain, fovea_read=self.fovea_read, fovea_prefill=self.fovea_prefill,
                      fovea_ir=self.fovea_ir, sinks=self.f_sinks, tail="block-retired" if self.f_rule else "sliding",
                      window=self.kvc["window"], hot_frac=self.kvc["hot_frac"],
                      ring=next(d["f_ring_c"].shape[0] for d in self.layers if d["kind"] == "mla"),
-                     **({"prefill_chunk": PF_CHUNK} if self.fovea_prefill == "compressed" else {}))
+                     **({"prefill_chunk": PF_CHUNK} if self.fovea_prefill in PF_CHUNKED else {}))
             if self.glance is not None:
                 c["glance"] = {k_: (v if not isinstance(v, dict) else {str(x): y for x, y in v.items()})
                                for k_, v in self.glance.items()}
@@ -410,6 +445,10 @@ class PackedMercuriusEngine:
                         self.f_R if fv else E, self.f_R64 if fv else E, *cache],
                        [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(fv),
                         self.f_halve], d["k_eps"])
+        if self.rope_mscale2 != 1.0:                   # YaRN attention factor, on q_rope (and its rotation) only
+            self.b_qr[:M].mul_(self.rope_mscale2)
+            if fv:
+                self.b_qrr[:M].mul_(self.rope_mscale2)
         if fv and self.glance is not None:             # Glance + FoveaKV 2+2+2 (glance_mla, csrc/glance_ops.cu)
             self._glance_decode(d, M, ql, qlr, olat)
         elif fv:
@@ -574,9 +613,13 @@ class PackedMercuriusEngine:
                                 d["Unope"], pf["qr"], ql, E, E, E, E, *cache],
                                [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(comp),
                                 self.f_halve], d["k_eps"])
+                if self.rope_mscale2 != 1.0:                           # YaRN attention factor (on q_rope only)
+                    pf["qr"][:M].mul_(self.rope_mscale2)
                 if self.glance is not None and (not comp or pf["c0"] == 0):   # clustering metric: the prefill split's
                     self._glance_moments(d, pf["qr"][:M], ql, pf["pos"][:M])  # queries (compressed: the first chunk)
-                if comp and self.glance is not None:
+                if comp and self.fovea_prefill == "dense4":
+                    self._pf_dense4_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
+                elif comp and self.glance is not None:
                     self._glance_pf_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
                 elif comp:
                     self._pf_fovea_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
@@ -871,6 +914,113 @@ class PackedMercuriusEngine:
             olat[m0:m0 + Rb] = o.view(Rb, Hh, r)
             del Ls, orot, Pb, hots
 
+    # ------------------------------------------------------------------------------------------------ dense4 prefill
+    # fovea_prefill "dense4" (the llama-mercurius prototype prefill, GGML_OP_MERC_TQ_PREFILL): chunks, retirement and exact
+    # rows as "compressed" (row t of the chunk at c0 reads [nc, t] exactly from the ring, nc = max(0, (c0 - 128) // 128
+    # * 128)), but [0, nc) is read densely at the 4-bit level: no hot selection, no Glance page selection. Absorbed form
+    # per KV group: logits = [q_rope | q_lat] . [k_rope | c] scale / rms_g, values c. The coded keys / values are rebuilt
+    # per slice of D4_SLICE tokens (d4_lev: codes -> 4-bit levels; one f16 GEMM per 128-channel head back from the
+    # rotated domain; d4_kv: block mean + shrinkage, x scale / rms per group), attended by the f16 tensor-core
+    # memory-efficient flash kernel (queries of the group's heads as rows, its log-sum-exp kept), and the slices and the
+    # exact part merged by log-sum-exp in fp32. Glance memory mode: each slice's page records (plane 1 + gains) and
+    # refinement rows (plane 2) are copied from pinned host (one contiguous copy each).
+    def _d4_slice_len(self, d, nc):
+        if D4_SLICE:
+            return max(PF_CHUNK, D4_SLICE // PF_CHUNK * PF_CHUNK)
+        r, G = d["r"], d["G"]
+        per = (64 + r) * (2 + 2 + 2 * G + (4 if self.glance is None else 0)) + 2 * r + 1024   # bytes per coded token
+        free = torch.cuda.mem_get_info()[0]
+        S = int(free // 3 // per) // PF_CHUNK * PF_CHUNK
+        return max(PF_CHUNK, min(S, 65536, -(-nc // PF_CHUNK) * PF_CHUNK))
+
+    def _d4_levels(self, d, s0, s1, gains):
+        """the 4-bit levels (rotated domain, unshrunk) of coded slots s0 .. s1 - 1 -> (Yr (n, 64), Yc (n, r) f16, tok int32)"""
+        n, r = s1 - s0, d["r"]
+        Yr = torch.empty(n, 64, device=DEV, dtype=torch.float16)
+        Yc = torch.empty(n, r, device=DEV, dtype=torch.float16)
+        if self.glance is None:                       # FoveaKV 2+2: the full 4-bit code (offload: both planes)
+            A = self._pf_fovea_levels(d, (s0, s1), "f", gains)
+            Yr.copy_(A[:, :64]); Yc.copy_(A[:, 64:])
+            return Yr, Yc, torch.arange(s0, s1, device=DEV, dtype=torch.int32)
+        from . import glance_mla as gm
+        tok = d["g_tmap"][s0:s1]                      # the layout's tokens of these slots (clustered pages < PF_CHUNK)
+        E = self._E
+        if self.glance["mode"] == "memory":           # records (plane 1 + gains) and refinement rows from pinned host
+            assert s0 % 128 == 0 and s1 % 128 == 0 and (s0 == 0 or s0 >= PF_CHUNK)
+            rec = d["g_hrec"][s0 // 128:s1 // 128].to(DEV, non_blocking=True)
+            c2 = d["g_c2"][s0:s1].to(DEV, non_blocking=True)
+            r2 = d["g_r2"][s0:s1].to(DEV, non_blocking=True)
+            ext().d4_lev(rec, E, E, E, E, c2, r2, tok, s0, self.d4_l4, self.g_glut128, self.g_glut64, Yr, Yc)
+        else:
+            ext().d4_lev(E, d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"], d["g_c2"], d["g_r2"], tok, 0, self.d4_l4,
+                         self.g_glut128, self.g_glut64, Yr, Yc)
+        return Yr, Yc, tok
+
+    def _d4_shrink(self):
+        """(RoPE key, latent key, value) shrinkage of the 4-bit level"""
+        if self.glance is None:
+            sfk, sfv, _, _, srf, _ = self.f_shr
+            return srf, sfk, sfv
+        return self.g_shr[1], self.g_shr[1], self.g_shr[4]
+
+    @staticmethod
+    def _d4_merge(acc, L, o, l):
+        """acc, L (fp32): running output and log-sum-exp; o, l: one more part -> merged in place"""
+        m = torch.maximum(L, l)
+        a, b = torch.exp(L - m), torch.exp(l - m)
+        Ln = m + torch.log(a + b)
+        acc.mul_(torch.exp(L - Ln)[..., None]).add_(o.float() * torch.exp(l - Ln)[..., None])
+        L.copy_(Ln)
+
+    def _pf_dense4_attn(self, d, qr, ql, M, c0, olat):
+        k = self.kvc
+        blk, Hh, G, r = k["block"], d["Hh"], d["G"], d["r"]
+        hg, E = Hh // G, 64 + r
+        nc = max(0, (c0 - blk) // blk * blk)
+        scale = d["D"] ** -0.5
+        dt = D4_DTYPE
+        eff = torch.ops.aten._scaled_dot_product_efficient_attention
+        if self.glance is not None and not hasattr(self, "d4_l4"):
+            from . import glance_mla as gm
+            self.d4_l4 = gm.cb6()[2].float().to(DEV).contiguous()
+        # queries: per KV group its hg heads x M rows as rows (G, 1, hg M, 64 + r)
+        q = torch.cat([qr, ql], -1).view(M, G, hg, E).permute(1, 2, 0, 3).reshape(G, 1, hg * M, E).to(dt)
+        # exact part [nc, c0 + M) from the ring, causal
+        RW = d["f_ring_c"].shape[0]
+        e_idx = torch.arange(nc, c0 + M, device=DEV)
+        ne = e_idx.numel()
+        Ce = d["f_ring_c"][e_idx % RW]
+        ire = (d["f_ir"][nc:c0 + M].float() * scale).t()                               # (G, ne)
+        Ke = (torch.cat([d["f_ring_r"][e_idx % RW], Ce], -1).float()[None] * ire[:, :, None]).to(dt)
+        nep = -(-ne // 8) * 8
+        bias = torch.zeros(M, nep, device=DEV, dtype=dt)
+        bias[:, :ne].masked_fill_(e_idx[None] > torch.arange(c0, c0 + M, device=DEV)[:, None], float("-inf"))
+        bias = bias[None].expand(hg, M, nep).reshape(hg * M, nep)[:, :ne]
+        o, l, _, _ = eff(q, Ke[:, None], Ce.to(dt)[None, None].expand(G, 1, ne, r), bias[None, None].expand(G, 1, hg * M, ne),
+                         True, scale=1.0)
+        acc, L = o.float(), l[..., :hg * M].float().contiguous()
+        del Ke, Ce, bias, o
+        if nc:
+            skr, skc, sv = self._d4_shrink()
+            Rh, R64h = self.f_R.half(), self.f_R64.half()
+            gains = self._pf_fovea_gains(d, nc) if self.glance is None else None
+            S = self._d4_slice_len(d, nc)
+            for s0 in range(0, nc, S):
+                s1 = min(nc, s0 + S)
+                n = s1 - s0
+                Yr, Yc, tok = self._d4_levels(d, s0, s1, gains)
+                Yr = Yr @ R64h                                                           # back from the rotated domain
+                Yc = (Yc.view(n, r // 128, 128) @ Rh).view(n, r)
+                K = torch.empty(G, n, E, device=DEV, dtype=dt)
+                V = torch.empty(n, r, device=DEV, dtype=dt)
+                ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], d["f_ir"], skr, skc, sv, scale, K, V)
+                del Yr, Yc
+                o, l, _, _ = eff(q, K[:, None], V[None, None].expand(G, 1, n, r), None, True, scale=1.0)
+                del K, V
+                self._d4_merge(acc, L, o, l[..., :hg * M])
+                del o, l
+        olat.copy_(acc.view(G, hg, M, r).permute(2, 0, 1, 3).reshape(M, Hh, r))
+
     @torch.no_grad()
     def prefill(self, prompt, mtp=False, chunk=1024, on_chunk=None):
         """the prompt at positions 0 .. P-1 in chunks of `chunk` tokens (the caches, the GDN-2 state and, with mtp,
@@ -878,7 +1028,7 @@ class PackedMercuriusEngine:
         fovea_prefill "compressed": chunks of PF_CHUNK tokens whatever `chunk` (the chunk is the read's unit).
         on_chunk(c0, M, hn): called after each chunk with its normed final hidden rows (M, H) bf16 (evaluation)."""
         P = len(prompt)
-        comp = self.kv == "foveakv" and self.fovea_prefill == "compressed"
+        comp = self.kv == "foveakv" and self.fovea_prefill in PF_CHUNKED
         if comp:                                                 # chunks of PF_CHUNK: the chunk is the read's unit
             chunk, self.f_pfmode, self.f_enc = PF_CHUNK, "compressed", 0
         else:
@@ -1402,7 +1552,7 @@ class PackedMercuriusEngine:
         pol.rate = None                                              # the rate depends on the context: per call
         hist0 = list(pol.hist)                                       # acceptance statistics carry over between calls
         self.reset()
-        if not (prefill and self.fovea_prefill == "compressed"):
+        if not (prefill and self.fovea_prefill in PF_CHUNKED):
             self.ensure_prefill(len(prompt))
         if (1, False, False) not in self.graphs and self.kv == "exact":
             self._graph(1, False)                                    # as in _generate
@@ -1463,7 +1613,7 @@ class PackedMercuriusEngine:
         self.reset()
         if self.kv == "foveakv" and len(prompt) < max(self.f_sinks, 1):
             raise ValueError(f"FoveaKV needs a prompt of at least {max(self.f_sinks, 1)} tokens (its sinks)")
-        if not (prefill and self.fovea_prefill == "compressed"):
+        if not (prefill and self.fovea_prefill in PF_CHUNKED):
             self.ensure_prefill(len(prompt))
         if getattr(self, "_capture_ks", None) and (1, False, False) not in self.graphs and (not prefill or self.kv == "exact"):
             self._graph(1, False)                         # prompt-mode step graph for the (re)allocated prompt cache
