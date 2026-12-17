@@ -88,6 +88,13 @@ GLANCE_PF_BLSE = os.environ.get("HGRT_GLANCE_PF_BLSE", "batched")   # compressed
                                 # block per row, a serial loop over the tokens); "batched" every row of the chunk at once
                                 # through mla_fa in fp32 (IEEE dots), passed to glance_attn
 assert GLANCE_PF_BLSE in ("kernel", "batched")
+GLANCE_PF_READ = os.environ.get("HGRT_GLANCE_PF_READ", "rows")   # compressed Glance prefill, the read of the coded
+                                # pages: "rows" the decode kernels (glance_attn) per row block; "block" Mercurius-
+                                # Pipeline's training read (glance_tk: block page kernels over the union of a row
+                                # block's pages, band, refinement lists; tensor-core fp16 dots), pages selected by
+                                # glance_select (the same selection), chunk-start rule
+assert GLANCE_PF_READ in ("rows", "block")
+GLANCE_PF_SEL_BUDGET = 256 << 20  # block read: bytes of selection scratch (rows x 16 x pages fp32 estimates)
 FOVEA_IRS = ("fp16", "fp32")
 
 
@@ -1869,6 +1876,129 @@ class PackedMercuriusEngine:
                              pm=z(R * NS * 16), pl=z(R * NS * 16), pax=z(R * NS * 16 * rmax), par=z(R * NS * 16 * rmax))
         return self.g_pf
 
+    def _glance_pf_blse(self, d, qr, ql, M, c0):
+        """base lse of every chunk row (GLANCE_PF_BLSE "batched"): page 0 (g_p0c / g_p0r) + the partial region
+        lo .. row (ring), scale / rms_g, fp32 IEEE dots (mla_fa) -> (M * 16,) rows m = i * 16 + h"""
+        from .mla_fa import mla_attn, prep_q
+        r = d["r"]
+        lo = max(0, (c0 - 128) // 128) * 128
+        RW = d["f_ring_c"].shape[0]
+        i_ = torch.arange(lo, c0 + M, device=DEV) % RW
+        c = torch.cat([d["g_p0c"], d["f_ring_c"][i_]]).float()
+        kr = torch.cat([d["g_p0r"], d["f_ring_r"][i_]]).float()
+        ir = torch.cat([d["f_ir"][:128], d["f_ir"][lo:c0 + M]]).float().contiguous()
+        return mla_attn(prep_q(qr.reshape(M * 16, 64), ql.reshape(M * 16, r), torch.float32), c, kr, ir,
+                        d["D"] ** -0.5, 16, d["G"], qoff=128 + c0 - lo)[1]
+
+    def _glance_pf_select(self, d, qr, ql, M, c0, blse):
+        """the chunk rows' Glance page selection (glance_select with the chunk-start rule, blse given) -> psel (M, npg)
+        bool over the complete layout pages (page 0 included)."""
+        from . import glance_mla as gm
+        g, NP = self.glance, self.g_NP
+        npg = max(0, (c0 - 128) // 128)
+        R = max(1, min(M, GLANCE_PF_SEL_BUDGET // (16 * NP * 4)))
+        z = lambda *s_, dt=torch.float32: torch.zeros(*s_, dtype=dt, device=DEV)
+        est, psc, bl = z(R * 16 * NP), z(R * NP), z(R * 16)
+        plist, npsel, nslot, cnt = z(R * NP, dt=torch.int32), z(R, dt=torch.int32), z(R, dt=torch.int32), z(R, dt=torch.int32)
+        psel = torch.zeros(M, npg, dtype=torch.bool, device=DEV)
+        pos = self.pf["pos"]
+        for a in range(0, M, R):
+            b = min(M, a + R)
+            bl[:(b - a) * 16].copy_(blse[a * 16:b * 16])
+            gm.gext().glance_select([qr[a:b], ql[a:b]], pos[a:b], b - a, self.nsf,
+                                    [d["g_mu"], d["g_U"], d["g_lr"], est, bl, psc, d["g_p0c"], d["g_p0r"], cnt,
+                                     d["g_sq"], d["g_ss"]],
+                                    [d["f_ring_c"], d["f_ring_r"], d["f_ir"], plist, npsel, nslot], [NP, c0, 1],
+                                    [d["D"] ** -0.5, g["summary_sigma"], g["keep"]])
+            pl = plist[:(b - a) * NP].view(b - a, NP)[:, :npg].long()
+            ok = torch.arange(npg, device=DEV)[None] < npsel[:b - a, None]
+            psel[a:b].scatter_(1, torch.where(ok, pl, 0), ok)
+        return psel
+
+    def _glance_tk_store(self, d, T):
+        """the layer's codes in the training kernels' layout (glance_tk.kernels: chunk-major (nch, T, W / 4) 2-bit
+        planes, (nch, T) gain codes, per-chunk gain tables, rotated block means (nch, T / 128, W), the LUTs with
+        their shrinkage) for tokens < T (tokens >= the encoded count are never read coded). Memory mode: plane 1 and
+        the gains from the host page records (layout order, scattered to token order by g_tmap), the refinement
+        planes from their pinned token rows."""
+        from types import SimpleNamespace as NS
+        from . import glance_mla as gm
+        r = d["r"]
+        nch, L = r // 128, r // 4
+        nb = -(-T // 128)
+        if self.glance["mode"] == "memory":
+            npg = min(T // 128, max(0, int(d["g_nsum"])))
+            cc = torch.zeros(T, L, device=DEV, dtype=torch.uint8)
+            rc = torch.zeros(T, 16, device=DEV, dtype=torch.uint8)
+            gc = torch.zeros(T, nch, device=DEV, dtype=d["f_gc"].dtype)
+            gr = torch.zeros(T, device=DEV, dtype=d["f_gr"].dtype)
+            if npg:
+                rec = d["g_hrec"][:npg].to(DEV, non_blocking=True)
+                tok = d["g_tmap"][:npg * 128].long()
+                cc[tok] = rec[:, :128 * L].reshape(-1, L)
+                rc[tok] = rec[:, 128 * L:128 * (L + 16)].reshape(-1, 16)
+                gb = rec[:, 128 * (L + 16):]
+                gc[tok] = gb[:, :128 * nch * 2].contiguous().view(gc.dtype).reshape(-1, nch)
+                gr[tok] = gb[:, 128 * nch * 2:].contiguous().view(gr.dtype).reshape(-1)
+                del rec, gb
+            h = lambda key: d[key][:T].to(DEV, non_blocking=True)
+            c2, c3, r2, r3 = h("g_c2"), h("g_c3"), h("g_r2"), h("g_r3")
+        else:
+            cc, rc, gc, gr = d["g_cc"][:T], d["g_rc"][:T], d["f_gc"][:T], d["f_gr"][:T]
+            c2, c3, r2, r3 = d["g_c2"][:T], d["g_c3"][:T], d["g_r2"][:T], d["g_r3"][:T]
+        cm = lambda x, w: x.view(T, -1, w // 4).permute(1, 0, 2).contiguous()           # chunk-major planes
+        Mc = torch.zeros(nb, r, device=DEV)
+        Mr = torch.zeros(nb, 64, device=DEV)
+        k = min(nb, d["f_Mc"].shape[0])
+        Mc[:k], Mr[:k] = d["f_Mc"][:k].float(), d["f_Mr"][:k].float()
+        mu = (Mc.view(nb, nch, 128) @ self.f_R.t()).permute(1, 0, 2).contiguous()       # rotated block means
+        mur = (Mr @ self.f_R64.t())[None].contiguous()
+        _, l2, l4, l6, _ = gm.cb6()
+        sk, sv = self.g_shr[:3], self.g_shr[3:]
+        lut = lambda x, f: (x.float() * f).to(DEV).contiguous()
+        kl = [lut(l2, sk[0]), lut(l4, sk[1]), lut(l6, sk[2])]
+        vl = [lut(l2, sv[0]), lut(l4, sv[1]), lut(l6, sv[2])]
+        glut = self.g_glut128[None].expand(nch, -1).contiguous()
+        X = NS(c=cm(cc, 128), g=gc.t().contiguous(), glut=glut, mu=mu)
+        XR = NS(c=cm(rc, 64), g=gr[None].contiguous(), glut=self.g_glut64[None].contiguous(), mu=mur)
+        K, KR = NS(X=X, p2=cm(c2, 128), p3=cm(c3, 128)), NS(X=XR, p2=cm(r2, 64), p3=cm(r3, 64))
+        klr, vlr = torch.cat([kl[1], kl[2]]).contiguous(), torch.cat([vl[1], vl[2]]).contiguous()
+        f4 = lambda x: [float(v) for v in x]
+        return NS(T=T, DL=r, DR=64, K=K, KR=KR,
+                  args_c=lambda: (X.c, X.g, X.glut, X.mu, XR.c, XR.g, XR.glut, XR.mu),
+                  args_ref=lambda: (X.c, K.p2, K.p3, X.g, X.glut, X.mu, XR.c, KR.p2, KR.p3, XR.g, XR.glut, XR.mu, klr,
+                                    vlr, klr),
+                  luts=lambda: (*f4(kl[0]), *f4(vl[0]), *f4(kl[0])))
+
+    def _glance_pf_attn_blk(self, d, qr, ql, qrr, qlr, M, c0, olat):
+        """GLANCE_PF_READ "block": the chunk's rows through Mercurius-Pipeline's training read (glance_tk.kernels.mla_fwd,
+        block page path) with the chunk-start rule: Glance pages selected by glance_select (batched base lse), the
+        codes in the kernels' layout (_glance_tk_store), the exact region [npg * 128, row] rotated from the ring;
+        output rotated back per 128-channel chunk."""
+        from .glance_tk import kernels as GK
+        r = d["r"]
+        npg = max(0, (c0 - 128) // 128)
+        lo = npg * 128
+        blse = self._glance_pf_blse(d, qr, ql, M, c0)
+        psel = self._glance_pf_select(d, qr, ql, M, c0, blse)
+        del blse
+        T = -(-(c0 + M) // 128) * 128
+        kv = self._glance_tk_store(d, T)
+        RW = d["f_ring_c"].shape[0]
+        i_ = torch.arange(lo, c0 + M, device=DEV) % RW
+        rot = lambda x, R_, w: (x.float().view(x.shape[0], -1, w) @ R_.t()).reshape(x.shape[0], -1).half().contiguous()
+        ex = dict(xs_l=torch.zeros(1, r, device=DEV, dtype=torch.float16),
+                  xs_r=torch.zeros(1, 64, device=DEV, dtype=torch.float16),
+                  xx_l=rot(d["f_ring_c"][i_], self.f_R, 128), xx_r=rot(d["f_ring_r"][i_], self.f_R64, 64),
+                  x0=lo, qpos0=c0, sinks=0, rule="runtime", cs=c0)
+        ir = torch.zeros(T, d["G"], device=DEV)
+        ir[:c0 + M] = d["f_ir"][:c0 + M].float()
+        f4, f6 = self.g_f
+        budgets, levels = ((f4, f6), (1, 2)) if f6 > 0 else (((f4,), (1,)) if f4 > 0 else ((), ()))
+        o, _, _ = GK.mla_fwd(qlr.half(), qrr.half(), kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
+                             tmap=d["g_tmap"][:npg * 128].contiguous())
+        olat.copy_((o.view(M, 16, r // 128, 128) @ self.f_R).view(M, 16, r))
+
     def _glance_pf_attn(self, d, qr, ql, M, c0, olat):
         """the chunk's M prompt rows (positions c0 ..) through the Glance decode kernels in row blocks (compute mode: the
         prefill scratch's R rows; memory mode: maxM rows, so the union of a block's pages fits the page cache), with
@@ -1881,18 +2011,10 @@ class PackedMercuriusEngine:
         pos = self.pf["pos"]
         lse_all = None
         npg = max(0, (c0 - 128) // 128)                           # glance_ops npg_cs: every row of the chunk
+        if GLANCE_PF_READ == "block" and npg >= 2:
+            return self._glance_pf_attn_blk(d, qr, ql, qrr, qlr, M, c0, olat)
         if GLANCE_PF_BLSE == "batched" and npg >= 1:
-            # base lse of every row: page 0 (g_p0c / g_p0r) + the partial region lo .. row (ring), scale / rms_g, fp32
-            from .mla_fa import mla_attn, prep_q
-            lo = npg * 128
-            RW = d["f_ring_c"].shape[0]
-            i_ = torch.arange(lo, c0 + M, device=DEV) % RW
-            c = torch.cat([d["g_p0c"], d["f_ring_c"][i_]]).float()
-            kr = torch.cat([d["g_p0r"], d["f_ring_r"][i_]]).float()
-            ir = torch.cat([d["f_ir"][:128], d["f_ir"][lo:c0 + M]]).float().contiguous()
-            _, lse_all = mla_attn(prep_q(qr.reshape(M * 16, 64), ql.reshape(M * 16, r), torch.float32), c, kr, ir,
-                                  d["D"] ** -0.5, 16, d["G"], qoff=128 + c0 - lo)
-            del c, kr, ir
+            lse_all = self._glance_pf_blse(d, qr, ql, M, c0)
         if mem:
             R = self.maxM
             S = dict(est=self.g_est, blse=self.g_blse, psc=self.g_psc, plist=self.g_plist, npsel=self.g_npsel,

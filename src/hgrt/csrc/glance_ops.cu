@@ -1251,7 +1251,8 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
 // t: [ring_c, ring_r, ir, plist, npsel, nslot]; i: [NP, cs]; g: [scale, sigma, keep]. -> plist / npsel / nslot per row.
 void glance_select(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, int64_t ns, std::vector<torch::Tensor> sel,
                    std::vector<torch::Tensor> t, std::vector<int64_t> i, std::vector<double> g) {
-  TORCH_CHECK(q.size() == 2 && sel.size() == 11 && t.size() == 6 && i.size() == 2 && g.size() == 3, "glance_select: arguments");
+  TORCH_CHECK(q.size() == 2 && sel.size() == 11 && t.size() == 6 && (i.size() == 2 || i.size() == 3) && g.size() == 3,
+              "glance_select: arguments");
   const int r = q[1].size(-1), NP = (int)i[0], cs = (int)i[1];
   const int G = t[2].size(1);
   const bool ir32 = t[2].scalar_type() == torch::kFloat;
@@ -1264,6 +1265,7 @@ void glance_select(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, 
   glance_score_k<<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, r, np_, (float)g[0], (float)g[1], sq ? nullptr : ptr<float>(sel[0]),
                                                   sq ? nullptr : ptr<float>(sel[1]), ptr<float>(sel[2]), NP, G,
                                                   ptr<float>(sel[3]), ns, sq, ssc, cs);
+  if (!(i.size() > 2 && i[2]))                        // i[2] = 1: blse (sel[4]) given by the caller
   glance_blse_k<<<M, 16 * 32, 0, st>>>(qr, ql, r, np_, (float)g[0], ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
                                        ptr<__nv_bfloat16>(t[0]), ptr<__nv_bfloat16>(t[1]), (int)t[0].size(0), t[2].data_ptr(),
                                        ir32, cs, G, ptr<float>(sel[4]));

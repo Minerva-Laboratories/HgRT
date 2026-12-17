@@ -154,3 +154,43 @@ def test_compressed_prefill_batched_blse(mode, monkeypatch):
     gc.collect()
     torch.cuda.empty_cache()
     assert len(errs) == 4 * 8 and max(x for _, x in errs) < 1e-4
+
+
+def _rows_vs_block(mode, monkeypatch, n=3300):
+    """every chunk / layer of a compressed Glance prefill read both ways from the same state -> per-row relative
+    errors (block vs rows) of the chunks the block read serves (npg >= 2)."""
+    from hgrt import mercurius_packed as mp
+    e = mp.PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, mtp=False, fovea_prefill="compressed",
+                                 glance={"mode": mode, "summary_bits": 4})
+    f, errs = e._glance_pf_attn, []
+
+    def hook(d, qr, ql, M, c0, olat):
+        monkeypatch.setattr(mp, "GLANCE_PF_READ", "rows")
+        f(d, qr, ql, M, c0, olat)
+        ref = olat.clone()
+        monkeypatch.setattr(mp, "GLANCE_PF_READ", "block")
+        f(d, qr, ql, M, c0, olat)
+        if c0 >= 1024:
+            errs.append(((olat - ref).norm(dim=-1) / ref.norm(dim=-1)).flatten())
+    e._glance_pf_attn = hook
+    g = torch.Generator().manual_seed(2)
+    e.reset()
+    e.prefill(torch.randint(1000, 50000, (n,), generator=g).tolist())
+    del e
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    return torch.cat(errs)
+
+
+@cuda
+@ckpt
+@pytest.mark.parametrize("mode", ["compute", "memory"])
+def test_compressed_prefill_block_read_matches_rows(mode, monkeypatch):
+    """GLANCE_PF_READ "block" (Mercurius-Pipeline's training read, fp16 tensor-core dots, the same page selection) vs
+    the decode kernels' per-row read (fp32): per (row, head) relative L2 error of the attention output."""
+    err = _rows_vs_block(mode, monkeypatch)
+    q = torch.quantile(err.float(), torch.tensor([0.5, 0.99], device=err.device))
+    print(mode, "block vs rows: rel err median", float(q[0]), "p99", float(q[1]), "max", float(err.max()),
+          "frac > 1e-2", float((err > 1e-2).float().mean()))
+    assert float(q[0]) < 2e-3 and float(q[1]) < 3e-2
