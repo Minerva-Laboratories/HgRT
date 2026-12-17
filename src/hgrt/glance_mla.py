@@ -64,6 +64,25 @@ def glance_config(over=None):
     return g
 
 
+def glance_exact_config(over=None):
+    """Glance alone (kv "exact" + glance, exact_offload): the selection keys of GLANCE (keep, pages, summary_bits,
+    summary_sigma; heads "sum", rank 8) and cluster: "first_chunk" (default; the clustered layout covers the first
+    PF_CHUNK tokens' pages, as the chunked prefills of the FoveaKV read) or "prompt" (every prompt page). The codec keys
+    (nesting, budgets, depth, mode, cache) do not apply: kept tokens are read exactly."""
+    allowed = {"keep", "pages", "summary_bits", "summary_sigma", "cluster"}
+    if over and set(over) - allowed:
+        raise ValueError(f"glance over the exact cache: keys {sorted(allowed)} only, got {sorted(over)}")
+    g = dict(keep=GLANCE["keep"], pages=GLANCE["pages"], heads="sum", summary_rank=RANK,
+             summary_sigma=GLANCE["summary_sigma"], summary_bits=GLANCE["summary_bits"], cluster="first_chunk",
+             read="exact")
+    g.update(over or {})
+    if g["pages"] not in ("clustered", "contiguous") or g["summary_bits"] not in (32, 4) or \
+            g["cluster"] not in ("first_chunk", "prompt") or not 0 < g["keep"] <= 1:
+        raise ValueError(f"glance over the exact cache: pages clustered | contiguous, summary_bits 32 | 4, cluster "
+                         f"first_chunk | prompt, 0 < keep <= 1, got {g}")
+    return g
+
+
 # ------------------------------------------------------------------------------------------------ codec (CB6)
 def _gauss_mse(bnd, lev):
     inf = torch.tensor([float("inf")], dtype=torch.float64)

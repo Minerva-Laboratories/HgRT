@@ -295,3 +295,41 @@ Open questions: Q2 (summary storage: s4 implemented behind `summary_bits`, defau
 whether the refinement planes' per-token host reads (now 2 requests per 6-bit token, as the GQA offload) should move to
 the contiguous [p2 | p3] layout of KERNEL_DESIGN_split.md once measured; read-through fusion of the page fetch into the
 coarse pass (not done).
+
+## 7. Glance alone and the host-resident exact cache (2026-12-17, perf/prefill)
+
+For the long-context quality comparison (FoveaKV alone / Glance + FoveaKV / Glance alone / exact) two engine options
+were added; defaults unchanged.
+
+**`exact_offload=True` (kv "exact")**: the exact latent cache `[k_rope | c]` bf16 per token and MLA layer lives in
+pinned host memory (256K: 2.25 GiB; 1 / rms fp32 and a 512-row decode ring stay on the GPU). The 256K exact cache does
+not fit next to the weights on a 6 GB GPU, and a chunk-major prefill that re-reads the host cache for every chunk would
+move ~300 GB over PCIe at 256K. So the prompt is prefilled **segment-major**: the layers in runs ending at an MLA layer
+(3 GDN-2 + 1 MLA), each run over every chunk before the next run, with the run's MLA cache on the GPU while it is filled
+(then copied to the host once). Every chunk sees the inputs of the chunk-major prefill (GDN-2 states advance chunk by
+chunk; same per-layer code, `_pf_layer`). The residual stream of the whole prompt stays on the GPU (2 x P x 2560 bytes,
+1.25 GiB at 256K; `HGRT_X_HIDDEN=host` keeps it in pinned host memory instead, + PCIe traffic). Attention: key slices
+(`HGRT_X_SLICE`, 16,384) merged by log-sum-exp; prefill rows bf16 operands + fp32 softmax (the exact prefill's numerics),
+decode rows fp32 logits (`HGRT_X_DECODE_FP32=1`, the decode kernel's precision). Decode rows run eagerly (`_rows` without
+a CUDA graph: host reads), reading the host cache in slices (exact) — ~2.25 GB per decode step at 256K.
+
+**Glance alone (kv "exact" + glance, needs exact_offload)**: the training student's Glance read with exact keys and
+values in place of the FoveaKV codes: summaries (s4 or fp32) and the clustered layout from the exact keys, page 0
+always, ceil(keep x npg) pages selected by the same kernels as the Glance + FoveaKV read (new entry
+`glance_ops.glance_select` = the score / base-LSE / select passes of `glance_attn`; tested to return glance_attn's page
+lists on the same inputs), then the kept tokens (selected layout pages + the partial region / exact tail) gathered
+zero-copy from the host cache (`glance_ops.gather_rows`, position order) and read exactly. Layout option `cluster`:
+"first_chunk" (default; clustered pages = the first PF_CHUNK tokens' pages, metric from the first chunk's queries, as
+the dense4 / compressed prefills of the Glance + FoveaKV read, so the two Glance arms differ only in codes vs exact)
+or "prompt" (every prompt page; the training student's exact-prefill rule; k-means over the whole prompt, slow at long
+prompts). Codec keys (nesting, budgets, depth, mode, cache) do not apply.
+
+**Shared prefill**: one exact prefill serves both exact and Glance-alone decodes: `x_snapshot()` after the prefill,
+`set_glance_exact(False)` -> exact decode, `x_restore()` -> `set_glance_exact(True)` -> Glance-alone decode
+(tests/test_exact_offload.py: restore reproduces the exact decode bit for bit; keep = 1 reproduces it bit for bit).
+FoveaKV alone and Glance + FoveaKV cannot share a prefill: different codecs (2+2 CB4 vs 2+2+2 CB6 planes) and the dense4
+prefill reads each arm's own 4-bit level, so the prompt's hidden states differ.
+
+Harness: `experiments/mercurius05/long_eval.py` (one prefill per process; RULER via NVIDIA's generator
+`ruler_prepare.py`, PG-19 teacher-forced), chain `~/Desktop/hgrt-wt/scripts/chain_eval_long.sh`, results
+`~/Desktop/hgrt-wt/logs/eval_long/`.

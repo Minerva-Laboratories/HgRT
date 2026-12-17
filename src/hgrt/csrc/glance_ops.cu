@@ -1243,7 +1243,56 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
 #undef GL_RANK
 }
 
+// Glance page selection only (the first three passes of glance_attn), for a read that is not FoveaKV (kv "exact" +
+// glance: the kept pages are then read exactly by the engine). q: [qr, ql] fp32 (unrotated);
+// sel: [smu, sU, slr, est, blse, psc, p0c, p0r, cnt, sq, ss] (sq / ss: 4-bit summaries, empty = fp32 smu / sU);
+// t: [ring_c, ring_r, ir, plist, npsel, nslot]; i: [NP, cs]; g: [scale, sigma, keep]. -> plist / npsel / nslot per row.
+void glance_select(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, int64_t ns, std::vector<torch::Tensor> sel,
+                   std::vector<torch::Tensor> t, std::vector<int64_t> i, std::vector<double> g) {
+  TORCH_CHECK(q.size() == 2 && sel.size() == 11 && t.size() == 6 && i.size() == 2 && g.size() == 3, "glance_select: arguments");
+  const int r = q[1].size(-1), NP = (int)i[0], cs = (int)i[1];
+  const int G = t[2].size(1);
+  const bool ir32 = t[2].scalar_type() == torch::kFloat;
+  TORCH_CHECK(sel[3].numel() >= M * AH * NP && t[3].numel() >= M * NP, "glance_select: scratch");
+  auto st = c10::cuda::getCurrentCUDAStream();
+  const long* np_ = npos.data_ptr<long>();
+  float *qr = ptr<float>(q[0]), *ql = ptr<float>(q[1]);
+  const uint8_t* sq = sel[9].numel() ? ptr<uint8_t>(sel[9]) : nullptr;
+  const half* ssc = sel[10].numel() ? ptr<half>(sel[10]) : nullptr;
+  glance_score_k<<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, r, np_, (float)g[0], (float)g[1], sq ? nullptr : ptr<float>(sel[0]),
+                                                  sq ? nullptr : ptr<float>(sel[1]), ptr<float>(sel[2]), NP, G,
+                                                  ptr<float>(sel[3]), ns, sq, ssc, cs);
+  glance_blse_k<<<M, 16 * 32, 0, st>>>(qr, ql, r, np_, (float)g[0], ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
+                                       ptr<__nv_bfloat16>(t[0]), ptr<__nv_bfloat16>(t[1]), (int)t[0].size(0), t[2].data_ptr(),
+                                       ir32, cs, G, ptr<float>(sel[4]));
+  glance_select_k<<<M, 1024, 0, st>>>(ptr<float>(sel[3]), ptr<float>(sel[4]), np_, NP, (float)g[2], ptr<float>(sel[5]),
+                                      ptr<int>(t[3]), ptr<int>(t[4]), ptr<int>(t[5]), ptr<int>(sel[8]), cs);
+}
+
+// rows idx[k] of a (T, B)-byte table -> out (n, B) on the GPU. src may be pinned host memory (read zero-copy over PCIe,
+// UVA) or device memory; B a multiple of 16.
+__global__ void gather_rows_k(const uint4* __restrict__ src, const long* __restrict__ idx, uint4* __restrict__ out, long n, int B16) {
+  for (long k = blockIdx.x; k < n; k += gridDim.x) {
+    const uint4* s = src + (size_t)idx[k] * B16;
+    uint4* o = out + (size_t)k * B16;
+    for (int j = threadIdx.x; j < B16; j += blockDim.x) o[j] = s[j];
+  }
+}
+
+void gather_rows(torch::Tensor src, torch::Tensor idx, torch::Tensor out) {
+  const long B = src.size(1) * src.element_size();
+  TORCH_CHECK(B % 16 == 0 && src.is_contiguous() && out.is_contiguous() && out.is_cuda() && idx.is_cuda() &&
+              idx.scalar_type() == torch::kLong && out.size(0) >= idx.numel() && out.size(1) * out.element_size() == B &&
+              src.data_ptr() != nullptr && (src.is_cuda() || src.is_pinned()), "gather_rows: arguments");
+  const long n = idx.numel();
+  if (n == 0) return;
+  gather_rows_k<<<(unsigned)std::min<long>(n, 4096), 128, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint4*>(src.data_ptr()), idx.data_ptr<long>(), reinterpret_cast<uint4*>(out.data_ptr()), n, (int)(B / 16));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glance_select", &glance_select);
+  m.def("gather_rows", &gather_rows);
   m.def("glance_set_luts", &glance_set_luts);
   m.def("glance_encode", &glance_encode);
   m.def("glance_summarize", &glance_summarize);
