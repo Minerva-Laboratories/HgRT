@@ -112,17 +112,55 @@ def run_parity(e, prompt):
     return errs
 
 
+def _attn_ref(qr, ql, c, kr, ir, v, scale, H, G, qoff, causal):
+    """fp64 absorbed MLA attention, rows m = i H + h"""
+    M = qr.shape[0]
+    m = torch.arange(M, device="cuda")
+    lg = (ql.double() @ c.double().t() + qr.double() @ kr.double().t()) * scale * ir.double()[:, (m % H) // (H // G)].t()
+    if causal:
+        lg = lg.masked_fill(torch.arange(c.shape[0], device="cuda")[None] > (qoff + m // H)[:, None], float("-inf"))
+    return torch.softmax(lg, -1) @ v.double(), torch.logsumexp(lg, -1)
+
+
+@cuda
+@pytest.mark.parametrize("mode", ["fp16-f16cache", "fp16-bf16cache", "split-bf16cache"])
+@pytest.mark.parametrize("r", [384, 512, 640])
+def test_mla_attn_matches_fp64_reference(r, mode):
+    """mla_fa.mla_attn (the vendored absorbed-MLA flash kernel): a causal part (rows at qoff + i, a slice ending before
+    the last row) and a non-causal part with separate values, against fp64 attention over the same 16-bit operands."""
+    from hgrt.mla_fa import mla_attn, prep_q
+    qm, cache = mode.split("-")
+    cdt = torch.float16 if cache == "f16cache" else torch.bfloat16
+    g = torch.Generator(device="cuda").manual_seed(r)
+    rn = lambda *s: torch.randn(*s, device="cuda", generator=g)
+    H, G, rows, scale = 16, 4, 70, 0.0625
+    qr, ql = rn(rows * H, 64), rn(rows * H, r) * 0.3
+    qp = prep_q(qr, ql, cdt, qm)
+    for Tk, qoff, causal, sepv in ((300, 250, True, False), (280, 250, True, False), (700, 0, False, True)):
+        c, kr = (rn(Tk, r) * 2).to(cdt), (rn(Tk, 64) * 2).to(cdt)
+        v = rn(Tk, r).to(cdt) if sepv else None
+        ir = torch.rand(Tk, G, device="cuda", generator=g) + 0.5
+        o, lse = mla_attn(qp, c, kr, ir, scale, H, G, qoff=qoff, causal=causal, v=v)
+        ro, rl = _attn_ref(qr, ql, c, kr, ir, c if v is None else v, scale, H, G, qoff, causal)
+        tol = 2e-2 if qm == "fp16" else 5e-2                     # 16-bit probabilities in the PV product
+        assert float((o - ro).abs().max() / ro.abs().max()) < tol, (Tk, qoff, causal)
+        assert float((lse - rl).abs().max()) < 5e-2, (Tk, qoff, causal)
+
+
 @cuda
 @ckpt
+@pytest.mark.parametrize("attn", ["eff", "mla"])
 @pytest.mark.parametrize("read", ["glance-memory", "glance-compute", "fovea"])
-def test_dense4_prefill_matches_torch_reference(read):
+def test_dense4_prefill_matches_torch_reference(read, attn, monkeypatch):
+    from hgrt import mercurius_packed as mp
     from hgrt.mercurius_packed import PackedMercuriusEngine
+    monkeypatch.setattr(mp, "D4_ATTN", attn)
     gl = {"mode": read.split("-")[1], "summary_bits": 4} if read.startswith("glance") else None
     e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, glance=gl, fovea_prefill="dense4", mtp=False)
     g = torch.Generator().manual_seed(1)
     prompt = torch.randint(1000, 50000, (2600,), generator=g).tolist()
     errs = run_parity(e, prompt)
-    print(read, "dense4 vs fp32 reference: max rel err per (chunk start, layer)", errs)
+    print(read, attn, "dense4 vs fp32 reference: max rel err per (chunk start, layer)", errs)
     assert len(errs) == 3 * 8 and all(c0 for c0, _ in errs[8:])
     assert max(x for _, x in errs) < 2e-2                                    # f16 operands, fp32 softmax / merge
     e.calibrate_fovea()                                                        # the decode read continues from the codes

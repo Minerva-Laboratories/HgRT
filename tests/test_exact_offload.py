@@ -38,12 +38,14 @@ def _decode(e, n):
 
 @cuda
 @ckpt
-def test_exact_offload_matches_gpu_exact(monkeypatch):
+@pytest.mark.parametrize("x_attn", ["eff", "mla"])
+def test_exact_offload_matches_gpu_exact(x_attn, monkeypatch):
     """the host-resident exact cache (segment-major prefill, sliced attention) gives the logits of the GPU exact cache
     (chunk-major prefill, one SDPA per chunk; decode kernel mla_lat_attn) to bf16 attention rounding, and the same
     greedy tokens."""
     from hgrt import mercurius_packed as mp
     monkeypatch.setattr(mp, "X_SLICE", 1024)               # several slices (and merges) at this length
+    monkeypatch.setattr(mp, "X_ATTN", x_attn)               # the prefill attention (eff: per-group keys; mla: shared)
     ids = _ids(2900)
     e = mp.PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, kv="exact", mtp=False)
     e.reset()

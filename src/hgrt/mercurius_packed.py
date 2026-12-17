@@ -80,8 +80,8 @@ D4_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}[os.environ.get("HGRT_
 D4_ATTNS = ("eff", "mla")       # dense4 / exact_offload prefill attention: "eff" torch's memory-efficient kernel over keys
                                 # scaled per KV group (G copies); "mla" one shared key matrix for all heads, 1 / rms as a
                                 # logit column scale (mla_fa, Triton flash kernel, in-place log-sum-exp merge of slices)
-D4_ATTN = os.environ.get("HGRT_D4_ATTN", "eff")           # dense4
-X_ATTN = os.environ.get("HGRT_X_ATTN", "eff")             # exact_offload prefill rows (decode rows: X_DECODE_FP32)
+D4_ATTN = os.environ.get("HGRT_D4_ATTN", "mla")           # dense4
+X_ATTN = os.environ.get("HGRT_X_ATTN", "mla")             # exact_offload prefill rows (decode rows: X_DECODE_FP32)
 assert D4_ATTN in D4_ATTNS and X_ATTN in D4_ATTNS
 FOVEA_IRS = ("fp16", "fp32")
 
@@ -1056,27 +1056,24 @@ class PackedMercuriusEngine:
         return self.d4_one
 
     def _pf_dense4_mla(self, d, qr, ql, M, c0, olat):
-        """D4_ATTN "mla": the read of _pf_dense4_attn with one key matrix [k_rope | k_lat] (n, 64 + r) for all 16 heads
-        and the per-group scale / rms as a logit column scale (mla_fa.mla_attn); slices merged in place (fp32)."""
-        from .mla_fa import mla_attn
+        """D4_ATTN "mla": the read of _pf_dense4_attn through the absorbed-MLA flash kernel (mla_fa, Mercurius-Pipeline's
+        training kernel): one key matrix [k_rope | k_lat] for all 16 heads, scale / rms_g a logit column factor, the
+        coded slices with their own values (M_b + s_v Y); slices merged by log-sum-exp in fp32."""
+        from .mla_fa import mla_attn, prep_q
         k = self.kvc
         blk, Hh, G, r = k["block"], d["Hh"], d["G"], d["r"]
-        hg, E = Hh // G, 64 + r
+        E = 64 + r
         nc = max(0, (c0 - blk) // blk * blk)
         scale = d["D"] ** -0.5
         dt = D4_DTYPE
         if self.glance is not None and not hasattr(self, "d4_l4"):
             from . import glance_mla as gm
             self.d4_l4 = gm.cb6()[2].float().to(DEV).contiguous()
-        q = torch.cat([qr, ql], -1).view(M, G, hg, E).permute(1, 2, 0, 3).reshape(Hh * M, E).to(dt)   # (g, head, row)
-        out = torch.empty(Hh * M, r, device=DEV)
-        lse = torch.empty(Hh * M, device=DEV)
+        qp = prep_q(qr.reshape(M * Hh, 64), ql.reshape(M * Hh, r), dt, "fp16" if dt == torch.float16 else "split")
         RW = d["f_ring_c"].shape[0]
-        e_idx = torch.arange(nc, c0 + M, device=DEV)                                   # exact part, causal
-        Ke = torch.cat([d["f_ring_r"][e_idx % RW], d["f_ring_c"][e_idx % RW]], -1).to(dt)
-        cse = (d["f_ir"][nc:c0 + M].float() * scale).t().contiguous()                # (G, ne)
-        mla_attn(q, Ke, Ke[:, 64:], cse, out, lse, M, c0=c0, kpos0=nc, causal=True)
-        del Ke, cse
+        e_idx = torch.arange(nc, c0 + M, device=DEV) % RW                             # exact part, causal
+        acc, L = mla_attn(qp, d["f_ring_c"][e_idx].to(dt), d["f_ring_r"][e_idx].to(dt),
+                          d["f_ir"][nc:c0 + M].float().contiguous(), scale, Hh, G, qoff=c0 - nc)
         if nc:
             skr, skc, sv = self._d4_shrink()
             Rh, R64h = self.f_R.half(), self.f_R64.half()
@@ -1092,10 +1089,12 @@ class PackedMercuriusEngine:
                 V = torch.empty(n, r, device=DEV, dtype=dt)
                 ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], self._d4_ones(nc), skr, skc, sv, 1.0, K, V)
                 del Yr, Yc
-                cs = (d["f_ir"][tok.long()].float() * scale).t().contiguous()             # (G, n)
-                mla_attn(q, K[0], V, cs, out, lse, M, acc=True)
-                del K, V, cs
-        olat.copy_(out.view(G, hg, M, r).permute(2, 0, 1, 3).reshape(M, Hh, r))
+                o, l = mla_attn(qp, K[0, :, 64:], K[0, :, :64], d["f_ir"][tok.long()].float().contiguous(), scale, Hh,
+                                G, causal=False, v=V)
+                del K, V
+                self._d4_merge(acc, L, o, l)
+                del o, l
+        olat.copy_(acc.view(M, Hh, r))
 
     def _pf_dense4_attn(self, d, qr, ql, M, c0, olat):
         if D4_ATTN == "mla":
@@ -1411,18 +1410,26 @@ class PackedMercuriusEngine:
         hg, E = Hh // G, 64 + r
         scale = d["D"] ** -0.5
         q = torch.cat([qr, ql], -1).view(M, G, hg, E).permute(1, 2, 0, 3).reshape(G, 1, hg * M, E)
-        if not f32 and X_ATTN == "mla":            # one shared key matrix, 1 / rms as a logit column scale, merged in place
-            from .mla_fa import mla_attn
-            q = q.reshape(Hh * M, E).to(BF16)
-            out = torch.empty(Hh * M, r, device=DEV)
-            lse = torch.empty(Hh * M, device=DEV)
+        if not f32 and X_ATTN == "mla":            # absorbed-MLA flash kernel: shared keys, 1 / rms a logit factor
+            from .mla_fa import fp16_range, mla_attn, prep_q
+            qa, qb = qr.reshape(M * Hh, 64), ql.reshape(M * Hh, r)
+            qps = {}
+            acc = L = None
             for s0 in range(0, n_keys, X_SLICE):
                 s1 = min(n_keys, s0 + X_SLICE)
                 X = rows_fn(s0, s1)
-                cs = (d["ir"][s0:s1].float() * scale).t().contiguous()
-                mla_attn(q, X, X[:, 64:], cs, out, lse, M, c0=p0, kpos0=s0, causal=s1 - 1 > p0, acc=s0 > 0)
-                del X, cs
-            olat.copy_(out.view(G, hg, M, r).permute(2, 0, 1, 3).reshape(M, Hh, r))
+                mode = "fp16" if fp16_range(X) else "split"
+                if mode not in qps:
+                    qps[mode] = prep_q(qa, qb, BF16, mode)
+                o, l = mla_attn(qps[mode], X[:, 64:], X[:, :64], d["ir"][s0:s1].float().contiguous(), scale, Hh, G,
+                                qoff=p0 - s0, causal=s1 - 1 > p0)
+                del X
+                if acc is None:
+                    acc, L = o, l
+                else:
+                    self._d4_merge(acc, L, o, l)
+                del o, l
+            olat.copy_(acc.view(M, Hh, r))
             return
         q = q[:, 0].float() if f32 else q.to(BF16)
         acc = L = None
