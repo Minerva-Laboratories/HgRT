@@ -1106,7 +1106,7 @@ template <typename T> T* ptr(const torch::Tensor& t) { return reinterpret_cast<T
 GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::vector<double>& f) {
   // t: [cc, c2, c3, rc, r2, r3, gc, gr, glut128, glut64, Mc, Mr, sink_c, sink_r, ring_c, ring_r, ir, tmap, plist, npsel,
   //     nslot, qmb, rank, thr]; i: [sinks, rule, NP, NB]; f: [sk2, sk4, sk6, sv2, sv4, sv6]
-  TORCH_CHECK((t.size() == 24 || t.size() == 28) && i.size() >= 4 && i.size() <= 7 && f.size() == 6, "glance: argument lists");
+  TORCH_CHECK((t.size() == 24 || t.size() == 28) && i.size() >= 4 && i.size() <= 8 && f.size() == 6, "glance: argument lists");
   GlRead F;
   F.cc = ptr<uint8_t>(t[0]); F.c2 = ptr<uint8_t>(t[1]); F.c3 = ptr<uint8_t>(t[2]);
   F.rc = ptr<uint8_t>(t[3]); F.r2 = ptr<uint8_t>(t[4]); F.r3 = ptr<uint8_t>(t[5]);
@@ -1212,6 +1212,8 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
   glance_score_k<<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, r, np_, scale, sigma, sq ? nullptr : ptr<float>(sel[0]),
                                                   sq ? nullptr : ptr<float>(sel[1]), ptr<float>(sel[2]), F.NP, F.G, est, ns,
                                                   sq, ssc, F.cs);
+  // i[7] (optional, glance_attn only): 1 = blse given by the caller (the prefill's batched exact-part lse)
+  if (!(i.size() > 7 && i[7]))
   glance_blse_k<<<M, 16 * 32, 0, st>>>(qr, ql, r, np_, scale, ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
                                        F.ring_c, F.ring_r, F.RW, F.ir, F.ir32, F.cs, F.G, blse);
   glance_select_k<<<M, 1024, 0, st>>>(est, blse, np_, F.NP, keep, psc, const_cast<int*>(F.plist), const_cast<int*>(F.npsel),

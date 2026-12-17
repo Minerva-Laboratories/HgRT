@@ -144,6 +144,8 @@ def fp16_range(*ts):
 def prep_q(qr, ql, cdt, mode="fp16"):
     """fp32 absorbed queries -> (hi, lo or None, q_rope, CVT, score multiplier). fp16: one power of two f puts
     max |q| at <= 2^14 (scores come back through 1 / f); split: bf16 hi + lo; bf16: hi only."""
+    if cdt == torch.float32:                        # fp32 caches: IEEE fp32 dots (the decode kernels' precision)
+        return ql.float().contiguous(), None, qr.float().contiguous(), False, 1.0
     if mode == "fp16":
         amax = float(torch.maximum(ql.abs().amax(), qr.abs().amax()))
         f = 2.0 ** math.floor(math.log2(16384.0 / amax)) if amax > 0 else 1.0

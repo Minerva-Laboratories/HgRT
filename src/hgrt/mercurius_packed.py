@@ -83,6 +83,11 @@ D4_ATTNS = ("eff", "mla")       # dense4 / exact_offload prefill attention: "eff
 D4_ATTN = os.environ.get("HGRT_D4_ATTN", "mla")           # dense4
 X_ATTN = os.environ.get("HGRT_X_ATTN", "mla")             # exact_offload prefill rows (decode rows: X_DECODE_FP32)
 assert D4_ATTN in D4_ATTNS and X_ATTN in D4_ATTNS
+GLANCE_PF_BLSE = os.environ.get("HGRT_GLANCE_PF_BLSE", "batched")   # compressed Glance prefill, the exact-part
+                                # normaliser (page 0 + partial region) per row: "kernel" glance_attn's glance_blse_k (one
+                                # block per row, a serial loop over the tokens); "batched" every row of the chunk at once
+                                # through mla_fa in fp32 (IEEE dots), passed to glance_attn
+assert GLANCE_PF_BLSE in ("kernel", "batched")
 FOVEA_IRS = ("fp16", "fp32")
 
 
@@ -1874,6 +1879,20 @@ class PackedMercuriusEngine:
         qrr = (qr @ self.f_R64.t()).contiguous()
         qlr = (ql.view(M, 16, r // 128, 128) @ self.f_R.t()).reshape(M, 16, r).contiguous()
         pos = self.pf["pos"]
+        lse_all = None
+        npg = max(0, (c0 - 128) // 128)                           # glance_ops npg_cs: every row of the chunk
+        if GLANCE_PF_BLSE == "batched" and npg >= 1:
+            # base lse of every row: page 0 (g_p0c / g_p0r) + the partial region lo .. row (ring), scale / rms_g, fp32
+            from .mla_fa import mla_attn, prep_q
+            lo = npg * 128
+            RW = d["f_ring_c"].shape[0]
+            i_ = torch.arange(lo, c0 + M, device=DEV) % RW
+            c = torch.cat([d["g_p0c"], d["f_ring_c"][i_]]).float()
+            kr = torch.cat([d["g_p0r"], d["f_ring_r"][i_]]).float()
+            ir = torch.cat([d["f_ir"][:128], d["f_ir"][lo:c0 + M]]).float().contiguous()
+            _, lse_all = mla_attn(prep_q(qr.reshape(M * 16, 64), ql.reshape(M * 16, r), torch.float32), c, kr, ir,
+                                  d["D"] ** -0.5, 16, d["G"], qoff=128 + c0 - lo)
+            del c, kr, ir
         if mem:
             R = self.maxM
             S = dict(est=self.g_est, blse=self.g_blse, psc=self.g_psc, plist=self.g_plist, npsel=self.g_npsel,
@@ -1884,6 +1903,8 @@ class PackedMercuriusEngine:
             R = S["R"]
         for a in range(0, M, R):
             b = min(M, a + R)
+            if lse_all is not None:
+                S["blse"][:(b - a) * 16].copy_(lse_all[a * 16:b * 16])
             sel = [d["g_mu"], d["g_U"], d["g_lr"], S["est"], S["blse"], S["psc"], d["g_p0c"], d["g_p0r"], S["cnt"],
                    S["lse"], S["sc"], S["pm"], S["pl"], S["pax"], S["par"], self.f_R, olat[a:b], d["g_sq"], d["g_ss"]]
             t = [d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"], d["f_gc"], d["f_gr"], self.g_glut128,
@@ -1894,7 +1915,7 @@ class PackedMercuriusEngine:
                         d["g_hrec"]]
                 t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
             gx.glance_attn([qr[a:b], ql[a:b], qrr[a:b], qlr[a:b]], pos[a:b], b - a, self.nsf, sel, t,
-                           [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem), c0], self.g_shr,
+                           [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem), c0, int(lse_all is not None)], self.g_shr,
                            [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]])
 
     def _graph(self, M, slots):

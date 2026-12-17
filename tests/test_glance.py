@@ -123,3 +123,34 @@ def test_glance_memory_mode_equals_compute_mode(cache):
         torch.cuda.empty_cache()
     assert out["compute"][0] == out["memory"][0] == out["compute"][1] == out["memory"][1]
     assert torch.equal(out["compute"][2], out["memory"][2])
+
+
+@cuda
+@ckpt
+@pytest.mark.parametrize("mode", ["compute", "memory"])
+def test_compressed_prefill_batched_blse(mode, monkeypatch):
+    """GLANCE_PF_BLSE "batched" (the exact-part normaliser of every chunk row at once, mla_fa in fp32) reads what
+    glance_attn's own per-row glance_blse_k reads: every chunk / layer of a compressed Glance prefill attended both
+    ways from the same state."""
+    from hgrt import mercurius_packed as mp
+    e = mp.PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, mtp=False, fovea_prefill="compressed",
+                                 glance={"mode": mode, "summary_bits": 4})
+    f, errs = e._glance_pf_attn, []
+
+    def hook(d, qr, ql, M, c0, olat):
+        monkeypatch.setattr(mp, "GLANCE_PF_BLSE", "kernel")
+        f(d, qr, ql, M, c0, olat)
+        ref = olat.clone()
+        monkeypatch.setattr(mp, "GLANCE_PF_BLSE", "batched")
+        f(d, qr, ql, M, c0, olat)
+        errs.append((c0, float((olat - ref).abs().max() / ref.abs().max())))
+    e._glance_pf_attn = hook
+    g = torch.Generator().manual_seed(2)
+    e.reset()
+    e.prefill(torch.randint(1000, 50000, (3300,), generator=g).tolist())
+    print(mode, "batched vs kernel blse: max rel diff per (chunk, layer)", errs)
+    del e
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    assert len(errs) == 4 * 8 and max(x for _, x in errs) < 1e-4
