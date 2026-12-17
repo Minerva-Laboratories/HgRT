@@ -178,6 +178,7 @@ class PackedMercuriusEngine:
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
         cfg, spec, P, T = load_packed(path)
+        self.ckpt_path = path                                  # save_state / load_state: the checkpoint identity
         self.cfg, self.spec = cfg, spec
         kvc = spec.get("kv_cache") or {"format": "none"}
         self.kv = kv or ("foveakv" if kvc.get("format") == "foveakv" else "exact")   # default: as trained
@@ -459,6 +460,18 @@ class PackedMercuriusEngine:
                 c["glance"] = {k_: (v if not isinstance(v, dict) else {str(x): y for x, y in v.items()})
                                for k_, v in self.glance.items()}
         return c
+
+    def save_state(self, path):
+        """write the decode state (caches, codes, GDN-2 states, position; no weights) to directory path, streaming
+        (state_io) -> dict(bytes, tokens, seconds). Resume with load_state on an engine with the same options."""
+        from . import state_io
+        return state_io.save_state(self, path)
+
+    def load_state(self, path):
+        """restore a save_state directory in place (same checkpoint and engine options, else ValueError); the CUDA
+        graphs are recaptured on the next decode step."""
+        from . import state_io
+        return state_io.load_state(self, path)
 
     def reset(self):
         self.pos.zero_()

@@ -148,6 +148,7 @@ def test_compressed_prefill_batched_blse(mode, monkeypatch):
     g = torch.Generator().manual_seed(2)
     e.reset()
     e.prefill(torch.randint(1000, 50000, (3300,), generator=g).tolist())
+    del e._glance_pf_attn, f, hook
     print(mode, "batched vs kernel blse: max rel diff per (chunk, layer)", errs)
     del e
     import gc
@@ -176,6 +177,7 @@ def _rows_vs_block(mode, monkeypatch, n=3300):
     g = torch.Generator().manual_seed(2)
     e.reset()
     e.prefill(torch.randint(1000, 50000, (n,), generator=g).tolist())
+    del e._glance_pf_attn, f, hook                               # break the engine -> hook -> bound method cycle
     del e
     import gc
     gc.collect()

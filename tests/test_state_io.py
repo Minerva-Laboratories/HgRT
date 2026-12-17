@@ -1,0 +1,110 @@
+"""engine.save_state / load_state (state_io): a conversation resumed from a saved state continues with bit-identical
+greedy tokens and logits; a state from another configuration or checkpoint is refused.
+
+Needs CUDA and HGRT_MERCURIUS05. HGRT_STATE_LONG=32768 adds one long-context check (glance memory mode)."""
+import gc
+import json
+import os
+
+import pytest
+import torch
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+ckpt = pytest.mark.skipif(not os.environ.get("HGRT_MERCURIUS05"), reason="set HGRT_MERCURIUS05 to a mercurius-packed-v1 dir")
+READS = {"fovea": {}, "glance-compute": {"glance": {"mode": "compute", "summary_bits": 4}},
+         "glance-memory": {"glance": {"mode": "memory", "summary_bits": 4}}}
+
+
+def _engine(read, Tmax, **kw):
+    from hgrt.mercurius_packed import PackedMercuriusEngine
+    return PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=Tmax, maxM=1, mtp=False, **READS[read], **kw)
+
+
+def _free():
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def _decode(e, n):
+    toks, lg = [], []
+    for _ in range(n):
+        t = int(e.pick[0])
+        toks.append(t)
+        lg.append(e.step(t).clone())
+        torch.argmax(e.logits[:1], -1, out=e.pick[:1])
+    return toks, torch.stack(lg)
+
+
+def _prompt(n, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(1000, 50000, (n,), generator=g).tolist()
+
+
+def _roundtrip(read, P, Tmax, tmp, prefill=None):
+    kw = {} if prefill is None else {"fovea_prefill": prefill}
+    e = _engine(read, Tmax, **kw)
+    e.reset()
+    e.prefill(_prompt(P))
+    e.calibrate_fovea()
+    e.free_prefill()
+    e.release_prefill()
+    _decode(e, 5)                                              # a few decode steps before the save
+    info = e.save_state(str(tmp))
+    ta, la = _decode(e, 40)
+    del e
+    _free()
+    e = _engine(read, Tmax, **kw)
+    t0 = torch.cuda.memory_allocated()
+    linfo = e.load_state(str(tmp))
+    tb, lb = _decode(e, 40)
+    print(read, P, "state", info, "load", linfo, "bytes/token", round(info["bytes"] / info["tokens"], 1),
+          "load VRAM delta MiB", round((torch.cuda.memory_allocated() - t0) / 2 ** 20, 1))
+    del e
+    _free()
+    return ta, la, tb, lb
+
+
+@cuda
+@ckpt
+@pytest.mark.parametrize("read", list(READS))
+def test_save_load_resumes_bit_identically(read, tmp_path):
+    ta, la, tb, lb = _roundtrip(read, 2600, 4096, tmp_path / read)
+    assert ta == tb and torch.equal(la, lb)
+
+
+@cuda
+@ckpt
+@pytest.mark.skipif(not os.environ.get("HGRT_STATE_LONG"), reason="set HGRT_STATE_LONG=32768 for the long check")
+def test_save_load_long_glance_memory(tmp_path):
+    P = int(os.environ["HGRT_STATE_LONG"])
+    ta, la, tb, lb = _roundtrip("glance-memory", P, P + 256, tmp_path / "long", prefill="dense4")
+    assert ta == tb and torch.equal(la, lb)
+
+
+@cuda
+@ckpt
+def test_load_refuses_mismatch(tmp_path):
+    e = _engine("fovea", 4096)
+    e.reset()
+    e.prefill(_prompt(1500))
+    e.calibrate_fovea()
+    e.save_state(str(tmp_path / "s"))
+    del e
+    _free()
+    e = _engine("glance-compute", 4096)                       # other options
+    with pytest.raises(ValueError, match="options differ"):
+        e.load_state(str(tmp_path / "s"))
+    del e
+    _free()
+    man = json.load(open(tmp_path / "s" / "manifest.json"))
+    man["checkpoint"] = "sha256:other"
+    json.dump(man, open(tmp_path / "s" / "manifest.json", "w"))
+    e = _engine("fovea", 4096)
+    with pytest.raises(ValueError, match="checkpoint"):
+        e.load_state(str(tmp_path / "s"))
+    man["checkpoint"], man["version"] = "x", 99
+    json.dump(man, open(tmp_path / "s" / "manifest.json", "w"))
+    with pytest.raises(ValueError, match="format"):
+        e.load_state(str(tmp_path / "s"))
+    del e
+    _free()
