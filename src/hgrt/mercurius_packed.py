@@ -29,11 +29,24 @@ position and run recursively for k drafts.
 import json
 import math
 import os
+import weakref
 
 import torch
 import torch.nn.functional as F
 
 from .spec_policy import now
+
+
+def pinned_exact(*shape, dtype):
+    """a zeroed host tensor page-locked at its exact size (cudaHostRegister, mapped + portable: readable by kernels
+    zero-copy under UVA). torch's pinned allocator (pin_memory / pin_memory=True) rounds every block up to a power of
+    two: a 302 MB layer cache took 512 MB, 256K exact_offload 6 GiB of pinned host instead of 3.5 GiB."""
+    t = torch.zeros(*shape, dtype=dtype)
+    err = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel() * t.element_size(), 3)
+    if int(err) != 0:
+        raise RuntimeError(f"cudaHostRegister failed ({err})")
+    weakref.finalize(t, torch.cuda.cudart().cudaHostUnregister, t.data_ptr())   # before the memory is freed
+    return t
 
 
 def _vcost_fn(vab):
@@ -64,6 +77,12 @@ X_HIDDEN = os.environ.get("HGRT_X_HIDDEN", "auto")  # exact_offload prefill: the
 X_MARGIN = float(os.environ.get("HGRT_X_MARGIN", "1.25"))   # auto: GiB of VRAM left free besides it
 X_RING = 512                   # exact_offload: decode ring rows (the block-retired tail + a page being summarised + rows)
 D4_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}[os.environ.get("HGRT_D4_DTYPE", "fp16")]   # dense4 operands
+D4_ATTNS = ("eff", "mla")       # dense4 / exact_offload prefill attention: "eff" torch's memory-efficient kernel over keys
+                                # scaled per KV group (G copies); "mla" one shared key matrix for all heads, 1 / rms as a
+                                # logit column scale (mla_fa, Triton flash kernel, in-place log-sum-exp merge of slices)
+D4_ATTN = os.environ.get("HGRT_D4_ATTN", "eff")           # dense4
+X_ATTN = os.environ.get("HGRT_X_ATTN", "eff")             # exact_offload prefill rows (decode rows: X_DECODE_FP32)
+assert D4_ATTN in D4_ATTNS and X_ATTN in D4_ATTNS
 FOVEA_IRS = ("fp16", "fp32")
 
 
@@ -219,7 +238,7 @@ class PackedMercuriusEngine:
                 d["c"] = torch.zeros(Te, r, device=DEV, dtype=BF16)                         #        latent
                 d["ir"] = torch.zeros(Te, G, device=DEV)                                    #        1 / rms per group
                 if self.x_off:              # exact_offload: [k_rope | c] pinned host, 1 / rms and a decode ring on the GPU
-                    d["xh"] = torch.zeros(Tmax, nr * rd + r, dtype=BF16).pin_memory()
+                    d["xh"] = pinned_exact(Tmax, nr * rd + r, dtype=BF16)
                     d["ir"] = torch.zeros(Tmax, G, device=DEV)
                     d["x_ring_r"] = torch.zeros(X_RING, nr * rd, device=DEV, dtype=BF16)
                     d["x_ring_c"] = torch.zeros(X_RING, r, device=DEV, dtype=BF16)
@@ -414,7 +433,7 @@ class PackedMercuriusEngine:
         c = {"kv": self.kv, "Tmax": self.Tmax, "maxM": self.maxM, "rope_scaling": self.rope_scaling}
         if self.x_off:
             c.update(exact_offload=True, x_slice=X_SLICE, x_ring=X_RING, x_hidden=X_HIDDEN, x_decode_fp32=X_DECODE_FP32,
-                     prefill_order="segment-major")
+                     prefill_order="segment-major", x_attn=X_ATTN)
             if self.glance is not None:
                 c["glance"] = dict(self.glance)
         if self.kv == "foveakv":
@@ -422,7 +441,8 @@ class PackedMercuriusEngine:
                      fovea_ir=self.fovea_ir, sinks=self.f_sinks, tail="block-retired" if self.f_rule else "sliding",
                      window=self.kvc["window"], hot_frac=self.kvc["hot_frac"],
                      ring=next(d["f_ring_c"].shape[0] for d in self.layers if d["kind"] == "mla"),
-                     **({"prefill_chunk": PF_CHUNK} if self.fovea_prefill in PF_CHUNKED else {}))
+                     **({"prefill_chunk": PF_CHUNK} if self.fovea_prefill in PF_CHUNKED else {}),
+                     **({"d4_attn": D4_ATTN} if self.fovea_prefill == "dense4" else {}))
             if self.glance is not None:
                 c["glance"] = {k_: (v if not isinstance(v, dict) else {str(x): y for x, y in v.items()})
                                for k_, v in self.glance.items()}
@@ -984,7 +1004,7 @@ class PackedMercuriusEngine:
     def _d4_slice_len(self, d, nc):
         if D4_SLICE:
             return max(PF_CHUNK, D4_SLICE // PF_CHUNK * PF_CHUNK)
-        r, G = d["r"], d["G"]
+        r, G = d["r"], d["G"] if D4_ATTN == "eff" else 1          # "mla": one shared key matrix
         per = (64 + r) * (2 + 2 + 2 * G + (4 if self.glance is None else 0)) + 2 * r + 1024   # bytes per coded token
         free = torch.cuda.mem_get_info()[0]
         S = int(free // 3 // per) // PF_CHUNK * PF_CHUNK
@@ -1029,7 +1049,57 @@ class PackedMercuriusEngine:
         acc.mul_(torch.exp(L - Ln)[..., None]).add_(o.float() * torch.exp(l - Ln)[..., None])
         L.copy_(Ln)
 
+    def _d4_ones(self, n):
+        """(n, 1) fp32 ones: d4_kv's 1 / rms for one unscaled key matrix (D4_ATTN "mla")"""
+        if getattr(self, "d4_one", None) is None or self.d4_one.shape[0] < n:
+            self.d4_one = torch.ones(max(n, 65536), 1, device=DEV)
+        return self.d4_one
+
+    def _pf_dense4_mla(self, d, qr, ql, M, c0, olat):
+        """D4_ATTN "mla": the read of _pf_dense4_attn with one key matrix [k_rope | k_lat] (n, 64 + r) for all 16 heads
+        and the per-group scale / rms as a logit column scale (mla_fa.mla_attn); slices merged in place (fp32)."""
+        from .mla_fa import mla_attn
+        k = self.kvc
+        blk, Hh, G, r = k["block"], d["Hh"], d["G"], d["r"]
+        hg, E = Hh // G, 64 + r
+        nc = max(0, (c0 - blk) // blk * blk)
+        scale = d["D"] ** -0.5
+        dt = D4_DTYPE
+        if self.glance is not None and not hasattr(self, "d4_l4"):
+            from . import glance_mla as gm
+            self.d4_l4 = gm.cb6()[2].float().to(DEV).contiguous()
+        q = torch.cat([qr, ql], -1).view(M, G, hg, E).permute(1, 2, 0, 3).reshape(Hh * M, E).to(dt)   # (g, head, row)
+        out = torch.empty(Hh * M, r, device=DEV)
+        lse = torch.empty(Hh * M, device=DEV)
+        RW = d["f_ring_c"].shape[0]
+        e_idx = torch.arange(nc, c0 + M, device=DEV)                                   # exact part, causal
+        Ke = torch.cat([d["f_ring_r"][e_idx % RW], d["f_ring_c"][e_idx % RW]], -1).to(dt)
+        cse = (d["f_ir"][nc:c0 + M].float() * scale).t().contiguous()                # (G, ne)
+        mla_attn(q, Ke, Ke[:, 64:], cse, out, lse, M, c0=c0, kpos0=nc, causal=True)
+        del Ke, cse
+        if nc:
+            skr, skc, sv = self._d4_shrink()
+            Rh, R64h = self.f_R.half(), self.f_R64.half()
+            gains = self._pf_fovea_gains(d, nc) if self.glance is None else None
+            S = self._d4_slice_len(d, nc)
+            for s0 in range(0, nc, S):
+                s1 = min(nc, s0 + S)
+                n = s1 - s0
+                Yr, Yc, tok = self._d4_levels(d, s0, s1, gains)
+                Yr = Yr @ R64h                                                           # back from the rotated domain
+                Yc = (Yc.view(n, r // 128, 128) @ Rh).view(n, r)
+                K = torch.empty(1, n, E, device=DEV, dtype=dt)
+                V = torch.empty(n, r, device=DEV, dtype=dt)
+                ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], self._d4_ones(nc), skr, skc, sv, 1.0, K, V)
+                del Yr, Yc
+                cs = (d["f_ir"][tok.long()].float() * scale).t().contiguous()             # (G, n)
+                mla_attn(q, K[0], V, cs, out, lse, M, acc=True)
+                del K, V, cs
+        olat.copy_(out.view(G, hg, M, r).permute(2, 0, 1, 3).reshape(M, Hh, r))
+
     def _pf_dense4_attn(self, d, qr, ql, M, c0, olat):
+        if D4_ATTN == "mla":
+            return self._pf_dense4_mla(d, qr, ql, M, c0, olat)
         k = self.kvc
         blk, Hh, G, r = k["block"], d["Hh"], d["G"], d["r"]
         hg, E = Hh // G, 64 + r
@@ -1233,7 +1303,7 @@ class PackedMercuriusEngine:
         host = X_HIDDEN == "host" or (X_HIDDEN == "auto" and
                                       torch.cuda.mem_get_info()[0] - P * self.H * 2 < X_MARGIN * 2 ** 30)
         self.x_hidden_used = "host" if host else "gpu"
-        hall = torch.empty(P, self.H, dtype=BF16, **({"pin_memory": True} if host else {"device": DEV}))
+        hall = pinned_exact(P, self.H, dtype=BF16) if host else torch.empty(P, self.H, device=DEV, dtype=BF16)
         chunks = [(c0, min(C, P - c0)) for c0 in range(0, P, C)]
         for c0, M in chunks:
             pf["toks"][:M].copy_(ids[c0:c0 + M])
@@ -1341,6 +1411,19 @@ class PackedMercuriusEngine:
         hg, E = Hh // G, 64 + r
         scale = d["D"] ** -0.5
         q = torch.cat([qr, ql], -1).view(M, G, hg, E).permute(1, 2, 0, 3).reshape(G, 1, hg * M, E)
+        if not f32 and X_ATTN == "mla":            # one shared key matrix, 1 / rms as a logit column scale, merged in place
+            from .mla_fa import mla_attn
+            q = q.reshape(Hh * M, E).to(BF16)
+            out = torch.empty(Hh * M, r, device=DEV)
+            lse = torch.empty(Hh * M, device=DEV)
+            for s0 in range(0, n_keys, X_SLICE):
+                s1 = min(n_keys, s0 + X_SLICE)
+                X = rows_fn(s0, s1)
+                cs = (d["ir"][s0:s1].float() * scale).t().contiguous()
+                mla_attn(q, X, X[:, 64:], cs, out, lse, M, c0=p0, kpos0=s0, causal=s1 - 1 > p0, acc=s0 > 0)
+                del X, cs
+            olat.copy_(out.view(G, hg, M, r).permute(2, 0, 1, 3).reshape(M, Hh, r))
+            return
         q = q[:, 0].float() if f32 else q.to(BF16)
         acc = L = None
         rowpos = torch.arange(p0, p0 + M, device=DEV)
