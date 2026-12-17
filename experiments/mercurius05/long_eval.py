@@ -227,7 +227,7 @@ with torch.no_grad():
                  prefill_shared=len(reads) > 1, ms_per_token=round(ms, 2), pcie_per_step=pcie,
                  prefill_peak_MiB=round(pf_peak / MiB, 1), **mem, mla_vram_MiB=vram, pinned_host_MiB=host,
                  host_peak_rss_GiB=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20, 2),
-                 out_sha1=hashlib.sha1(json.dumps(out).encode()).hexdigest(), engine=e.config(),
+                 out_sha1=hashlib.sha1(json.dumps(out).encode()).hexdigest(), engine=dict(e.config(), **({"x_hidden_used": e.x_hidden_used} if a.arm == "exact" else {})),
                  gpu=torch.cuda.get_device_name(), when=time.strftime("%Y-%m-%dT%H:%M:%S"), **q)
         recs.append(r)
         print(json.dumps({k: v for k, v in r.items() if k not in ("nll", "tokens", "engine")}), flush=True)

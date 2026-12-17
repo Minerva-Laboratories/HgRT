@@ -308,7 +308,7 @@ move ~300 GB over PCIe at 256K. So the prompt is prefilled **segment-major**: th
 (3 GDN-2 + 1 MLA), each run over every chunk before the next run, with the run's MLA cache on the GPU while it is filled
 (then copied to the host once). Every chunk sees the inputs of the chunk-major prefill (GDN-2 states advance chunk by
 chunk; same per-layer code, `_pf_layer`). The residual stream of the whole prompt stays on the GPU (2 x P x 2560 bytes,
-1.25 GiB at 256K; `HGRT_X_HIDDEN=host` keeps it in pinned host memory instead, + PCIe traffic). Attention: key slices
+1.25 GiB at 256K; `HGRT_X_HIDDEN` gpu | host | auto (default: GPU if 1.25 GiB of VRAM stay free, else pinned host, + PCIe traffic)). Attention: key slices
 (`HGRT_X_SLICE`, 16,384) merged by log-sum-exp; prefill rows bf16 operands + fp32 softmax (the exact prefill's numerics),
 decode rows fp32 logits (`HGRT_X_DECODE_FP32=1`, the decode kernel's precision). Decode rows run eagerly (`_rows` without
 a CUDA graph: host reads), reading the host cache in slices (exact) — ~2.25 GB per decode step at 256K.

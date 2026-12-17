@@ -60,7 +60,8 @@ PF_CHUNKED = ("compressed", "dense4")   # chunked prefills over the codes (block
 D4_SLICE = int(os.environ.get("HGRT_D4_SLICE", "0"))   # dense4: coded tokens per attention slice (0: by free VRAM)
 X_SLICE = int(os.environ.get("HGRT_X_SLICE", "16384"))   # exact_offload: keys per attention slice
 X_DECODE_FP32 = os.environ.get("HGRT_X_DECODE_FP32", "1") != "0"   # exact_offload decode rows: fp32 logits
-X_HIDDEN = os.environ.get("HGRT_X_HIDDEN", "gpu")   # exact_offload prefill: the prompt's residual stream (gpu | host)
+X_HIDDEN = os.environ.get("HGRT_X_HIDDEN", "auto")  # exact_offload prefill: the prompt's residual stream (gpu|host|auto)
+X_MARGIN = float(os.environ.get("HGRT_X_MARGIN", "1.25"))   # auto: GiB of VRAM left free besides it
 X_RING = 512                   # exact_offload: decode ring rows (the block-retired tail + a page being summarised + rows)
 D4_DTYPE = {"fp16": torch.float16, "bf16": torch.bfloat16}[os.environ.get("HGRT_D4_DTYPE", "fp16")]   # dense4 operands
 FOVEA_IRS = ("fp16", "fp32")
@@ -1228,7 +1229,10 @@ class PackedMercuriusEngine:
         Tc = -(-P // 128) * 128
         self.xs_kr = torch.zeros(Tc, 64, device=DEV, dtype=BF16)           # the run's MLA cache (GPU, prompt length)
         self.xs_c = torch.zeros(Tc * rmax, device=DEV, dtype=BF16)
-        host = X_HIDDEN == "host"                     # the residual stream of the whole prompt: GPU, or pinned host
+        # the residual stream of the whole prompt: GPU, or pinned host ("auto": GPU if it leaves X_MARGIN free)
+        host = X_HIDDEN == "host" or (X_HIDDEN == "auto" and
+                                      torch.cuda.mem_get_info()[0] - P * self.H * 2 < X_MARGIN * 2 ** 30)
+        self.x_hidden_used = "host" if host else "gpu"
         hall = torch.empty(P, self.H, dtype=BF16, **({"pin_memory": True} if host else {"device": DEV}))
         chunks = [(c0, min(C, P - c0)) for c0 in range(0, P, C)]
         for c0, M in chunks:
