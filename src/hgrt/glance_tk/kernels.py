@@ -1,7 +1,9 @@
 """[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/kernels.py at 52eec8a (feat/compressed-prefill).
 Changes for HgRT's compressed prefill, marked "HgRT": a chunk-start retirement rule (runtime arg cs >= 0: every row
 of the call reads the pages / exact region of position cs, the llama.cpp profile v3 chunk rule; cs = -1: the row's own
-position, the source behaviour) in _elem / band_k / band_counts; the codec import is HgRT's shim (glance_tk/codec.py).]
+position, the source behaviour) in _elem / band_k / band_counts; the codec import is HgRT's shim (glance_tk/codec.py).
+Ported from Pipeline 9222be6 (fix/block-determinism): DETERMINISTIC, the refinement lists sorted per unit and the
+backward's pairs placed by a stable sort, so the block read is bit-identical run to run.]
 
 Glance + FoveaKV 2+2+2 training read for Mercurius MLA attention: Triton forward and backward kernels.
 
@@ -100,6 +102,17 @@ PG_IMPL = os.environ.get("GLANCE_PG_IMPL", "block")  # (environment: scripts sel
 # stay unordered, counters stay atomic. 2026-12-12: the output pass (mode 3) 105 -> 86 ms, mla_fwd 219 -> 200 ms
 # (rank 512, T 32K, 1024 rows). "acq_rel" = before.
 ATOM_SEM = "relaxed"
+# run-to-run determinism of the read (2026-12-18). The list-slot counters of the refinement lists (modes 2, pg_k / blk_k /
+# band_k) hand out slots in arrival order, and the backward's counting sort ranks a token's pairs the same way. The
+# refined sets are the same either way, but ref_fwd_k / ref_bwd_k / tok_acc_k sum over the lists in slot order: fp32
+# sums in another order move lse in its last bits, which flips the fp16 rounding of some probabilities in the output
+# and dq passes (one fp16 ulp, 2^-11 of a probability), so two calls on the same inputs differed by up to 5e-4 (o, rel.)
+# and 2.3e-3 (max element / max |o|, HgRT's compressed prefill), the size of the read's own fp16 error against fp64.
+# True: every unit's list sorted by token after the boundary resolution (candidate ties broken by token) and the
+# backward's pairs placed by a stable sort on the token (pair order = list order): with the block page passes
+# (PG_IMPL "block": the output / dq rows are owned by one program, no fp32 atomics) forward and backward are bit for bit
+# the same run to run. The rows path (pg_k) keeps its fp32 output / gradient atomics. False = before (unordered).
+DETERMINISTIC = os.environ.get("GLANCE_DETERMINISTIC", "1") != "0"
 
 
 # ------------------------------------------------------------------------------------------------ shared helpers
@@ -1312,6 +1325,8 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     _pg(2, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, **L)
     _bd(2, ql, qr_, kv, ex, ir, n, qpos0, S1, scale, cfg, kw, lse=lse_c, **L)
     ltok, llev = _resolve(L, lptr, cptr, bo, UR, NCd, cfg["lv"], dev)
+    if DETERMINISTIC:
+        ltok, llev = _sort_lists(lptr, ltok, llev, NL, kv.T)
     lst = (lptr, ltok, llev, dict(need=[int(need[:, k].long().sum()) for k in range(len(levels))],
                                   per_level={lv: int((llev == lv).sum()) for lv in (1, 2)},
                                   listed=int((ltok >= 0).sum()), list_slots=int(ltok.numel()), units=UR))
@@ -1343,6 +1358,20 @@ def _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_
     return o, lse, (pu, idx, lst, cfg)
 
 
+def _sort_lists(lptr, ltok, llev, NL, T):
+    """Every unit's list segment lptr[u] .. lptr[u + 1] sorted by token, holes (tok -1) last (DETERMINISTIC): the list
+    order no longer depends on the slot counters' arrival order. One int64 sort over the listed pairs."""
+    if NL <= 1:
+        return ltok, llev
+    UR = lptr.numel() - 1
+    unit = torch.repeat_interleave(torch.arange(UR, device=ltok.device), (lptr[1:] - lptr[:-1]).long(), output_size=NL)
+    key = unit * (T + 1) + torch.where(ltok[:NL] >= 0, ltok[:NL], T).long()
+    del unit
+    perm = torch.sort(key, stable=True).indices
+    del key
+    return ltok[perm].contiguous(), llev[perm].contiguous()
+
+
 def _resolve(L, lptr, cptr, bo, UR, NCd, lv, dev):
     """Boundary candidates, exactly: per unit, membership candidates (bin B1, not listed) sorted by rank, the best
     rest1 appended at level lv[0] (and, when B2 == B1, the best rest2 of them at lv[1]); upgrade candidates (bin
@@ -1354,7 +1383,11 @@ def _resolve(L, lptr, cptr, bo, UR, NCd, lv, dev):
     ctok, cval, cpos, lfill = L["ctok"][:NCd], L["cval"][:NCd], L["cpos"][:NCd], L["lfill"].long()
     crow = torch.repeat_interleave(torch.arange(UR, device=dev), (cptr[1:] - cptr[:-1]).long())
     kind = (cpos >= 0).long()                                           # 0 membership, 1 upgrade
-    order = torch.sort(cval, descending=True, stable=True).indices
+    if DETERMINISTIC:                                                   # rank ties: the lower token first
+        order = torch.sort(ctok, stable=True).indices
+        order = order[torch.sort(cval[order], descending=True, stable=True).indices]
+    else:
+        order = torch.sort(cval, descending=True, stable=True).indices
     order = order[torch.sort(kind[order], stable=True).indices]
     order = order[torch.sort(crow[order], stable=True).indices]
     u, kd = crow[order], kind[order]
@@ -1432,8 +1465,17 @@ def _ref_bwd_part(ql, qr_, dol, lse, dd, dql, dqr, lptr, ltok, llev, slot, n, UR
     if NPr:
         perm = torch.empty(NPr, dtype=torch.int32, device=dev)
         prs = torch.empty(NPr, dtype=torch.int32, device=dev)
-        fill = torch.zeros(T, dtype=torch.int32, device=dev)
-        pair_place_k[(UR,)](lptr, ltok, start, fill, perm, prs, UR, T, BLK=256, num_warps=4)
+        if DETERMINISTIC:                    # a token's pairs in list order: a stable sort on the token (holes last)
+            NL = int(lptr[-1])
+            unit = torch.repeat_interleave(torch.arange(UR, device=dev, dtype=torch.int32), (lptr[1:] - lptr[:-1]).long(),
+                                           output_size=NL)
+            pi = torch.sort(torch.where(ltok[:NL] >= 0, ltok[:NL], T), stable=True).indices[:NPr]
+            perm.copy_(pi)
+            prs.copy_(unit[pi])
+            del pi, unit
+        else:
+            fill = torch.zeros(T, dtype=torch.int32, device=dev)
+            pair_place_k[(UR,)](lptr, ltok, start, fill, perm, prs, UR, T, BLK=256, num_warps=4)
         ukey = cnt_all.nonzero().squeeze(1).to(torch.int32)
         nu = ukey.numel()
         pad = (-nu) % NT

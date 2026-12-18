@@ -93,9 +93,9 @@ GLANCE_PF_READ = os.environ.get("HGRT_GLANCE_PF_READ", "rows")   # compressed Gl
                                 # Pipeline's training read (glance_tk: block page kernels over the union of a row
                                 # block's pages, band, refinement lists; tensor-core fp16 dots), pages selected by
                                 # glance_select (the same selection), chunk-start rule. block: PG-19 32K, 4 books dNLL vs
-                                # exact +0.0208 (rows +0.0240), prefill 66 s vs 114 s, but NOT deterministic run to run
-                                # (unordered atomics in glance_tk; same chunk twice differs up to 2.3e-3 rel, memory vs
-                                # compute logits differ), so rows stays the default until that is fixed (2026-12-18)
+                                # exact +0.0208 (rows +0.0240), prefill 66 s vs 114 s. Bit-identical run to run since
+                                # glance_tk.kernels.DETERMINISTIC (2026-12-18; before, the refinement lists' slot order
+                                # moved a chunk's output by up to 4.6e-3 rel and memory vs compute logits differed)
 assert GLANCE_PF_READ in ("rows", "block")
 GLANCE_PF_SEL_BUDGET = 256 << 20  # block read: bytes of selection scratch (rows x 16 x pages fp32 estimates)
 FOVEA_IRS = ("fp16", "fp32")

@@ -102,10 +102,14 @@ def test_summaries_4bit_are_qsym_of_fp32():
 @cuda
 @ckpt
 @pytest.mark.parametrize("cache", [1, 4])
-def test_glance_memory_mode_equals_compute_mode(cache):
+@pytest.mark.parametrize("read", ["rows", "block"])
+def test_glance_memory_mode_equals_compute_mode(cache, read, monkeypatch):
     """the memory-saving mode (records on pinned host, VRAM page cache, zero-copy fetch in the graph) reads the same
-    numbers as the compute mode: identical greedy tokens and logits, plain and speculative; PCIe bytes are counted."""
+    numbers as the compute mode: identical greedy tokens and logits, plain and speculative; PCIe bytes are counted.
+    Both compressed-prefill reads of the coded pages (GLANCE_PF_READ; block: glance_tk's deterministic lists)."""
+    from hgrt import mercurius_packed as mp
     from hgrt.mercurius_packed import PackedMercuriusEngine
+    monkeypatch.setattr(mp, "GLANCE_PF_READ", read)
     g = torch.Generator().manual_seed(1)
     prompt = torch.randint(1000, 50000, (1100,), generator=g).tolist()
     out = {}
@@ -155,6 +159,37 @@ def test_compressed_prefill_batched_blse(mode, monkeypatch):
     gc.collect()
     torch.cuda.empty_cache()
     assert len(errs) == 4 * 8 and max(x for _, x in errs) < 1e-4
+
+
+@cuda
+@ckpt
+@pytest.mark.parametrize("mode", ["compute", "memory"])
+def test_compressed_prefill_block_read_is_deterministic(mode, monkeypatch):
+    """GLANCE_PF_READ "block": every chunk / layer of a compressed Glance prefill read twice from the same state gives
+    bit-identical outputs (glance_tk.kernels.DETERMINISTIC: refinement lists sorted per unit, no fp32 atomics in the
+    block page passes; before, the slot order of the lists moved the output by up to 2.3e-3 rel.)."""
+    from hgrt import mercurius_packed as mp
+    monkeypatch.setattr(mp, "GLANCE_PF_READ", "block")
+    e = mp.PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, mtp=False, fovea_prefill="compressed",
+                                 glance={"mode": mode, "summary_bits": 4})
+    f, res = e._glance_pf_attn, []
+
+    def hook(d, qr, ql, M, c0, olat):
+        f(d, qr, ql, M, c0, olat)
+        ref = olat.clone()
+        f(d, qr, ql, M, c0, olat)
+        res.append((c0, bool(torch.equal(olat, ref)), float((olat - ref).abs().max() / ref.abs().max())))
+    e._glance_pf_attn = hook
+    g = torch.Generator().manual_seed(2)
+    e.reset()
+    e.prefill(torch.randint(1000, 50000, (3300,), generator=g).tolist())
+    del e._glance_pf_attn, f, hook
+    del e
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    assert len(res) == 4 * 8
+    assert all(x[1] for x in res), [x for x in res if not x[1]]
 
 
 def _rows_vs_block(mode, monkeypatch, n=3300):
