@@ -88,12 +88,14 @@ GLANCE_PF_BLSE = os.environ.get("HGRT_GLANCE_PF_BLSE", "batched")   # compressed
                                 # block per row, a serial loop over the tokens); "batched" every row of the chunk at once
                                 # through mla_fa in fp32 (IEEE dots), passed to glance_attn
 assert GLANCE_PF_BLSE in ("kernel", "batched")
-GLANCE_PF_READ = os.environ.get("HGRT_GLANCE_PF_READ", "block")  # compressed Glance prefill, the read of the coded
+GLANCE_PF_READ = os.environ.get("HGRT_GLANCE_PF_READ", "rows")   # compressed Glance prefill, the read of the coded
                                 # pages: "rows" the decode kernels (glance_attn) per row block; "block" Mercurius-
                                 # Pipeline's training read (glance_tk: block page kernels over the union of a row
                                 # block's pages, band, refinement lists; tensor-core fp16 dots), pages selected by
-                                # glance_select (the same selection), chunk-start rule. Default block since 2026-12-17:
-                                # PG-19 32K, 4 books: dNLL vs exact +0.0208 (rows +0.0240), prefill 66 s vs 114 s
+                                # glance_select (the same selection), chunk-start rule. block: PG-19 32K, 4 books dNLL vs
+                                # exact +0.0208 (rows +0.0240), prefill 66 s vs 114 s, but NOT deterministic run to run
+                                # (unordered atomics in glance_tk; same chunk twice differs up to 2.3e-3 rel, memory vs
+                                # compute logits differ), so rows stays the default until that is fixed (2026-12-18)
 assert GLANCE_PF_READ in ("rows", "block")
 GLANCE_PF_SEL_BUDGET = 256 << 20  # block read: bytes of selection scratch (rows x 16 x pages fp32 estimates)
 FOVEA_IRS = ("fp16", "fp32")
