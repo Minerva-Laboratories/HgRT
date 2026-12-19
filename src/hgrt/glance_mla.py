@@ -28,6 +28,10 @@ FILL = 3                                                            # memory mod
 KMEANS = dict(iters=8, rounds=4, seed=0, chunk=8192, m=16)        # selector.KMEANS
 KMEANS_HOST_FROM = 32768                                            # selector.KMEANS_HOST_FROM
 QSTAT_STRIDE = 4                                                    # selector.QSTAT_STRIDE
+# selector.DETERMINISTIC (Pipeline fix/selector-determinism; the switch of glance_tk.kernels.DETERMINISTIC): the k-means
+# centroid sums in a fixed order in fp64 (glance_tk.centroids.CentroidSums) instead of index_add_'s fp32 atomics, and
+# the capacity rounds' argsort stable, so the prompt's token map is bit-identical run to run. False: before.
+DETERMINISTIC = os.environ.get("GLANCE_DETERMINISTIC", "1") != "0"
 ORTH_TOL = 1e-5
 _EXT = None
 _CACHE = {}
@@ -205,6 +209,12 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16,
             yield slice(c0, min(N, c0 + chunk))
 
     def scatter_mean_sum(lab):
+        if DETERMINISTIC and dev.type == "cuda":         # fixed order, fp64 (CentroidSums)
+            from .glance_tk.centroids import CentroidSums
+            acc = CentroidSums(k, X.shape[1], dev)
+            for s_ in ([slice(0, N)] if not host else chunks()):
+                acc.add(rows(s_), lab[s_])
+            return acc.result()
         S = torch.zeros(k, X.shape[1], device=dev)
         if not host:
             return S.index_add_(0, lab, X)
@@ -245,7 +255,7 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16,
                 e_ = ex[c0:c0 + chunk]
                 d_ = dist(Cn, un[e_]).masked_fill((room == 0)[None], float("inf"))
                 dm[e_], ch[e_] = d_.min(-1)
-            o = torch.argsort(ch.double() * 1e12 + dm.double().clamp(-1e11, 1e11))
+            o = torch.argsort(ch.double() * 1e12 + dm.double().clamp(-1e11, 1e11), stable=DETERMINISTIC)
             un, ch = un[o], ch[o]
             start = torch.searchsorted(ch, ch)
             rank = torch.arange(len(ch), device=dev) - start

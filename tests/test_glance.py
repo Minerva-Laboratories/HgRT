@@ -231,3 +231,80 @@ def test_compressed_prefill_block_read_matches_rows(mode, monkeypatch):
     print(mode, "block vs rows: rel err median", float(q[0]), "p99", float(q[1]), "max", float(err.max()),
           "frac > 1e-2", float((err > 1e-2).float().mean()))
     assert float(q[0]) < 2e-3 and float(q[1]) < 3e-2
+
+
+@cuda
+@pytest.mark.parametrize("host_from", [None, 4096])
+def test_cluster_map_bit_identical_run_to_run(host_from, monkeypatch):
+    """glance_mla.DETERMINISTIC (Pipeline fix/selector-determinism): the k-means centroid sums in a fixed order in fp64
+    (glance_tk.centroids.CentroidSums) instead of index_add_'s fp32 atomics: the prompt's token map is the same call to
+    call, with the features on the device and streamed from host memory (host_from: KMEANS_HOST_FROM), and the two
+    give the same map; deployed widths (4 groups x 576)."""
+    monkeypatch.setattr(gm, "DETERMINISTIC", True)
+    g = torch.Generator(device="cuda").manual_seed(3)
+    Pp, Da, G = 80, 576, 4
+    T = Pp * 128
+    cen = torch.randn(40, Da, generator=g, device="cuda") * 2
+    x = cen[torch.randint(0, 40, (T,), generator=g, device="cuda")] + torch.randn(T, Da, generator=g, device="cuda")
+    ir = 1 + 0.1 * torch.rand(T, G, generator=g, device="cuda")
+    q = torch.randn(G, 600, Da, generator=g, device="cuda")
+    Mg = torch.einsum("gnd,gne->gde", q, q) / 600
+    if host_from is not None:
+        monkeypatch.setattr(gm, "KMEANS_HOST_FROM", host_from)
+    maps = [gm.cluster_map(x, ir, Mg, Pp, T) for _ in range(3)]
+    assert all(torch.equal(maps[0], m_) for m_ in maps[1:])
+    monkeypatch.setattr(gm, "KMEANS_HOST_FROM", 1 << 30)
+    assert torch.equal(maps[0], gm.cluster_map(x, ir, Mg, Pp, T))
+
+
+@cuda
+def test_centroid_sums_fixed_order_and_accurate():
+    """CentroidSums: bit-identical call to call, the same bits in chunks as in one call, within one fp32 ulp of the
+    fp64 sums (index_add_ in fp32 is further)."""
+    from hgrt.glance_tk.centroids import CentroidSums
+    torch.manual_seed(0)
+    N, D, k = 20000, 2304, 150
+    X = torch.randn(N, D, device="cuda") * 3 + 1
+    lab = torch.randint(0, k, (N,), device="cuda")
+    lab[:3000] = 7
+
+    def once(chunk):
+        acc = CentroidSums(k, D, "cuda")
+        for a in range(0, N, chunk):
+            acc.add(X[a:a + chunk], lab[a:a + chunk])
+        return acc.result()
+    s0 = once(N)
+    assert torch.equal(s0, once(N)) and torch.equal(s0, once(1000))
+    ref = torch.zeros(k, D, dtype=torch.float64, device="cuda").index_add_(0, lab, X.double())
+    rf = ref.float().abs()
+    ulp = (torch.nextafter(rf, torch.full_like(rf, float("inf"))) - rf).double()
+    assert bool(((s0.double() - ref).abs() <= ulp).all())
+    old = torch.zeros(k, D, device="cuda").index_add_(0, lab, X)
+    assert float((s0.double() - ref).abs().max()) <= float((old.double() - ref).abs().max())
+
+
+@cuda
+@ckpt
+@pytest.mark.parametrize("mode", ["compute", "memory"])
+def test_compressed_prefill_bit_identical_run_to_run(mode):
+    """the whole compressed Glance prefill (clustered pages: k-means on the prompt's first chunk; summaries, selection,
+    block read) twice on the same prompt: every MLA layer's token map and the last token's logits bit-identical."""
+    from hgrt import mercurius_packed as mp
+    e = mp.PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, mtp=False, fovea_prefill="compressed",
+                                 glance={"mode": mode, "summary_bits": 4})
+    g = torch.Generator().manual_seed(2)
+    prompt = torch.randint(1000, 50000, (3300,), generator=g).tolist()
+    out = []
+    for _ in range(2):
+        e.reset()
+        hs = []
+        e.prefill(prompt, on_chunk=lambda c0, M, hn: hs.append(hn.clone()))
+        out.append((torch.cat(hs), e.logits[:1].float().clone(),
+                    [d["g_tmap"].clone() for d in e.layers if d["kind"] == "mla"]))
+    del e
+    import gc
+    gc.collect()
+    torch.cuda.empty_cache()
+    assert all(torch.equal(a, b) for a, b in zip(out[0][2], out[1][2]))
+    assert torch.equal(out[0][0], out[1][0])                    # every prompt row's final hidden state
+    assert torch.equal(out[0][1], out[1][1])
