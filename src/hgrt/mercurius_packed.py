@@ -55,6 +55,7 @@ def _vcost_fn(vab):
     return lambda M, T: vab[M][0] + vab[M][1] * T
 from . import fovea_planes
 from .packed_kernels import PackedLin, ext
+from .rope import yarn_inv_freq
 
 DEV = "cuda"
 BF16 = torch.bfloat16
@@ -322,20 +323,8 @@ class PackedMercuriusEngine:
         """rope_scaling (see __init__) -> (config entry, q_rope factor = attention factor squared); sets self.inv_freq."""
         if rs is None:
             return None, 1.0
-        rs = dict(rs)
-        if rs.get("type") != "yarn" or not rs.get("factor", 0) > 1:
-            raise ValueError(f"rope_scaling: {{'type': 'yarn', 'factor': > 1, ...}}, got {rs!r}")
-        s, base, dim = float(rs["factor"]), float(rp["rope_theta"]), self.rd
-        n0 = int(rs.setdefault("original_max_position_embeddings", cfg["max_position_embeddings"]))
-        bf, bs = float(rs.setdefault("beta_fast", 32)), float(rs.setdefault("beta_slow", 1))
-        corr = lambda nrot: dim * math.log(n0 / (nrot * 2 * math.pi)) / (2 * math.log(base))
-        lo, hi = max(math.floor(corr(bf)), 0), min(math.ceil(corr(bs)), dim - 1)
-        pf = base ** (torch.arange(0, dim, 2, dtype=torch.int64, device=DEV).float() / dim)
-        ramp = ((torch.arange(dim // 2, device=DEV, dtype=torch.float32) - lo) / max(hi - lo, 1e-3)).clamp(0, 1)
-        extra = 1 - ramp                                           # 1: the original frequency (high frequencies)
-        self.inv_freq = (1.0 / (s * pf)) * (1 - extra) + (1.0 / pf) * extra
-        ms = 0.1 * math.log(s) + 1.0
-        rs["attention_factor"] = ms
+        rs, self.inv_freq = yarn_inv_freq(rs, rp["rope_theta"], self.rd, cfg["max_position_embeddings"], DEV)
+        ms = rs["attention_factor"]
         return rs, ms * ms
 
     def _alloc(self):
