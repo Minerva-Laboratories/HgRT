@@ -81,7 +81,8 @@ semantics for the teacher, larger budgets as options):
 | codec | per KV head, K and V each as 128-channel chunks: fp16 block mean, randomised Hadamard rotation, fixed 10-bit log gain grid (`floor((ln g + 8) 64)`), CB6 64-level Lloyd-Max index stored as planes 2 + (2+2), shrinkage folded into the key / value LUTs, decoded values rounded to fp16 in the rotated domain; nothing fitted on the prompt | `shrink` |
 | 1 / rms | not stored: GQA keys are cached after `k_norm`, there is no per-token 1 / rms factor in the logit (the MLA rule "fp32 rms" has no object here) | - |
 | page selection (Glance) | per row, pages `1..npg-1`: estimate `q.mu + sigma/2 (sum lam_r z_r^2 + rho (|q|^2 - sum z_r^2))` from rank-8 summaries of the exact keys; `sum` head aggregation with the exact base lse; keep `m = min(npg, max(1, ceil(keep npg)))` pages incl. page 0 | `keep` (student 0.2), `sigma`, `select_per = layer | kv_head`, `glance = None` (read every page) |
-| refinement | rank = log mean over the KV head's query heads of the coarse softmax weight; top `ceil(b4 cnt)` kept coded tokens at 4 bits, top `ceil(b6 cnt)` of the same rank at 6 bits (nested, exactly n_k) | `budgets` (student {4: .10, 6: .05}), `base_bits` 2 / 4 / 6 (floor depth of every kept token) |
+| refinement | rank = log mean over the KV head's query heads of the coarse softmax weight; top `ceil(b4 cnt)` kept coded tokens at 4 bits, top `ceil(b6 cnt)` of the same rank at 6 bits (nested; ties at the boundary included, the reference rule) | `budgets` (student {4: .10, 6: .05}), `base_bits` 2 / 4 / 6 (floor depth of every kept token) |
+| rows sharing pages | no: every row selects its own pages | `share_rows` R: blocks of R rows select one page set (not the designed read; union factor 1) |
 | layout | contiguous pages | clustered first-chunk layout not implemented (it regroups pages 1..6 of the first 1024 tokens only) |
 
 "Bigger budget than the student" is therefore any of: `keep` up, `budgets` up, `base_bits` 4 or 6, or
@@ -140,7 +141,12 @@ There is no safetensors copy of the 35B model locally and bf16 downloads are exc
   the device, once per layer and pack. No conversion step, no second quantisation, the file the student pipeline
   already uses for its llama-server teacher. Tensor names are mapped from llama.cpp's to HF's by a table that
   `python -m hgrt.teacher.gguf --check FILE` verifies against the file (every tensor must be consumed, shapes must
-  match the config) -- **to be run on the workstation first; the table is unverified until then**.
+  match the config).
+  Checked on the laptop against the file's header (no tensor data read): 733 tensors, all consumed, 0 problems;
+  types F32 360, Q8_0 250, Q4_K 80, Q5_K 37, Q6_K 3. The value-level check (a real prefill against llama-server or
+  HF outputs) is still a workstation step: the converter's transforms (norm + 1, `-exp(A_log)`, tiled GDN value
+  heads, split expert gate / up) are undone from a reading of `conversion/qwen.py` and tested only on a tiny model
+  written with the same transforms.
 * Any HF-layout checkpoint (safetensors, 4- or 8-bit release loaded by transformers) works through `HFWeights`,
   which is also what the tests use.
 
@@ -185,7 +191,7 @@ sequence, 82 GFLOP per token over the ten layers; MoE + GDN + projections about 
 | 1M-token pack | attention | rest | weight sweep | total |
 |---|---|---|---|---|
 | one 1M sequence, exact | 46 min | 4-8 min | 1-2 min | about 55 min |
-| one 1M sequence, Glance keep 0.2 | 14-20 min (0.3-0.45 of exact: kept pages, block unions, scoring 4 %, refinement) | same | same | about 25 min |
+| one 1M sequence, Glance keep 0.2 | 14-20 min **if** the union factor is about 1.5 and kept tokens are read at one depth (0.3-0.45 of exact); no saving at union 5 (§10) | same | same | about 25 min |
 | 256 x 4K | < 1 min | same | same | about 8 min |
 
 Averaged over the nine equal-token octaves the attention share is that of a 227K sequence (0.22 of the 1M cost).
@@ -206,3 +212,56 @@ exact attention per budget; YaRN against HF's `rope_type = "yarn"`; stored targe
 the trainer's reverse-KL chunk loss. Workstation (with approval): GGUF name check, exactness harness
 (`scripts/teacher_exactness.py`: KL(exact || compressed) over all tokens and LongPPL-selected tokens, top-1 /
 top-32 agreement, per budget, 32K-512K), needle runner at 1M (`scripts/teacher_needle.py`).
+
+## 10. Measured (tiny random model, CPU, fp32; 2026-12-19)
+
+Model: 8 layers (6 GDN + 2 attention), hidden 64, 8 query / 2 KV heads, head_dim 128, 8 experts top-2. These numbers
+check the implementation; they say nothing about the 35B model's speed or about quality on text.
+
+| check | result |
+|---|---|
+| MoE block vs transformers | max abs err <= 1e-5 x max |
+| whole chunked layer-major prefill (exact read, pack of 2 sequences, 2 chunkings) vs transformers | 3e-6 rel |
+| YaRN none / x2 / x4 by length in one pack vs transformers `rope_type = "yarn"` | 3-4e-6 rel |
+| exact store (with / without Glance keep 1) vs full attention | < 1e-4 rel |
+| fovea: all pages at 6 bits == keep 1 base 6 (bit-identical); refinement of every token 2 -> 4 -> 6 == base 6 | < 2e-3 rel (fp16 rounding) |
+| pause before layer 5 + resume | bit-identical |
+| GGUF source vs HF source; block dequantisation vs gguf-py | 1e-5 rel; equal |
+| stored targets, trainer's chunk-wise reverse KL vs live: fp16 / int8 / top-16 + tail vs live bucketed | 3.6e-7 / 3.2e-5 / 1e-5 rel |
+
+Read error against exact attention, synthetic topical layer (T = 4096, rows after the first chunk; relative L2 of the
+attention output) and Glance selection quality (share of the coded pages' attention mass kept):
+
+| read | rel err | read / coded | union factor |
+|---|---|---|---|
+| fovea, every page, 6 bits | 0.026 | 1.00 | 1.0 |
+| fovea, every page, base 2 + {4: .10, 6: .05} | 0.157 | 1.00 | 1.0 |
+| exact + Glance keep 0.2 / 0.4 | 0.589 / 0.272 | 0.17 / 0.38 | 6.0 / 2.6 |
+| fovea + Glance keep 0.2 (student) | 0.659 | 0.17 | 6.0 |
+| fovea + Glance keep 0.4, {4: .2, 6: .1} / base 4 {6: .2} / base 6 | 0.328 / 0.277 / 0.273 | 0.38 | 2.6 |
+| fovea + Glance keep 0.2 / 0.4, share_rows 16 | 0.973 / 0.830 | 0.17 / 0.38 | 1.0 |
+
+Selection keeps 93 % (keep 0.2) and 99.8 % (keep 0.4) of the oracle page set's mass (random pages: 23 % / 43 %). The
+synthetic rows are independent of each other (every row points at its own random earlier segments), which is the
+worst case for both the union factor and `share_rows`; text is expected to be more coherent, to be measured.
+
+Time and memory, T = 16384, one process per configuration (4 threads):
+
+| configuration | time | host peak RSS | live KV store | read / coded | union |
+|---|---|---|---|---|---|
+| exact, no Glance | 20.9 s | 2419 MiB | 32.5 MiB (2080 B/token) | 1.00 | 1.0 |
+| exact + Glance 0.2 | 21.7 s | 2497 MiB | 33.6 MiB | 0.19 | 5.2 |
+| exact + Glance 0.2, share_rows 64 | 14.8 s | 1989 MiB | 33.6 MiB | 0.19 | 1.0 |
+| fovea, every page at 6 bits | 22.0 s | 2404 MiB | 6.9 MiB (440 B/token) | 1.00 | 1.0 |
+| fovea + Glance 0.2 (student) | 60.7 s | 2542 MiB | 8.0 MiB (513 B/token) | 0.19 | 5.2 |
+| fovea + Glance 0.2, share_rows 64 | 22.4 s | 1967 MiB | 8.0 MiB | 0.19 | 1.0 |
+
+(Host RSS includes 790 MiB of Python + torch + the model before the run; working memory is the rest. Stream 4 MiB.)
+
+What this shows about cost, independent of scale: the compute of a Glance block read is proportional to
+`keep x union factor x (1 + refinement levels)`. With incoherent rows (union 5.2 at keep 0.2) page selection saves
+nothing, and the student's two refinement levels make the coded read 2.8x the exact read. The saving exists only
+when consecutive rows select overlapping pages, or with `share_rows`. **Whether compute mode pays off for the
+teacher is therefore an open, workstation-measured question** (`union` is printed by every run). Because the
+layer-major layout already fits the exact cache, the fallback is the exact read at the estimated 55 min per 1M
+tokens.
