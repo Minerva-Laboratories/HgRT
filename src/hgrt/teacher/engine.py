@@ -141,3 +141,26 @@ class Teacher:
         for a in range(0, offs[-1], 65536):
             stream[a:a + 65536] = rms(stream[a:a + 65536].to(dev), fn, c["eps"]).to(sdev)
         return stream, offs
+
+    @torch.no_grad()
+    def write(self, seqs, writer, k=None, stop=None, rows=4096):
+        """prefill the pack and append its targets to a targets.TargetWriter (hidden kinds: the final-norm states;
+        topk: the top-k log-probabilities + tail of the LM head). Sequences the writer already holds are skipped
+        (resume). Returns False if stop() ended the run between layers (nothing written for this pack)."""
+        from .targets import topk_logprobs
+        seqs = [s for s in seqs if not writer.has(s)]
+        if not seqs:
+            return True
+        stream, offs = self.hidden(seqs, stop)
+        if stream is None:
+            return False
+        head = self.src.lm_head(self.dev, self.cdt) if writer.kind == "topk" else None
+        for si, s in enumerate(seqs):
+            for a in range(offs[si], offs[si + 1], rows):
+                h = stream[a:min(a + rows, offs[si + 1])].to(self.dev)
+                if head is None:
+                    writer.write_hidden(h)
+                else:
+                    writer.write_topk(*topk_logprobs(h, head, k or writer.n))
+            writer.end_sequence(s)
+        return True
