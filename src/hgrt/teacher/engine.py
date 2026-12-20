@@ -92,9 +92,10 @@ class Teacher:
 
     # ------------------------------------------------------------------------------------------ prefill
     @torch.no_grad()
-    def hidden(self, seqs, stop=None):
+    def hidden(self, seqs, stop=None, resume=None):
         """seqs: list of 1-D long tensors (the pack). Returns the stream (sum T, H) after the final norm (compute dtype,
-        on the stream device) and the offsets. stop(layer) -> True aborts between layers (auto-pause); returns None."""
+        on the stream device) and the offsets. stop(layer) -> True ends the run before that layer (auto-pause): returns
+        (None, offs) and leaves self.paused = (layer, stream); resume = such a pair continues from it."""
         c, o, dev, cdt = self.cfg, self.o, self.dev, self.cdt
         lens = [int(s.numel()) for s in seqs]
         offs = [0]
@@ -104,15 +105,21 @@ class Teacher:
         pin = sdev.type == "cpu" and dev.type == "cuda"
         stream = torch.empty(offs[-1], c["H"], dtype=cdt, device=sdev, pin_memory=pin) if pin else \
             torch.empty(offs[-1], c["H"], dtype=cdt, device=sdev)
-        for s, a in zip(seqs, offs):
+        for s, a in zip(seqs, offs) if resume is None else ():
             for i in range(0, s.numel(), 65536):
                 e = self.src.embed(s[i:i + 65536], sdev, cdt)
                 stream[a + i:a + i + e.shape[0]] = e
         ropes = [self._rope(t) for t in lens]
         self.log, cuda = [], dev.type == "cuda"
         agg = dict(rows=0, read_tokens=0, union_tokens=0, coded_tokens=0, refined=0)
-        for li, W in LayerFeeder(self.src, dev, cdt, o.overlap):
+        start = 0
+        if resume is not None:
+            start = resume[0]
+            stream.copy_(resume[1])
+        self.paused = None
+        for li, W in LayerFeeder(self.src, dev, cdt, o.overlap, start):
             if stop is not None and stop(li):
+                self.paused = (li, stream)
                 return None, offs
             t0 = time.time()
             if cuda:
@@ -143,15 +150,14 @@ class Teacher:
         return stream, offs
 
     @torch.no_grad()
-    def write(self, seqs, writer, k=None, stop=None, rows=4096):
+    def write(self, seqs, writer, k=None, stop=None, rows=4096, resume=None):
         """prefill the pack and append its targets to a targets.TargetWriter (hidden kinds: the final-norm states;
-        topk: the top-k log-probabilities + tail of the LM head). Sequences the writer already holds are skipped
-        (resume). Returns False if stop() ended the run between layers (nothing written for this pack)."""
+        topk: the top-k log-probabilities + tail of the LM head). Returns False if stop() ended the run between layers
+        (nothing written for this pack; self.paused holds the state to resume from)."""
         from .targets import topk_logprobs
-        seqs = [s for s in seqs if not writer.has(s)]
         if not seqs:
             return True
-        stream, offs = self.hidden(seqs, stop)
+        stream, offs = self.hidden(seqs, stop, resume)
         if stream is None:
             return False
         head = self.src.lm_head(self.dev, self.cdt) if writer.kind == "topk" else None

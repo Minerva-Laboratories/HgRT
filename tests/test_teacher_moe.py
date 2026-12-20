@@ -32,3 +32,16 @@ def test_exact_prefill_matches_hf():
         err0 = (h[:700] - ref[:700]).abs().max() / ref.abs().max()
         print("exact prefill rel err", float(err), float(err0))
         assert err < 2e-4 and err0 < 2e-4, (err, err0)
+
+
+def test_pause_and_resume_is_bit_identical():
+    m = tiny()
+    x = [ids(900), ids(300, 4)]
+    o = TeacherOptions(kv="fovea", glance=True, attn_chunk=256)
+    ref, _ = Teacher(HFWeights(m), "cpu", options=o).hidden(x)
+    t = Teacher(HFWeights(m), "cpu", options=o)
+    h, _ = t.hidden(x, stop=lambda li: li == 5)
+    assert h is None and t.paused[0] == 5
+    state = (t.paused[0], t.paused[1].clone())
+    h, _ = Teacher(HFWeights(m), "cpu", options=o).hidden(x, resume=state)
+    assert torch.equal(h, ref)

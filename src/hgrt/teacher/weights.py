@@ -77,16 +77,16 @@ class LayerFeeder:
     """for i in feeder: the layer's device weights; layer i + 1 is staged on the host by a thread meanwhile, and the
     previous layer's device weights are dropped before the next are materialised."""
 
-    def __init__(self, source, device, cdt, overlap=True):
-        self.src, self.device, self.cdt, self.overlap = source, device, cdt, overlap
+    def __init__(self, source, device, cdt, overlap=True, start=0):
+        self.src, self.device, self.cdt, self.overlap, self.start = source, device, cdt, overlap, start
 
     def __iter__(self):
         L, nxt, th = self.src.L, {}, None
 
         def stage(i):
             nxt[i] = self.src.stage(i)
-        stage(0)
-        for i in range(L):
+        stage(self.start)
+        for i in range(self.start, L):
             if th is not None:
                 th.join()
             staged = nxt.pop(i)

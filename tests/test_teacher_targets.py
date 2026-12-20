@@ -41,7 +41,8 @@ def test_stored_targets_reproduce_the_live_loss(tmp_path):
         assert t.write(xs[:1], w)
         w.close()
         w = TargetWriter(d, kind, 64, V=V, resume=True)          # second run: the first sequence is skipped
-        assert t.write(xs, w) and len(w.idx["seqs"]) == 2
+        assert w.has(xs[0]) and not w.has(xs[1])
+        assert t.write(xs[1:], w) and len(w.idx["seqs"]) == 2
         w.close()
         st = StoredTeacher(d, head, device="cpu", dtype=torch.float32)
         for i, x in enumerate(xs):
