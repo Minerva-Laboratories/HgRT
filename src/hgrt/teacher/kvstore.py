@@ -20,7 +20,9 @@ from ..glance_mla import _cholqr2, cb6, gain_table, shrinkage, summary_start
 PAGE = 128          # Glance page = FoveaKV block = exact-tail block
 CW = 128            # codec chunk width (channels)
 RANK = 8            # summary directions
-GLANCE = dict(keep=0.2, sigma=1.0, budgets={4: 0.10, 6: 0.05}, base_bits=2, select_per="layer")   # the student's read
+GLANCE = dict(keep=0.2, sigma=1.0, budgets={4: 0.10, 6: 0.05}, base_bits=2, select_per="layer", share_rows=1)
+# = the student's read. share_rows R > 1 (an option, not the designed read): blocks of R consecutive rows select one
+# page set (page scores summed over the block's rows), so a block reads exactly its kept pages (union factor 1).
 
 
 def exact_from(cs):
@@ -34,7 +36,7 @@ def glance_config(over=None):
     g["budgets"] = {int(b): float(f) for b, f in g["budgets"].items()}
     f4, f6 = g["budgets"].get(4, 0.0), g["budgets"].get(6, 0.0)
     ok = 0 < g["keep"] <= 1 and g["base_bits"] in (2, 4, 6) and g["select_per"] in ("layer", "kv_head")
-    ok = ok and set(g["budgets"]) <= {4, 6} and 0 <= f6 <= 1 and 0 <= f4 <= 1 and (g["base_bits"] != 2 or f6 <= f4)
+    ok = ok and int(g["share_rows"]) >= 1 and set(g["budgets"]) <= {4, 6} and 0 <= f6 <= 1 and 0 <= f4 <= 1 and (g["base_bits"] != 2 or f6 <= f4)
     if not ok:
         raise ValueError(f"glance: 0 < keep <= 1, base_bits 2 | 4 | 6, select_per layer | kv_head, nested budgets "
                          f"{{4: f4, 6: f6 <= f4}}, got {g}")
@@ -196,12 +198,12 @@ class KVStore:
         x = x.view(-1, PAGE, self.Hkv, self.D) + mu.index_select(0, pages)[:, None]
         return x.half().to(self.cdt).view(-1, self.Hkv, self.D).transpose(0, 1)        # fp16-rounded (as decoded)
 
-    def _delta(self, kd, tok, d0, d1):
-        """tok (Hkv, b, m) token ids -> (Hkv, b, m, D): level(d1) - level(d0), times the gain (rotated domain)."""
+    def _delta(self, kd, pages, d0, d1):
+        """pages (U,) -> (Hkv, U * 128, D): (level(d1) - level(d0)) x gain of every token (rotated domain)."""
+        tok = (pages[:, None] * PAGE + torch.arange(PAGE, device=self.dev)).reshape(-1)
         c, r, g, _ = self.code[kd]
-        h = torch.arange(self.Hkv, device=self.dev)[:, None, None]
-        c, r, g = c[tok, h], r[tok, h], g[tok, h]
-        return (self.codec.levels(kd, d1, c, r, g) - self.codec.levels(kd, d0, c, r, g)).to(self.cdt)
+        c, r, g = c.index_select(0, tok), r.index_select(0, tok), g.index_select(0, tok)
+        return (self.codec.levels(kd, d1, c, r, g) - self.codec.levels(kd, d0, c, r, g)).to(self.cdt).transpose(0, 1)
 
     def _select(self, Qb, base, npg, mk):
         """Glance: Qb (Hkv, b, G, D), base (Hkv, b, G) exact lse -> sel (S, b, npg - 1) bool, S = 1 | Hkv."""
@@ -218,8 +220,10 @@ class KVStore:
         psc = torch.logsumexp(est - logZ.unsqueeze(-1), 2)                       # (Hkv, b, P)
         if self.glance["select_per"] == "layer":
             psc = torch.logsumexp(psc, 0, keepdim=True)
+        if self.glance["share_rows"] > 1:
+            psc = torch.logsumexp(psc, 1, keepdim=True)
         top = torch.topk(psc, mk, -1).indices
-        return torch.zeros(psc.shape, dtype=torch.bool, device=self.dev).scatter_(-1, top, True)
+        return torch.zeros(psc.shape, dtype=torch.bool, device=self.dev).scatter_(-1, top, True).expand(-1, b, -1)
 
     def _past(self, Qh, Le, Ve, npg):
         Hkv, n, G, D = Qh.shape
@@ -242,44 +246,59 @@ class KVStore:
                     lv.append((prev, d, math.ceil(f * mk * PAGE)))
                     prev = d
         ntop = max([m for _, _, m in lv], default=0)
-        if not selecting:
-            pages = torch.arange(1, npg, device=self.dev)
-            Kc, Vc = self._read("k", pages, bb), self._read("v", pages, bb)
-        est_u = (mk if not selecting else min(P, 3 * mk)) * PAGE
+        R = int(gl["share_rows"]) if selecting else 1
+        est_u = (mk if (not selecting or R > 1) else min(P, 3 * mk)) * PAGE
         B = max(1, min(n, int(self.work // (self.Hq * est_u * 8))))
+        if R > 1:
+            B = min(B, R)
+        if selecting:                    # pass 1: every row's pages; the chunk's union is decoded once (no per-block
+            sel_all = torch.cat([self._select(Qh[:, r0:r0 + B], base[:, r0:r0 + B], npg, mk)   # dequantisation)
+                                 for r0 in range(0, n, B)], 1)                                  # (S, n, P)
+            used = sel_all.any(0).any(0)
+            cpages = used.nonzero().view(-1) + 1
+            slot = torch.cumsum(used, 0) - 1                                                    # page - 1 -> cache slot
+        else:
+            cpages = torch.arange(1, npg, device=self.dev)
+        Kc, Vc = self._read("k", cpages, bb), self._read("v", cpages, bb)                       # (Hkv, Uc * 128, D)
+        Kall, Vall, pages = Kc, Vc, cpages
         st = self.stats
         for r0 in range(0, n, B):
             r1 = min(n, r0 + B)
             b = r1 - r0
             mask = None
             if selecting:
-                sel = self._select(Qh[:, r0:r1], base[:, r0:r1], npg, mk)
+                sel = sel_all[:, r0:r1]
                 pi = sel.any(0).any(0).nonzero().view(-1)
                 pages = pi + 1
-                Kc, Vc = self._read("k", pages, bb), self._read("v", pages, bb)
-                mask = ~sel.index_select(-1, pi).repeat_interleave(PAGE, -1)[:, :, None]      # (S, b, 1, U * 128)
+                if pi.numel() < cpages.numel():                      # the block's union out of the decoded cache
+                    tk = (slot[pi][:, None] * PAGE + torch.arange(PAGE, device=self.dev)).reshape(-1)
+                    Kc, Vc = Kall.index_select(1, tk), Vall.index_select(1, tk)
+                else:
+                    Kc, Vc = Kall, Vall
+                if R == 1 or sel.shape[0] > 1:
+                    mask = ~sel.index_select(-1, pi).repeat_interleave(PAGE, -1)[:, :, None]  # (S, b, 1, U * 128)
             U = Kc.shape[1]
             L = (Qr[:, r0:r1].reshape(Hkv, b * G, D) @ Kc.transpose(1, 2)).float().view(Hkv, b, G, U)
             if mask is not None:
                 L.masked_fill_(mask, float("-inf"))
             subs = []
-            if ntop:
-                lse = torch.logaddexp(base[:, r0:r1], torch.logsumexp(L, -1))
+            if ntop:                     # nested refinement sets per (row, KV head): dense masked level deltas over
+                lse = torch.logaddexp(base[:, r0:r1], torch.logsumexp(L, -1))                 # the block's union
                 rank = torch.logsumexp(L - lse.unsqueeze(-1), 2)                              # + const: - log G
-                idx = torch.topk(rank, ntop, -1).indices                                      # (Hkv, b, ntop), sorted
-                tok = pages[torch.div(idx, PAGE, rounding_mode="floor")] * PAGE + idx % PAGE
+                top = torch.topk(rank, ntop, -1).values                                       # (Hkv, b, ntop), sorted
                 for d0, d1, m in lv:
-                    dK = self._delta("k", tok[..., :m], d0, d1)
-                    ix = idx[..., :m].unsqueeze(2).expand(-1, -1, G, -1)
-                    L.scatter_add_(-1, ix, (Qr[:, r0:r1] @ dK.transpose(-1, -2)).float())
-                    subs.append((d0, d1, m, ix))
+                    M = (rank >= top[..., m - 1:m]).unsqueeze(2)                              # ties included
+                    L += (Qr[:, r0:r1].reshape(Hkv, b * G, D) @ self._delta("k", pages, d0, d1).transpose(1, 2)
+                          ).float().view(Hkv, b, G, U) * M
+                    subs.append((d0, d1, M))
             p = torch.softmax(torch.cat([Le[:, r0:r1], L], -1), -1)
             me = Le.shape[-1]
             pe, pc = p[..., :me], p[..., me:]
             o = pe @ Ve.transpose(0, 1).float()[:, None]
             oc = (pc.reshape(Hkv, b * G, U).to(self.cdt) @ Vc).float().view(Hkv, b, G, D)
-            for d0, d1, m, ix in subs:
-                oc += (pc.gather(-1, ix).to(self.cdt) @ self._delta("v", tok[..., :m], d0, d1)).float()
+            for d0, d1, M in subs:
+                oc += ((pc * M).reshape(Hkv, b * G, U).to(self.cdt) @ self._delta("v", pages, d0, d1)
+                       ).float().view(Hkv, b, G, D)
             out[:, r0:r1] = o + (self.codec.unrot(oc) if fov else oc)
             st["union_tokens"] += b * U
             st["read_tokens"] += b * mk * PAGE
