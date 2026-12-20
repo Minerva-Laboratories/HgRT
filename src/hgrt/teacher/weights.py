@@ -3,19 +3,19 @@ device tensors once (materialize): matrices in the compute dtype, norm / conv / 
 stages layer l + 1 on a background thread while layer l computes.
 
 Layer dict keys: ln1, ln2 (1 + weight); attention: q, k, v, o, qn, kn (1 + weight); GDN: qkv, z, b, a, conv
-(conv_dim, K), A_log, dt_bias, gn, out; MoE: router (E, H), gu (E, 2 I, H), down (E, H, I), sh_gate, sh_up, sh_down,
+(conv_dim, K), negA (= -exp(A_log)), dt_bias, gn, out; MoE: router (E, H), gu (E, 2 I, H), down (E, H, I), sh_gate, sh_up, sh_down,
 sh_g (1, H)."""
 import threading
 
 import torch
 
-F32 = ("ln1", "ln2", "qn", "kn", "conv", "A_log", "dt_bias", "gn")
+F32 = ("ln1", "ln2", "qn", "kn", "conv", "negA", "dt_bias", "gn")
 PLUS1 = ("ln1", "ln2", "qn", "kn")
 
 
 def text_config(cfg):
     """the fields the engine reads, from an HF config (or its text_config) or a dict."""
-    c = getattr(cfg, "text_config", cfg)
+    c = cfg.get("text_config", cfg) if isinstance(cfg, dict) else getattr(cfg, "text_config", cfg)
     g = (lambda k, d=None: c.get(k, d)) if isinstance(c, dict) else (lambda k, d=None: getattr(c, k, d))
     rp = dict(g("rope_parameters"))
     hd = g("head_dim")
@@ -48,7 +48,7 @@ class HFWeights:
         else:
             la = lay.linear_attn
             d.update(qkv=la.in_proj_qkv.weight, z=la.in_proj_z.weight, b=la.in_proj_b.weight, a=la.in_proj_a.weight,
-                     conv=la.conv1d.weight.squeeze(1), A_log=la.A_log, dt_bias=la.dt_bias, gn=la.norm.weight,
+                     conv=la.conv1d.weight.squeeze(1), negA=-la.A_log.float().exp(), dt_bias=la.dt_bias, gn=la.norm.weight,
                      out=la.out_proj.weight)
         mlp = lay.mlp
         d.update(router=mlp.gate.weight, gu=mlp.experts.gate_up_proj, down=mlp.experts.down_proj,

@@ -46,7 +46,7 @@ def gdn_mixer(h, W, st, cfg):
     q, k, v = torch.split(mixed, [kd, kd, vd], -1)
     q, k, v = q.reshape(1, n, nk, dk), k.reshape(1, n, nk, dk), v.reshape(1, n, nv, dv)
     beta = b.sigmoid()[None]
-    g = (-W["A_log"].float().exp() * F.softplus(a.float() + W["dt_bias"]))[None]
+    g = (W["negA"] * F.softplus(a.float() + W["dt_bias"]))[None]
     if nv // nk > 1:
         q, k = q.repeat_interleave(nv // nk, 2), k.repeat_interleave(nv // nk, 2)
     o, st.rec = _hf_fns(h.device)(q, k, v, g=g, beta=beta, initial_state=st.rec, output_final_state=True,
