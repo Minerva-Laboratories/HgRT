@@ -1,8 +1,11 @@
-"""The tensor-core coarse pass (csrc/coarse_tc.cu) against FoveaKV's fp32 pass: same partials, same logits."""
+"""The tensor-core coarse passes (csrc/dyn_kernels.cu) against FoveaKV's fp32 pass: same partials, same logits; pass A
+(keys only) and pass B (values from stored logits) against the one-pass form; the fine passes against fp64."""
+import math
+
 import pytest
 import torch
 
-from hgrt.dyn import BLK, D, G, coarse_pass, fg
+from hgrt.dyn import BLK, COARSE_K, COARSE_V, D, G, coarse_pass, fg
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -56,50 +59,95 @@ def test_coarse_tc_pages():
     assert ((out - ref).norm(dim=-1) / ref.norm(dim=-1)).max() < 1e-4
 
 
-def test_delta_tc_matches_foveakv_delta():
-    from hgrt.dyn import delta_pass
-    c, qk = _cache(4096)
+@pytest.mark.parametrize("block_mean", [True, False])
+def test_pass_a_and_pass_b_match_one_pass(block_mean):
+    """pass A (keys) gives the one-pass form's logits / max / normalizer; pass B over every token with those logits
+    gives its output; pass B with some logits at -inf == the one pass over the other tokens (fp64 softmax)."""
+    c, qk = _cache(4096, block_mean=block_mean)
+    n_live = 4096 - 128 - 16 * 3
+    n_dev = torch.tensor([n_live], dtype=torch.int32, device="cuda")
+    tpb = fg.tpb_for(4096, c.Hkv)
+    ref, mr, lr, lgr = _run(c, qk, 4096, tpb, True, n_dev=n_dev)
+    nb = -(-4096 // tpb)
+    pa, pb = c._partials(nb), c._partials(nb)
+    lg = torch.full_like(c.logits, float("nan"))
+    coarse_pass(c, qk, 4096, tpb, pa, logits=lg, n_dev=n_dev, mode=COARSE_K)
+    m = pa[0].view(nb, -1).amax(0)
+    l = (pa[1].view(nb, -1) * torch.exp(pa[0].view(nb, -1) - m).nan_to_num(0.0)).sum(0)
+    assert torch.equal(lg[..., :n_live], lgr[..., :n_live])                   # same tiles, same arithmetic
+    assert torch.allclose(m, mr, atol=0, rtol=0) and ((l - lr).abs() / lr).max() < 1e-6
+    coarse_pass(c, qk, 4096, tpb, pb, logits=lg, n_dev=n_dev, mode=COARSE_V)
+    out = fg.ext().combine_partials(*pb, nb, True)[0]
+    assert ((out - ref).norm(dim=-1) / ref.norm(dim=-1)).max() < 1e-5
+    # mask 10% of the tokens: pass B == fp64 softmax over the others with the coarse values
+    drop = torch.rand(c.Hkv, n_live, device="cuda") < 0.1
+    lg2 = lg.clone()
+    lg2[..., :n_live] = lg2[..., :n_live].masked_fill(drop[:, None], -math.inf)
+    coarse_pass(c, qk, 4096, tpb, pb, logits=lg2, n_dev=n_dev, mode=COARSE_V)
+    out = fg.ext().combine_partials(*pb, nb, True)[0].view(c.Hkv, G, D)
+    keep = ~drop
+    Vc = _rows(c, "v", torch.arange(n_live, device="cuda").expand(c.Hkv, -1), False).double()
+    s = lg[..., :n_live].double().masked_fill(~keep[:, None], -math.inf)
+    o64 = torch.softmax(s, -1) @ Vc
+    assert ((out.double() - o64).norm(dim=-1) / o64.norm(dim=-1)).max() < 1e-4
+
+
+def _rows(c, name, t, fine):
+    """rotated-domain dequantized rows (Hkv, len, D) fp32 (FoveaKV's levels, gain, block mean)."""
+    from hgrt.dyn import DynGraph
+    return DynGraph._ref_rows(c, name, t.contiguous(), fine)
+
+
+def _fine64(c, qk, hot, mref):
+    """fp64 fine partials (l, acc) of the hot list relative to mref."""
+    hv = hot.long()
+    kf = _rows(c, "k", hv.clamp_min(0), True).double()
+    vf = _rows(c, "v", hv.clamp_min(0), True).double()
+    s = (qk.double() @ kf.transpose(1, 2)).masked_fill((hv < 0)[:, None, :], -math.inf)
+    p = torch.exp(s - mref.double()[..., None])
+    return p.sum(-1).view(-1), (p @ vf).view(-1, D)
+
+
+def _setup_fine(seed=0):
+    c, qk = _cache(4096, seed=seed)
     nb = -(-4096 // 512)
     part = c._partials(nb)
     qoff = torch.zeros(c.Hkv, c.cap // BLK, G, device="cuda")
-    coarse_pass(c, qk, 4096, 512, part, logits=c.logits, qoff=qoff)
-    _, m1, l1, _ = fg.ext().combine_partials(*part, nb, False)
-    m1 = m1.view(c.Hkv, G).contiguous()
+    coarse_pass(c, qk, 4096, 512, part, logits=c.logits, qoff=qoff, mode=COARSE_K)
+    m1 = part[0].amax(0).contiguous()                                         # (Hkv, G)
     hot = torch.stack([torch.randperm(4096, device="cuda")[:410] for _ in range(c.Hkv)]).int()
     hot[:, -7:] = -1
-    hot = hot.contiguous()
+    return c, qk, qoff, m1, hot.contiguous()
+
+
+def _check_fine(c, hot, pl, pacc, l64, a64, nbd):
+    l, a = pl.view(nbd, -1).sum(0).double(), pacc.view(nbd, -1, D).sum(0).double()
+    assert ((l - l64).abs() / l64).max() < 1e-5
+    assert ((a - a64).norm(dim=-1) / a64.norm(dim=-1)).max() < 1e-4
+    hv = hot.long()
+    mark = c.logits.gather(2, hv.clamp_min(0)[:, None, :].expand(-1, G, -1))
+    assert bool((mark[(hv >= 0)[:, None, :].expand(-1, G, -1)] == -math.inf).all())      # selected: -inf
+    assert int((c.logits[..., :4096] == -math.inf).sum()) == int((hv >= 0).sum()) * G     # nothing else
+
+
+def test_fine_pass_matches_fp64():
+    from hgrt.dyn import fine_pass
+    c, qk, qoff, m1, hot = _setup_fine()
+    l64, a64 = _fine64(c, qk, hot, m1)
     nbd = -(-410 // 64)
-    pr, pt = c._partials(nbd), c._partials(nbd)
-    fg.ext().delta(qk, c.Hkv, c.cap, hot, 64, m1, pr[1], pr[2], c.khi, c.klo, c.vhi, c.vlo, c.kg8, c.vg8,
-                   c.glut["k"], c.glut["v"], c.kmu, c.vmu, BLK, c.k4, c.k16, c.v4, c.v16)
-    delta_pass(c, qk, hot, 64, m1, qoff, c.logits, pt)
-    lr, lt = pr[1].view(nbd, -1).sum(0), pt[1].view(nbd, -1).sum(0)
-    ar, at = pr[2].view(nbd, -1, D).sum(0), pt[2].view(nbd, -1, D).sum(0)
-    assert ((lt - lr).abs() / l1).max() < 1e-5            # dl is a difference: compare to the normalizer it updates
-    assert ((at - ar).norm(dim=-1) / ar.norm(dim=-1)).max() < 1e-4
+    pt = c._partials(nbd)
+    fine_pass(c, qk, hot, 64, m1, qoff, c.logits, pt)
+    _check_fine(c, hot, pt[1], pt[2], l64, a64, nbd)
 
 
-def test_delta_on_tensor_cores_matches_foveakv_delta():
-    from hgrt.dyn import delta_pass_tc
-    c, qk = _cache(4096)
-    nb = -(-4096 // 512)
-    part = c._partials(nb)
-    qoff = torch.zeros(c.Hkv, c.cap // BLK, G, device="cuda")
-    coarse_pass(c, qk, 4096, 512, part, logits=c.logits, qoff=qoff)
-    _, m1, l1, _ = fg.ext().combine_partials(*part, nb, False)
-    m1 = m1.view(c.Hkv, G).contiguous()
-    hot = torch.stack([torch.randperm(4096, device="cuda")[:410] for _ in range(c.Hkv)]).int()
-    hot[:, -7:] = -1
-    hot = hot.contiguous()
-    for tpb in (64, 128, 256):
-        nbd = -(-410 // tpb)
-        pr, pt = c._partials(nbd), c._partials(nbd)
-        fg.ext().delta(qk, c.Hkv, c.cap, hot, tpb, m1, pr[1], pr[2], c.khi, c.klo, c.vhi, c.vlo, c.kg8, c.vg8,
-                       c.glut["k"], c.glut["v"], c.kmu, c.vmu, BLK, c.k4, c.k16, c.v4, c.v16)
-        wsum = torch.zeros_like(qoff)
-        delta_pass_tc(c, qk, hot, tpb, m1, qoff, c.logits, wsum, 4096 // BLK, pt)
-        assert wsum.abs().max() == 0
-        lr, lt = pr[1].view(nbd, -1).sum(0), pt[1].view(nbd, -1).sum(0)
-        ar, at = pr[2].view(nbd, -1, D).sum(0), pt[2].view(nbd, -1, D).sum(0)
-        assert ((lt - lr).abs() / l1).max() < 1e-5, tpb
-        assert ((at - ar).norm(dim=-1) / ar.norm(dim=-1)).max() < 1e-4, tpb
+@pytest.mark.parametrize("tpb", [64, 128, 256])
+def test_fine_pass_on_tensor_cores_matches_fp64(tpb):
+    from hgrt.dyn import fine_pass_tc
+    c, qk, qoff, m1, hot = _setup_fine()
+    l64, a64 = _fine64(c, qk, hot, m1)
+    nbd = -(-410 // tpb)
+    pt = c._partials(nbd)
+    wsum = torch.zeros_like(qoff)
+    fine_pass_tc(c, qk, hot, tpb, m1, qoff, c.logits, wsum, 4096 // BLK, pt)
+    assert wsum.abs().max() == 0
+    _check_fine(c, hot, pt[1], pt[2], l64, a64, nbd)
