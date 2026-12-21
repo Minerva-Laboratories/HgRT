@@ -1,6 +1,13 @@
 # HgRT for any model: inventory and plan
 
-Status: 2026-12-21, design, branch `feat/generic`.
+Status: 2026-12-21, design, branch `feat/generic`. Paused for travel from 2026-12-22; resume here.
+
+Decision (2026-12-21): work for every model, but focus first on **efficient models**, where few layers keep a full-length cache, so the read reaches the longest context on small GPUs:
+- **Mercurius** (MLA latent, already in HgRT);
+- **Qwen3.5** (Gated DeltaNet + 1 in 4 full attention; the paper runner's hybrid adapter);
+- **Gemma models with local sliding-window + global layers** (Gemma 2 and 3 type; the runner already keeps sliding layers exact and compresses only the global ones);
+- **Nemotron hybrids** (Mamba layers + a few attention layers; needs a recurrent-state adapter like Qwen3.5's DeltaNet one).
+Dense models (Llama, Mistral, Qwen3) come next with the same code. Each family's layer pattern is to be confirmed from its released config before it is added.
 
 Goal: `hgrt` runs any standard open model with the FoveaKV and Glance reads, not only Mercurius. The method pieces are already model-independent. This note lists what exists, what's missing for composing them, and the order of work.
 
@@ -46,11 +53,12 @@ What this means:
 
 ## Order of work
 
+0. Per efficient family, read the released configs (layer types, sliding window, KV heads, head_dim) and check the kernel constraints (GQA group 4–8, head_dim 128/256); list what each needs.
 1. Port the adapters and `GraphDecoder` into `hgrt.generic` (no algorithm changes), behind `hgrt.caches.make_cache`. Check: same tokens as the paper runner for the same model, read and prompt.
 2. Streaming chunked prefill into the compressed cache (GQA multi-row read of the compressed past plus an exact in-chunk part, merged by log-sum-exp). Check: logits against exact prefill at 32K, then quality at 128K / 256K on real long data.
 3. The entry point and CLI, plus run records, so receipts work for any model.
-4. Validation:
-   - laptop: Qwen3.5-4B and 0.8B, which are available locally;
+4. Validation, efficient families first:
+   - laptop: Qwen3.5-4B and 0.8B, which are available locally, then a Gemma sliding-window model and a Nemotron hybrid in quantized releases;
    - Orin or a desktop GPU: Llama-3.1-8B (FP8 release) and Qwen3.5-9B.
 5. GGUF weights, then a Hugging Face `transformers` cache plug-in for the long tail.
 
