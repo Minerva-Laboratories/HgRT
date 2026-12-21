@@ -2130,10 +2130,22 @@ class PackedMercuriusEngine:
     @torch.no_grad()
     def generate(self, prompt, n, eos=None, k="auto", prefill=True, keep_prefill=False):
         """greedy decoding of n tokens after prompt -> (tokens, stats). k: drafts per speculative block; "auto" (default)
-        chooses 0 .. the largest captured k per block (spec_policy.DepthPolicy). Every k emits the plain greedy tokens."""
-        if k == "auto":
-            return self._generate_auto(prompt, n, eos, prefill, keep_prefill)
-        return self._generate(prompt, n, eos, k, prefill, keep_prefill)
+        chooses 0 .. the largest captured k per block (spec_policy.DepthPolicy). Every k emits the plain greedy tokens.
+        With HGRT_RECORD=1 (or self.record = True) the call appends a local run record (runlog; numbers only)."""
+        from . import runlog
+        rec = runlog.Recorder(self) if runlog.enabled(self) else None
+        try:
+            if k == "auto":
+                out = self._generate_auto(prompt, n, eos, prefill, keep_prefill)
+            else:
+                out = self._generate(prompt, n, eos, k, prefill, keep_prefill)
+        except BaseException:
+            if rec is not None:
+                del self.prefill                                 # restore the method, record nothing
+            raise
+        if rec is not None:
+            runlog.append(rec.finish(len(prompt), len(out[0])))
+        return out
 
     def _generate_auto(self, prompt, n, eos=None, prefill=True, keep_prefill=False):
         """speculative decoding with the depth chosen per block by spec_policy.DepthPolicy (1 .. the largest captured k

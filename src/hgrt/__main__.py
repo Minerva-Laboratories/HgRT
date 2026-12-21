@@ -4,7 +4,7 @@
   fit-maps   --model ... --cuts 16 24                        (DepthSkip maps for generation, cached in HGRT_MAPS_DIR)
   decide-fit --ckpt runs/<run>/model.pt --out maps.pt [--cut 24] [--calib states.jsonl]
   decide     --ckpt runs/<run>/model.pt [--maps maps.pt] [--host 127.0.0.1] [--port 8000]
-  receipt    RECORDS.jsonl [--index N] [--model NAME] [--svg out.svg] [--png out.png]   (a run, printed as a receipt)"""
+  receipt    [RECORDS.jsonl] [--index N] [--model NAME] [--svg out.svg] [--png out.png]   (a run, printed as a receipt)"""
 import argparse
 
 
@@ -31,7 +31,8 @@ def main():
     d.add_argument("--host", default="127.0.0.1")
     d.add_argument("--port", type=int, default=8000)
     r = sub.add_parser("receipt")
-    r.add_argument("records", help="JSONL run records (one per line); the last one by default")
+    r.add_argument("records", nargs="?", default=None,
+                   help="JSONL run records (default: the local run log written with HGRT_RECORD=1); the last one by default")
     r.add_argument("--index", type=int, default=None)
     r.add_argument("--model", default=None, help="model name, when the record has none")
     r.add_argument("--gpu-total-mib", type=float, default=None, help="GPU memory size, for the memory bar")

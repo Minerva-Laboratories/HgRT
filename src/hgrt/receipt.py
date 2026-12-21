@@ -1,6 +1,8 @@
 """Run receipts: one long-context run, printed like a till receipt.
 
-    python -m hgrt receipt results.jsonl                 # last record, to the terminal
+    HGRT_RECORD=1 python my_script.py                    # PackedMercuriusEngine.generate appends local run records
+    python -m hgrt receipt                               # the last one, from the local run log
+    python -m hgrt receipt results.jsonl                 # or any records file (long_eval output)
     python -m hgrt receipt results.jsonl --index 3 --svg run.svg [--png run.png]
 
 A record is one JSON object per line, as experiments/mercurius05/long_eval.py writes them. The fields used are
@@ -265,7 +267,14 @@ def load(path: str, index: int | None = None) -> dict:
 
 
 def main(a) -> None:
-    r = Receipt.from_record(load(a.records, a.index), model=a.model, gpu_total_MiB=a.gpu_total_mib)
+    src = a.records
+    if src is None:
+        from .runlog import path
+        src = path()
+        if not os.path.exists(src):
+            raise SystemExit(f"no run records at {src}: run with HGRT_RECORD=1 (records stay on this machine), "
+                             "or pass a records file")
+    r = Receipt.from_record(load(src, a.index), model=a.model, gpu_total_MiB=a.gpu_total_mib)
     print(r.text())
     if a.svg or a.png:
         svg = r.svg()
