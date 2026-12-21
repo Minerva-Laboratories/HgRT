@@ -26,6 +26,25 @@ READS = {"glance-memory": "Glance + FoveaKV", "glance-compute": "Glance + FoveaK
          "exact": "exact attention", "glance_exact": "Glance, exact KV"}
 
 
+# Code 128 bar/space widths for symbol values 0..105 (ISO/IEC 15417); 104 = start B, 106 (stop) is 2331112.
+_C128 = ("212222 222122 222221 121223 121322 131222 122213 122312 132212 221213 221312 231212 112232 122132 122231 113222 "
+         "123122 123221 223211 221132 221231 213212 223112 312131 311222 321122 321221 312212 322112 322211 212123 212321 "
+         "232121 111323 131123 131321 112313 132113 132311 211313 231113 231311 112133 112331 132131 113123 113321 133121 "
+         "313121 211331 231131 213113 213311 213131 311123 311321 331121 312113 312311 332111 314111 221411 431111 111224 "
+         "111422 121124 121421 141122 141221 112214 112412 122114 122411 142112 142211 241211 221114 413111 241112 134111 "
+         "111242 121142 121241 114212 124112 124211 411212 421112 421211 212141 214121 412121 111143 111341 131141 114113 "
+         "114311 411113 411311 113141 114131 311141 411131 211412 211214 211232").split()
+
+
+def code128(text: str) -> list[int]:
+    """Module widths (bar, space, bar, ...) of a Code 128 set-B symbol for printable ASCII text."""
+    vals = [ord(c) - 32 for c in text]
+    if any(not 0 <= v < 95 for v in vals):
+        raise ValueError("Code 128 B takes printable ASCII only")
+    check = (104 + sum(i * v for i, v in enumerate(vals, 1))) % 103
+    return [int(w) for v in (104, *vals, check) for w in _C128[v]] + [2, 3, 3, 1, 1, 1, 2]
+
+
 @dataclass
 class Receipt:
     tokens: int
@@ -47,7 +66,7 @@ class Receipt:
         if not tokens:
             raise ValueError("record has neither prompt_tokens nor L")
         when = rec.get("when")
-        sha = rec.get("out_sha1") or hashlib.sha1(json.dumps(rec, sort_keys=True, default=str).encode()).hexdigest()
+        sha = hashlib.sha1(json.dumps(rec, sort_keys=True, default=str).encode()).hexdigest()   # receipt No.: the record's hash
         try:
             from . import __version__ as ver
         except ImportError:
@@ -81,6 +100,9 @@ class Receipt:
             out.append(("System RAM, pinned", gib(self.host_pinned_MiB)))
         return out
 
+    def barcode_text(self) -> str:
+        return f"HgRT {self.run_id} $0.00" if self.run_id else "HgRT $0.00"
+
     def stamp(self) -> str:
         parts = [self.when.strftime("%Y-%m-%d  %H:%M") if self.when else None, f"No. {self.run_id}" if self.run_id else None]
         return "  ·  ".join(p for p in parts if p)
@@ -108,7 +130,7 @@ class Receipt:
         L += [D + rule + R, row("CONTEXT", f"{self.tokens:,} tok", B)]
         L += [row(k, v) for k, v in self.lines()]
         L += [D + rule + R, row("Tokens sent to the cloud", "0"), row("Cloud fees", "0.00"), "",
-              row("TOTAL CLOUD BILL", "$0.00", B + G), D + rule2 + R, mid("THANK YOU, COME AGAIN", D), ""]
+              row("TOTAL CLOUD BILL", "$0.00", B + G), D + rule2 + R, mid("THANK YOU FOR KEEPING", D), mid("YOUR TOKENS AT HOME", D), ""]
         return "\n".join(L)
 
     # ---- svg -----------------------------------------------------------------------------------------------
@@ -182,17 +204,17 @@ class Receipt:
         rule(y, "none")
         rule(y + 4, "none")
         y += 30
-        bits = bin(int(hashlib.sha1((self.run_id or "hgrt").encode()).hexdigest(), 16))[2:]
-        x, i, bars = float(P + 30), 0, []
-        while x < W - P - 30:                           # decorative barcode, stable per run
-            w = 1 + int(bits[i % len(bits)]) + int(bits[(i + 7) % len(bits)])
+        mods = code128(self.barcode_text())               # real Code 128; quiet zone >= 10 modules each side
+        mw = 4 / 3 if (sum(mods) + 20) * 4 / 3 <= W - 2 * P else (W - 2 * P) / (sum(mods) + 20)   # 4 px a module at 3x
+        x = round((W / 2 - sum(mods) * mw / 2) * 3) / 3      # start on a whole pixel at 3x
+        for i, m in enumerate(mods):
             if i % 2 == 0:
-                bars.append(f'<rect x="{x:.1f}" y="{y}" width="{w}" height="42" fill="{ink}"/>')
-            x += w + 1
-            i += 1
-        body += bars
-        y += 62
-        t(W / 2, y, "THANK YOU, COME AGAIN", 11, "middle", fill=soft, ls=2)
+                body.append(f'<rect x="{x:.3f}" y="{y}" width="{m * mw:.3f}" height="46" fill="{ink}" shape-rendering="crispEdges"/>')
+            x += m * mw
+        y += 72
+        t(W / 2, y, "THANK YOU FOR KEEPING", 11, "middle", fill=soft, ls=2)
+        y += 17
+        t(W / 2, y, "YOUR TOKENS AT HOME", 11, "middle", fill=soft, ls=2)
         y += 34
         H = y
 
