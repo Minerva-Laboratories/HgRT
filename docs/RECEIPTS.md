@@ -19,8 +19,23 @@ A field the record doesn't have is left off the receipt. Nothing is estimated.
 - **Barcode:** a real Code 128 (set B) that reads `HgRT <No.> $0.00`. It was checked against python-barcode and decoded with zxing-cpp from the PNG at 2x and 3x scale. At 1x (1.33 px a module) it is too fine to scan, so PNGs default to 3x.
 - **PNG export:** uses cairosvg if it is installed, otherwise a local Chrome or Chromium. SVG needs neither.
 
+## Your own runs
+
+To keep local run records, set `HGRT_RECORD=1` (or set `engine.record = True`). Each `PackedMercuriusEngine.generate` call then appends one line to `$HGRT_RUNLOG`, which defaults to `$XDG_DATA_HOME/hgrt/runs.jsonl` and otherwise to `~/.local/share/hgrt/runs.jsonl`.
+
+`python -m hgrt receipt` with no file prints the last one.
+
+What a record holds:
+- prompt and output token counts;
+- prefill seconds and decode ms/token;
+- GPU memory: prefill peak, decode peak and total;
+- pinned host memory of the attention caches;
+- the read, the model name, the GPU name and a timestamp.
+
+It never holds the prompt, the output, or a hash of either. Recording is off by default, and when it's off `generate` behaves exactly as before.
+
 ## Planned: HgRT Wrapped (end of year)
 
 A native year-in-review built from the same records: total tokens read locally, the longest context, hours of decode, the most-used model and GPU, and the year's total cloud bill ($0.00).
 
-To make this possible, runs would append their records to a local file under the user's data directory, opt-in. Nothing is ever uploaded; Wrapped reads only that file. Target: December 2027.
+It would read only the local run log above, which is opt-in. Nothing is ever uploaded. Target: December 2027.
