@@ -38,7 +38,7 @@ test = ["pytest"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-hgrt = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h"]
+hgrt = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "assets/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

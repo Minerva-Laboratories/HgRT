@@ -3,7 +3,8 @@
   generate   --prompt TEXT [--model Qwen/Qwen3.5-9B] [--plan g512] [--decode stack10] [--max-new 64]
   fit-maps   --model ... --cuts 16 24                        (DepthSkip maps for generation, cached in HGRT_MAPS_DIR)
   decide-fit --ckpt runs/<run>/model.pt --out maps.pt [--cut 24] [--calib states.jsonl]
-  decide     --ckpt runs/<run>/model.pt [--maps maps.pt] [--host 127.0.0.1] [--port 8000]"""
+  decide     --ckpt runs/<run>/model.pt [--maps maps.pt] [--host 127.0.0.1] [--port 8000]
+  receipt    RECORDS.jsonl [--index N] [--model NAME] [--svg out.svg] [--png out.png]   (a run, printed as a receipt)"""
 import argparse
 
 
@@ -29,6 +30,13 @@ def main():
     d.add_argument("--maps", default=None)
     d.add_argument("--host", default="127.0.0.1")
     d.add_argument("--port", type=int, default=8000)
+    r = sub.add_parser("receipt")
+    r.add_argument("records", help="JSONL run records (one per line); the last one by default")
+    r.add_argument("--index", type=int, default=None)
+    r.add_argument("--model", default=None, help="model name, when the record has none")
+    r.add_argument("--gpu-total-mib", type=float, default=None, help="GPU memory size, for the memory bar")
+    r.add_argument("--svg", default=None)
+    r.add_argument("--png", default=None)
     a = ap.parse_args()
     if a.cmd == "generate":
         from .pipeline import Pipeline
@@ -42,6 +50,9 @@ def main():
     elif a.cmd == "decide-fit":
         from .decide import fit_decider_maps
         print(fit_decider_maps(a.ckpt, a.out, a.cut, a.calib))
+    elif a.cmd == "receipt":
+        from .receipt import main as receipt
+        receipt(a)
     else:
         from .decide import serve
         serve(a.ckpt, a.maps, a.host, a.port)
