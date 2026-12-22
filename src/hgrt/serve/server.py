@@ -33,7 +33,8 @@ PRESETS = {True: dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence
 
 
 class Backend:
-    def __init__(self, model, tmax, name):
+    def __init__(self, model, tmax, name, slots=2):
+        self.slots = slots
         from transformers import AutoTokenizer
         from ..mercurius_packed import PackedMercuriusEngine
         self.name = name
@@ -145,6 +146,10 @@ def make_handler(be):
         def do_GET(self):
             if self.path.rstrip("/") in ("/health", ""):
                 return self._json(200, {"status": "ok"})
+            if self.path.startswith("/props"):
+                # requests are served one at a time on one cache; id_slot is accepted and ignored, so clients that
+                # use several slots (an agent and its side queries) work, at the price of re-prefill when they alternate
+                return self._json(200, {"total_slots": be.slots, "n_ctx": be.engine.Tmax, "model_path": be.name})
             if self.path.startswith("/v1/models"):
                 return self._json(200, {"object": "list", "data": [{"id": be.name, "object": "model", "owned_by": "hgrt",
                                                                      "meta": {"n_ctx": be.engine.Tmax}}]})
@@ -254,8 +259,9 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--tmax", type=int, default=65536)
+    ap.add_argument("--slots", type=int, default=2, help="slots reported by /props (requests share one cache)")
     a = ap.parse_args(argv)
-    be = Backend(a.model, a.tmax, a.name)
+    be = Backend(a.model, a.tmax, a.name, a.slots)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
     print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (Tmax {be.engine.Tmax})", file=sys.stderr, flush=True)
     srv.serve_forever()
