@@ -1,42 +1,73 @@
-"""One conversation on the Mercurius-0.5 engine (PackedMercuriusEngine, exact KV cache): incremental prefill with prefix
-reuse, rollback to a saved state, and sampled decoding.
+"""One conversation on the Mercurius-0.5 engine (PackedMercuriusEngine): incremental prefill with prefix reuse,
+rollback to a saved state, and sampled decoding. Two caches:
+
+- kv="exact": the exact MLA cache (VRAM grows with the context; ~64K on a 6 GB GPU).
+- kv="foveakv" (the checkpoint's own, the design point; 256K on a 6 GB GPU): the FoveaKV designed read with the
+  compressed prefill. A prompt is prefilled in chunks; every chunk retires the complete blocks before it by decode's
+  rule and reads them through the decode read, and its own rows and the block-retired tail exactly from the ring (as
+  the one-shot prefill). A continuation starts its first chunk at the cache end instead of at a multiple of PF_CHUNK
+  (as llama.cpp continues a cached prompt); every chunk's length is capped so the ring never overwrites a token that is
+  not yet encoded or that the chunk still reads exactly.
 
 An agent sends the whole conversation every turn. The rendered prompt of turn n + 1 usually starts with the tokens of
 turn n (prompt + reply); the session keeps the tokens its cache holds and feeds only the new suffix. Where the new prompt
-departs from the cache (the template re-renders a reply differently from how it was sampled, or a client edits the
-history), the session goes back to the latest saved state at or before the first differing token and prefills from there.
+departs from the cache, the session goes back to the latest saved state at or before the first differing token.
 
-The MLA cache is positional (a rollback only moves the position), but the GDN-2 layers are recurrent, so a rollback needs
-their state at that position: the session saves it at every prompt boundary (the end of each prefill), which is where
-the next turn's prompt can depart from the cache.
+The MLA cache / FoveaKV codes are positional (a rollback only moves the position; later rows are rewritten before they
+are read), but the GDN-2 layers are recurrent, and with FoveaKV the exact ring and the encoder's progress also hold
+recent tokens: a state holds those, on the host (states cost no VRAM). States are saved at every prompt end and every
+`every` tokens inside long prefills.
 """
 import torch
 
-from ..mercurius_packed import DEV, PackedMercuriusEngine
+from ..mercurius_packed import DEV, PF_CHUNK, PackedMercuriusEngine
 
 
 class Session:
-    def __init__(self, engine: PackedMercuriusEngine, chunk=1024, keep_states=8):
-        if engine.kv != "exact":
-            raise ValueError("Session needs kv='exact' (incremental prefill over the exact cache)")
-        self.e, self.chunk, self.keep_states = engine, chunk, keep_states
-        self.tokens = []                  # the tokens whose K/V and recurrent state the engine holds, in order
-        self.states = {}                  # position -> GDN-2 state at that position (saved at prompt boundaries)
+    def __init__(self, engine: PackedMercuriusEngine, chunk=1024, keep_states=12, every=8192):
+        self.e, self.chunk, self.keep_states, self.every = engine, chunk, keep_states, every
+        self.fovea = engine.kv == "foveakv"
+        if self.fovea and engine.fovea_prefill != "compressed":
+            raise ValueError("Session with kv='foveakv' needs fovea_prefill='compressed'")
+        if self.fovea and engine.glance is not None:
+            raise ValueError("Session with kv='foveakv': the Glance read is not supported yet")
+        if engine.mtp is not None:
+            raise ValueError("Session: build the engine with mtp=False")
+        self.tokens = []                  # the tokens whose cache / recurrent state the engine holds, in order
+        self.states = {}                  # position -> saved state at that position
         self.e.reset()
-        self.states[0] = self.e._snapshot()
+        self.f_enc = 0                    # FoveaKV: tokens [0, f_enc) are encoded (codes valid)
+        self.states[0] = self._snap()
         self.stats = {"prefilled": 0, "reused": 0, "rollbacks": 0}
 
     # ------------------------------------------------------------------------------------------------ state
+    def _snap(self):
+        e = self.e
+        s = {"gdn": [(d["conv"].to("cpu"), d["S"].to("cpu")) for d in e.layers if d["kind"] == "gdn2"]}
+        if self.fovea:
+            s["ring"] = [(d["f_ring_c"].to("cpu"), d["f_ring_r"].to("cpu")) for d in e.layers if d["kind"] == "mla"]
+            s["f_enc"] = self.f_enc
+        return s
+
     def _save(self):
         p = len(self.tokens)
-        self.states[p] = self.e._snapshot()
+        if p in self.states:
+            return
+        self.states[p] = self._snap()
         while len(self.states) > self.keep_states:       # keep position 0 and the most recent ones
             del self.states[min(k for k in self.states if k > 0)]
 
     def _rollback(self, p):
         """go back to position p (a key of self.states)."""
-        self.e._restore(self.states[p])
-        self.e.pos.fill_(p)
+        e, s = self.e, self.states[p]
+        for d, (c, S) in zip([d for d in e.layers if d["kind"] == "gdn2"], s["gdn"]):
+            d["conv"].copy_(c); d["S"].copy_(S)
+        if self.fovea:
+            for d, (c, r) in zip([d for d in e.layers if d["kind"] == "mla"], s["ring"]):
+                d["f_ring_c"].copy_(c); d["f_ring_r"].copy_(r)
+            self.f_enc = s["f_enc"]
+            e.fovea_on = p > 0
+        e.pos.fill_(p)
         self.tokens = self.tokens[:p]
         for k in [k for k in self.states if k > p]:
             del self.states[k]
@@ -45,23 +76,51 @@ class Session:
     # ------------------------------------------------------------------------------------------------ prompt
     @torch.no_grad()
     def _extend(self, toks):
-        """prefill toks at positions len(self.tokens) ... (exact cache, chunks of self.chunk) -> logits of the last."""
+        """prefill toks at positions len(self.tokens) ... -> logits of the last (in e.logits[0])."""
         e, n, p0 = self.e, len(toks), len(self.tokens)
         if p0 + n > e.Tmax:
             raise ValueError(f"context of {p0 + n} tokens is longer than the engine's Tmax = {e.Tmax}")
-        e.f_pfmode = "exact"
-        e._pf_alloc(min(self.chunk, n))
-        pf = e.pf
         ids = torch.tensor(toks, device=DEV)
-        for c0 in range(0, n, self.chunk):
-            M = min(self.chunk, n - c0)
-            pf["toks"][:M].copy_(ids[c0:c0 + M])
-            torch.arange(p0 + c0, p0 + c0 + M, device=DEV, out=pf["pos"][:M])
+        if self.fovea:
+            blk = e.kvc["block"]
+            RW = next(d for d in e.layers if d["kind"] == "mla")["f_ring_c"].shape[0]
+            e.f_pfmode, e.f_enc = "compressed", self.f_enc
+            e._pf_alloc(min(PF_CHUNK, n))
+        else:
+            e.f_pfmode = "exact"
+            e._pf_alloc(min(self.chunk, n))
+        pf = e.pf
+        i = 0
+        while i < n:
+            c0 = p0 + i
+            if self.fovea:
+                nc = max(0, (c0 - blk) // blk * blk)
+                M = min(PF_CHUNK, RW - (c0 - nc), n - i)
+                e.fovea_on = False                       # prompt rows: the compressed prefill's read
+            else:
+                M = min(self.chunk, n - i)
+            pf["toks"][:M].copy_(ids[i:i + M])
+            torch.arange(c0, c0 + M, device=DEV, out=pf["pos"][:M])
+            if self.fovea:
+                pf["c0"], pf["enc"] = c0, e._pf_fovea_retire_range(c0)
             e._pf_rows(M)
+            i += M
+            self.tokens.extend(toks[i - M:i])
+            if self.fovea:
+                self.f_enc = e.f_enc
+            if i < n and self.every and (c0 + M) // self.every > c0 // self.every:
+                e.pos.fill_(c0 + M)                      # a state inside a long prefill (cheap later rollbacks)
+                if self.fovea:
+                    e._pf_fovea_boundary(c0 + M)
+                    self.f_enc = e.f_enc
+                self._save()
         e.hn[0].copy_(pf["hn"][M - 1])
         e.head(e.hn, 1, e.logits)
         e.pos.fill_(p0 + n)
-        self.tokens.extend(toks)
+        if self.fovea:                                   # as calibrate_fovea after a compressed prefill
+            e._pf_fovea_boundary(p0 + n)
+            self.f_enc = e.f_enc
+            e.fovea_on = True
         self.stats["prefilled"] += n
 
     @torch.no_grad()
@@ -93,7 +152,13 @@ class Session:
             raise ValueError("context full")
         lg = self.e.step(token)
         self.tokens.append(token)
+        if self.fovea:                     # decode row p encodes token p - window itself
+            self.f_enc = max(self.f_enc, len(self.tokens) - self.e.kvc["window"])
         return lg
+
+    @property
+    def room(self):
+        return self.e.Tmax - len(self.tokens)
 
 
 def sample(logits, temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, seen=None,

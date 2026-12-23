@@ -1,8 +1,9 @@
 """OpenAI-compatible chat server for Mercurius-0.5 on HgRT (one engine, one conversation at a time).
 
-    python -m hgrt serve --model /path/to/Mercurius-0.5-4B-Preview --port 8090 [--tmax 65536]
+    python -m hgrt.serve.server --model /path/to/Mercurius-0.5-4B-Preview --port 8090 [--kv foveakv --tmax 262144]
 
-Endpoints: POST /v1/chat/completions (stream or not), GET /v1/models, GET /health, POST /tokenize, POST /apply-template.
+Endpoints: POST /v1/chat/completions (stream or not), POST /completion (llama.cpp raw form), GET /v1/models, GET /props,
+GET /health, POST /tokenize, /detokenize, /apply-template. A prompt with no room left gets 400 exceed_context_size_error.
 
 - Prompt: the checkpoint's own chat template (the official Qwen3.5 one) through transformers; tool-call arguments sent
   as JSON strings are parsed to objects first, as llama.cpp does, so the template renders their parameters.
@@ -32,14 +33,18 @@ PRESETS = {True: dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence
            False: dict(temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5)}
 
 
+class ContextFull(ValueError):
+    pass
+
+
 class Backend:
-    def __init__(self, model, tmax, name, slots=2):
+    def __init__(self, model, tmax, name, slots=2, kv="foveakv"):
         self.slots = slots
         from transformers import AutoTokenizer
         from ..mercurius_packed import PackedMercuriusEngine
         self.name = name
         self.tok = AutoTokenizer.from_pretrained(model)
-        self.engine = PackedMercuriusEngine(model, Tmax=tmax, kv="exact", mtp=False)
+        self.engine = PackedMercuriusEngine(model, Tmax=tmax, kv=kv, mtp=False)
         self.engine.capture(ks=(0,))
         self.session = Session(self.engine)
         self.lock = threading.Lock()
@@ -63,20 +68,21 @@ class Backend:
                                             tokenize=False, **kw)
         return text, thinking
 
-    def generate(self, body, on_text=None):
-        text, thinking = self.render(body)
-        ids = self.tok(text, add_special_tokens=False).input_ids
+    def sampling(self, body, thinking):
         p = dict(PRESETS[bool(thinking)])
         for k in p:
             if body.get(k) is not None:
                 p[k] = float(body[k]) if k != "top_k" else int(body[k])
-        max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 32768)
+        return p
+
+    def run(self, ids, p, max_new, seed=None, on_text=None, banned=()):
+        """feed the prompt ids, sample up to max_new tokens -> (tokens, finish "stop" | "length", info)."""
         max_new = min(max_new, self.engine.Tmax - len(ids) - 1)
         if max_new <= 0:
-            raise ValueError(f"prompt of {len(ids)} tokens leaves no room in a {self.engine.Tmax}-token context")
-        seed = body.get("seed")
+            raise ContextFull(f"the prompt has {len(ids)} tokens: no room left in the {self.engine.Tmax}-token context")
         gen = torch.Generator(device="cuda")
         gen.manual_seed(int(seed) if seed is not None else int(time.time_ns() % (1 << 62)))
+        ban = torch.tensor(sorted(set(banned)), dtype=torch.long, device="cuda") if banned else None
         t0 = time.time()
         with self.lock:
             st0 = dict(self.session.stats)
@@ -86,6 +92,9 @@ class Backend:
             seen = torch.zeros(0, dtype=torch.long, device="cuda")
             p_off = r_off = 0                          # incremental detokenization (prefix / read offsets)
             while len(out) < max_new:
+                if ban is not None and not out:        # llama.cpp logit_bias false: banned at the first position
+                    logits = logits.clone()
+                    logits[ban] = float("-inf")
                 t = sample(logits, seen=seen if p["presence_penalty"] else None, generator=gen,
                            temperature=p["temperature"], top_p=p["top_p"], top_k=p["top_k"], min_p=p["min_p"],
                            presence_penalty=p["presence_penalty"])
@@ -95,26 +104,46 @@ class Backend:
                 out.append(t)
                 if p["presence_penalty"] and not (seen == t).any():
                     seen = torch.cat([seen, torch.tensor([t], device="cuda")])
-                if on_text is not None:
+                logits = self.session.step(t)
+                if on_text is not None:                # a client that hangs up stops the generation (BrokenPipe)
                     prev = self.tok.decode(out[p_off:r_off])
                     new = self.tok.decode(out[p_off:])
                     if len(new) > len(prev) and not new.endswith("\ufffd"):
                         on_text(new[len(prev):])
                         p_off, r_off = r_off, len(out)
-                logits = self.session.step(t)
             t2 = time.time()
             st = {k: self.session.stats[k] - st0[k] for k in st0}
-        reply = self.tok.decode(out)
-        r = parse_reply(reply, body.get("tools"), thinking=bool(thinking))
+        info = {"prompt_tokens": len(ids), "completion_tokens": len(out), "prefill_s": round(t1 - t0, 3),
+                "decode_s": round(t2 - t1, 3), "decode_tok_s": round(len(out) / max(t2 - t1, 1e-9), 1),
+                "reused_tokens": st["reused"], "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"],
+                "context": len(self.session.tokens), "sampling": p}
+        return out, finish, info
+
+    def generate(self, body, on_text=None):
+        text, thinking = self.render(body)
+        ids = self.tok(text, add_special_tokens=False).input_ids
+        p = self.sampling(body, thinking)
+        max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 32768)
+        out, finish, info = self.run(ids, p, max_new, body.get("seed"), on_text)
+        r = parse_reply(self.tok.decode(out), body.get("tools"), thinking=bool(thinking))
         if r["tool_calls"] and finish == "stop":
             finish = "tool_calls"
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(out), "total_tokens": len(ids) + len(out)}
-        info = {"prefill_s": round(t1 - t0, 3), "decode_s": round(t2 - t1, 3),
-                "decode_tok_s": round(len(out) / max(t2 - t1, 1e-9), 1), "reused_tokens": st["reused"],
-                "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"], "issues": r["issues"],
-                "sampling": p}
-        print(json.dumps({"t": time.strftime("%H:%M:%S"), **usage, **info, "finish": finish}), file=sys.stderr, flush=True)
+        info["issues"] = r["issues"]
+        print(json.dumps({"t": time.strftime("%H:%M:%S"), "ep": "chat", **info, "finish": finish}), file=sys.stderr,
+              flush=True)
         return r, finish, usage, info
+
+    def complete(self, body, on_text=None):
+        """llama.cpp /completion: a raw prompt string (special tokens parsed), n_predict, logit_bias [[id, false]]."""
+        ids = self.tok(body.get("prompt", ""), add_special_tokens=False).input_ids
+        p = self.sampling(body, True)
+        n = int(body.get("n_predict", -1))
+        banned = [int(b[0]) for b in body.get("logit_bias") or [] if isinstance(b, list) and len(b) == 2 and b[1] is False]
+        out, finish, info = self.run(ids, p, 32768 if n < 0 else n, body.get("seed"), on_text, banned)
+        print(json.dumps({"t": time.strftime("%H:%M:%S"), "ep": "completion", **info, "finish": finish}),
+              file=sys.stderr, flush=True)
+        return self.tok.decode(out), finish, len(ids), len(out)
 
 
 def _msg(r):
@@ -163,12 +192,23 @@ def make_handler(be):
             try:
                 if self.path == "/tokenize":
                     ids = be.tok(body.get("content", ""), add_special_tokens=False).input_ids
+                    if body.get("with_pieces"):
+                        return self._json(200, {"tokens": [{"id": i, "piece": be.tok.decode([i])} for i in ids]})
                     return self._json(200, {"tokens": ids})
+                if self.path == "/detokenize":
+                    return self._json(200, {"content": be.tok.decode(body.get("tokens") or [])})
+                if self.path == "/completion":
+                    return self._completion(body)
                 if self.path == "/apply-template":
                     return self._json(200, {"prompt": be.render(body)[0]})
                 if self.path.startswith("/v1/chat/completions"):
                     return self._chat(body)
                 return self._json(404, {"error": "not found"})
+            except ContextFull as ex:                     # the client must stop or shorten, not retry
+                try:
+                    return self._json(400, {"error": {"message": str(ex), "type": "exceed_context_size_error"}})
+                except Exception:
+                    return None
             except Exception as ex:                       # report, keep serving
                 import traceback
                 traceback.print_exc()
@@ -176,6 +216,28 @@ def make_handler(be):
                     return self._json(500, {"error": {"message": f"{type(ex).__name__}: {ex}"}})
                 except Exception:
                     return None
+
+        def _completion(self, body):
+            if not body.get("stream"):
+                text, finish, n_in, n_out = be.complete(body)
+                return self._json(200, {"content": text, "stop": True, "stop_type": "eos" if finish == "stop" else "limit",
+                                        "tokens_evaluated": n_in, "tokens_predicted": n_out})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def send(obj):
+                self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+                self.wfile.flush()
+            try:
+                text, finish, n_in, n_out = be.complete(body, lambda d: send({"content": d, "stop": False}))
+            except ContextFull as ex:
+                send({"error": {"message": str(ex), "type": "exceed_context_size_error"}})
+                return
+            send({"content": "", "stop": True, "stop_type": "eos" if finish == "stop" else "limit",
+                  "tokens_evaluated": n_in, "tokens_predicted": n_out})
 
         def _chat(self, body):
             cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -258,12 +320,14 @@ def main(argv=None):
     ap.add_argument("--name", default="mercurius-0.5-4b")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
-    ap.add_argument("--tmax", type=int, default=65536)
+    ap.add_argument("--tmax", type=int, default=262144)
+    ap.add_argument("--kv", choices=["foveakv", "exact"], default="foveakv",
+                    help="foveakv (default; the checkpoint's cache, the designed read, 256K on 6 GB) or exact (~64K)")
     ap.add_argument("--slots", type=int, default=2, help="slots reported by /props (requests share one cache)")
     a = ap.parse_args(argv)
-    be = Backend(a.model, a.tmax, a.name, a.slots)
+    be = Backend(a.model, a.tmax, a.name, a.slots, a.kv)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
-    print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (Tmax {be.engine.Tmax})", file=sys.stderr, flush=True)
+    print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (kv {a.kv}, Tmax {be.engine.Tmax})", file=sys.stderr, flush=True)
     srv.serve_forever()
 
 
