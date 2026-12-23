@@ -165,6 +165,9 @@ def _msg(r):
     return m
 
 
+KEEPALIVE_S = 10.0                      # seconds without stream output before a keep-alive chunk
+
+
 def make_handler(be):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -261,9 +264,27 @@ def make_handler(be):
             self.send_header("Connection", "close")
             self.end_headers()
 
+            lock, last = threading.Lock(), [time.time()]
+
             def send(obj):
-                self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
-                self.wfile.flush()
+                with lock:
+                    self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+                    self.wfile.flush()
+                    last[0] = time.time()
+
+            # keep-alive: a chunk with an empty delta after KEEPALIVE_S without output (prefill of a long prompt, or a
+            # tool call being generated, which is held back until it is parsed): clients with a stream-idle timeout
+            # (Qwen Code: 240 s) otherwise abort a request that is still running
+            done = threading.Event()
+
+            def keepalive():
+                while not done.wait(KEEPALIVE_S):
+                    if time.time() - last[0] >= KEEPALIVE_S:
+                        try:
+                            send({**base, "choices": [{"index": 0, "delta": {}}]})
+                        except OSError:
+                            return
+            threading.Thread(target=keepalive, daemon=True).start()
             thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking", True)
             st = {"text": "", "sent_r": 0, "sent_c": 0, "in_calls": False}
 
@@ -307,9 +328,11 @@ def make_handler(be):
             try:
                 r, finish, usage, info = be.generate(body, on_text)
             except Exception as ex:
+                done.set()
                 send({"error": {"message": f"{type(ex).__name__}: {ex}"}})
                 self.wfile.write(b"data: [DONE]\n\n")
                 return
+            done.set()
             m = _msg(r)
             if m.get("tool_calls"):
                 send({**base, "choices": [{"index": 0, "delta": {"tool_calls": [
