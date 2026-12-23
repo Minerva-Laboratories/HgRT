@@ -38,14 +38,17 @@ class ContextFull(ValueError):
 
 
 class Backend:
-    def __init__(self, model, tmax, name, slots=2, kv="foveakv"):
+    def __init__(self, model, tmax, name, slots=2, kv="foveakv", glance=False, mtp=3, log=None, prefill="dense4"):
+        self.log = log
         self.slots = slots
         from transformers import AutoTokenizer
         from ..mercurius_packed import PackedMercuriusEngine
         self.name = name
         self.tok = AutoTokenizer.from_pretrained(model)
-        self.engine = PackedMercuriusEngine(model, Tmax=tmax, kv=kv, mtp=False)
-        self.engine.capture(ks=(0,))
+        self.k = mtp
+        self.engine = PackedMercuriusEngine(model, Tmax=tmax, kv=kv, mtp=mtp > 0, glance=True if glance else None,
+                                            fovea_prefill=prefill if kv == "foveakv" else None)
+        self.engine.capture(ks=tuple(range(mtp + 1)))
         self.session = Session(self.engine)
         self.lock = threading.Lock()
         self.stop_ids = {i for i in (self.tok.convert_tokens_to_ids("<|im_end|>"),
@@ -68,6 +71,17 @@ class Backend:
                                             tokenize=False, **kw)
         return text, thinking
 
+    def log_reply(self, ep, raw, finish, parsed):
+        """every reply as generated (raw text, before parsing) to --log (JSON lines), for diagnosis."""
+        if self.log is None:
+            return
+        rec = {"t": time.time(), "ep": ep, "finish": finish, "context": len(self.session.tokens), "raw": raw}
+        if parsed is not None:
+            rec["calls"] = [c["name"] + ":" + ",".join(c["arguments"]) for c in parsed["tool_calls"]]
+            rec["issues"] = parsed["issues"]
+        with open(self.log, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
     def sampling(self, body, thinking):
         p = dict(PRESETS[bool(thinking)])
         for k in p:
@@ -88,35 +102,25 @@ class Backend:
             st0 = dict(self.session.stats)
             logits = self.session.feed(ids)
             t1 = time.time()
-            out, finish = [], "length"
-            seen = torch.zeros(0, dtype=torch.long, device="cuda")
-            p_off = r_off = 0                          # incremental detokenization (prefix / read offsets)
-            while len(out) < max_new:
-                if ban is not None and not out:        # llama.cpp logit_bias false: banned at the first position
-                    logits = logits.clone()
-                    logits[ban] = float("-inf")
-                t = sample(logits, seen=seen if p["presence_penalty"] else None, generator=gen,
-                           temperature=p["temperature"], top_p=p["top_p"], top_k=p["top_k"], min_p=p["min_p"],
-                           presence_penalty=p["presence_penalty"])
-                if t in self.stop_ids:
-                    finish = "stop"
-                    break
-                out.append(t)
-                if p["presence_penalty"] and not (seen == t).any():
-                    seen = torch.cat([seen, torch.tensor([t], device="cuda")])
-                logits = self.session.step(t)
+            toks, off = [], [0, 0]                     # incremental detokenization (prefix / read offsets)
+
+            def on_token(t):
+                toks.append(t)
                 if on_text is not None:                # a client that hangs up stops the generation (BrokenPipe)
-                    prev = self.tok.decode(out[p_off:r_off])
-                    new = self.tok.decode(out[p_off:])
+                    prev = self.tok.decode(toks[off[0]:off[1]])
+                    new = self.tok.decode(toks[off[0]:])
                     if len(new) > len(prev) and not new.endswith("\ufffd"):
                         on_text(new[len(prev):])
-                        p_off, r_off = r_off, len(out)
+                        off[0], off[1] = off[1], len(toks)
+            out, finish, spec = self.session.decode(logits, p, max_new, self.stop_ids, generator=gen, banned=ban,
+                                                    k=self.k, on_token=on_token)
             t2 = time.time()
             st = {k: self.session.stats[k] - st0[k] for k in st0}
         info = {"prompt_tokens": len(ids), "completion_tokens": len(out), "prefill_s": round(t1 - t0, 3),
                 "decode_s": round(t2 - t1, 3), "decode_tok_s": round(len(out) / max(t2 - t1, 1e-9), 1),
                 "reused_tokens": st["reused"], "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"],
-                "context": len(self.session.tokens), "sampling": p}
+                "context": len(self.session.tokens), "sampling": p,
+                **({"spec": spec} if spec else {})}
         return out, finish, info
 
     def generate(self, body, on_text=None):
@@ -125,7 +129,9 @@ class Backend:
         p = self.sampling(body, thinking)
         max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 32768)
         out, finish, info = self.run(ids, p, max_new, body.get("seed"), on_text)
-        r = parse_reply(self.tok.decode(out), body.get("tools"), thinking=bool(thinking))
+        raw = self.tok.decode(out)
+        r = parse_reply(raw, body.get("tools"), thinking=bool(thinking))
+        self.log_reply("chat", raw, finish, r)
         if r["tool_calls"] and finish == "stop":
             finish = "tool_calls"
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(out), "total_tokens": len(ids) + len(out)}
@@ -143,7 +149,9 @@ class Backend:
         out, finish, info = self.run(ids, p, 32768 if n < 0 else n, body.get("seed"), on_text, banned)
         print(json.dumps({"t": time.strftime("%H:%M:%S"), "ep": "completion", **info, "finish": finish}),
               file=sys.stderr, flush=True)
-        return self.tok.decode(out), finish, len(ids), len(out)
+        text = self.tok.decode(out)
+        self.log_reply("completion", text, finish, None)
+        return text, finish, len(ids), len(out)
 
 
 def _msg(r):
@@ -323,11 +331,16 @@ def main(argv=None):
     ap.add_argument("--tmax", type=int, default=262144)
     ap.add_argument("--kv", choices=["foveakv", "exact"], default="foveakv",
                     help="foveakv (default; the checkpoint's cache, the designed read, 256K on 6 GB) or exact (~64K)")
+    ap.add_argument("--glance", action="store_true", help="kv foveakv: + Glance in compute mode (the 2+2+2 read)")
+    ap.add_argument("--mtp", type=int, default=3, help="MTP drafts per block (speculative, lossless for sampling); 0 = off")
+    ap.add_argument("--prefill", choices=["dense4", "compressed"], default="dense4",
+                    help="kv foveakv: dense4 (default; f16 flash attention over every coded token at 4 bits) or compressed")
+    ap.add_argument("--log", default=None, help="append every raw reply (JSON lines) to this file")
     ap.add_argument("--slots", type=int, default=2, help="slots reported by /props (requests share one cache)")
     a = ap.parse_args(argv)
-    be = Backend(a.model, a.tmax, a.name, a.slots, a.kv)
+    be = Backend(a.model, a.tmax, a.name, a.slots, a.kv, a.glance, a.mtp, a.log, a.prefill)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
-    print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (kv {a.kv}, Tmax {be.engine.Tmax})", file=sys.stderr, flush=True)
+    print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (kv {a.kv}{'+glance' if a.glance else ''}, Tmax {be.engine.Tmax}, MTP k {a.mtp})", file=sys.stderr, flush=True)
     srv.serve_forever()
 
 

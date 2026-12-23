@@ -5,7 +5,7 @@
         the rest (must equal A), C session fed to an unaligned point, decoded 20 tokens of the prompt one by one, then
         the rest (a continuation from an unaligned position: close to A), D rollback: depart inside, come back (== C path
         state at the save point); each against the exact reference (top-1 of the 32 greedy tokens, logit error).
-    HGRT_MERCURIUS05=... python tests/test_serve_fovea.py exact|fovea N OUT.pt
+    HGRT_MERCURIUS05=... python tests/test_serve_fovea.py exact|fovea|glance N OUT.pt  (glance: FoveaKV + Glance compute)
 """
 import json, os, sys, time
 import torch
@@ -41,7 +41,9 @@ if mode == "exact":
     t = time.time(); lg = s.feed(ids).clone(); res["t_prefill"] = time.time() - t
     res["logits"] = lg.cpu(); res["greedy"] = greedy(lg, s.step)
 else:
-    e = PackedMercuriusEngine(CK, Tmax=262144, kv="foveakv", mtp=False); e.capture(ks=(0,))
+    e = PackedMercuriusEngine(CK, Tmax=262144, kv="foveakv", mtp=False, glance=True if mode == "glance" else None,
+                              fovea_prefill="dense4" if mode == "dense4" else None)
+    e.capture(ks=(0,))
     torch.cuda.reset_peak_memory_stats()
     # A: one-shot
     e.reset(); t = time.time(); e.prefill(ids); e.calibrate_fovea(); res["t_prefill"] = time.time() - t
