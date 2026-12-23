@@ -22,14 +22,15 @@ text = tok.apply_chat_template(b["messages"], tools=b["tools"], tokenize=False, 
 ids = tok(text, add_special_tokens=False).input_ids[:N]
 stop = {tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")}
 K = 3
-e = PackedMercuriusEngine(CK, Tmax=262144, kv="foveakv", mtp=True, glance=True if glance else None, fovea_prefill=pf)
+e = PackedMercuriusEngine(CK, Tmax=262144, kv="foveakv", mtp=True, glance=True if glance else None, fovea_prefill=pf,
+                          mtp_kv=os.environ.get("MTP_KV", "bf16"))
 e.capture(ks=tuple(range(K + 1)))
 torch.cuda.reset_peak_memory_stats()
 s = Session(e)
 t = time.time(); s.feed(ids); tp = time.time() - t
 G = dict(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence_penalty=0.0)
 S = dict(temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0)
-res = {"N": len(ids), "prefill_s": round(tp, 1)}
+res = {"N": len(ids), "prefill_s": round(tp, 1), "mtp_kv": os.environ.get("MTP_KV", "bf16")}
 for name, par, k, n in (("greedy_k0", G, 0, 96), ("greedy_k3", G, K, 96), ("sample_k0", S, 0, 256), ("sample_k3", S, K, 256)):
     lg = s.feed(ids).clone()                         # back to the prompt end (rollback to the saved state)
     gen = torch.Generator(device="cuda"); gen.manual_seed(1)
@@ -39,6 +40,8 @@ for name, par, k, n in (("greedy_k0", G, 0, 96), ("greedy_k3", G, K, 96), ("samp
     res[name] = {"tokens": out, "n": len(out), "tok_s": round(len(out) / dt, 1), "finish": fin, **st}
 res["lossless_greedy"] = res["greedy_k3"]["tokens"] == res["greedy_k0"]["tokens"]
 res["peak_GiB"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+if e.mtp.get("fkv") is not None:                    # observed log norms vs the fixed grid's [-8, 8)
+    res["mtp_log_norm_range"] = {n: [round(float(a), 2), round(float(b), 2)] for n, (a, b) in e.mtp["fkv"].lg_seen.items()}
 for k_, v in res.items():
     print(k_, {a: b for a, b in v.items() if a != "tokens"} if isinstance(v, dict) else v)
 print("greedy text:", repr(tok.decode(res["greedy_k0"]["tokens"]))[:300])

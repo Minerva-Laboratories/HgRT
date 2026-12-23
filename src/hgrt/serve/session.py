@@ -21,7 +21,7 @@ recent tokens: a state holds those, on the host (states cost no VRAM). States ar
 """
 import torch
 
-from ..mercurius_packed import DEV, PF_CHUNK, PackedMercuriusEngine
+from ..mercurius_packed import DEV, PF_CHUNK, PackedMercuriusEngine, mtp_fovea_restore, mtp_fovea_state
 
 
 class Session:
@@ -51,6 +51,8 @@ class Session:
             s["f_enc"] = self.f_enc
         if self.mtp:
             s["hn"] = None if self.last_hn is None else self.last_hn.to("cpu")
+            if e.mtp.get("fkv") is not None:      # the MTP FoveaKV cache: lengths and its raw tail
+                s["mtp_fkv"] = mtp_fovea_state(e.mtp["fkv"])
         if self.glance:                   # pages summarised so far; the layout (g_tmap) is fixed once clustered
             s["g"] = [(int(d["g_nsum"]), bool(d.get("g_clu", False))) for d in e.layers if d["kind"] == "mla"]
         return s
@@ -92,6 +94,8 @@ class Session:
                         d["g_clu"] = False
         if self.mtp:
             self.last_hn = None if s["hn"] is None else s["hn"].to(DEV)
+            if "mtp_fkv" in s:
+                mtp_fovea_restore(e.mtp["fkv"], s["mtp_fkv"])
         e.pos.fill_(p)
         self.tokens = self.tokens[:p]
         for k in [k for k in self.states if k > p]:

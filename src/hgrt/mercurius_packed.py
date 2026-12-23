@@ -127,6 +127,102 @@ def load_packed(path):
     return cfg, spec, packed, dense
 
 
+def _mtp_fovea(G, D, Tmax, over):
+    """the MTP head's zero-shot FoveaKV cache: third_party/foveakv gpu.FoveaKV (2-bit coarse plane, 2-bit refinement of
+    the hot tokens, 128-token block means, exact tail) with the gains on the engine's fixed 10-bit log grid
+    (foveakv_mla FIXED_GAIN: code c = clamp(floor((log g + 8) * 64), 0, 1023), gain exp(-8 + (c + 0.5) / 64); nothing
+    fitted), stored as fp16 values of the grid level (the library's g16 read; delta_g16)."""
+    import math as _m
+    from .deps import foveakv_gpu
+    from .foveakv_mla import FIXED_GAIN
+    fg = foveakv_gpu()
+    if fg.D != D:
+        raise ValueError(f"mtp_kv foveakv: head dim {D} vs the library's {fg.D}")
+    o = dict(k_frac=0.1, offload=True)
+    unknown = set(over) - set(o)
+    if unknown:
+        raise ValueError(f"mtp_fovea: unknown keys {sorted(unknown)}")
+    o.update(over)
+    _, lo, spn = FIXED_GAIN
+    nlev = 1 << FIXED_GAIN[0]
+
+    class MtpFovea(fg.FoveaKV):
+        def __init__(self):
+            super().__init__(G, Tmax, DEV, k_frac=o["k_frac"], offload=o["offload"])
+            self.kg8 = self.vg8 = None
+            self.kg16 = torch.zeros(G, self.cap, dtype=torch.float16, device=DEV)
+            self.vg16 = torch.zeros_like(self.kg16)
+            self.name = "FoveaKV (MTP, fixed 10-bit gain)"
+            inf = float("inf")
+            self.lg_seen = {n: [torch.tensor(inf, device=DEV), torch.tensor(-inf, device=DEV)] for n in ("k", "v")}
+
+        def _calibrate(self, k, v):                       # the fixed grid fits nothing
+            pass
+
+        def _encode(self, a, b, kx, vx):
+            for name in ("k", "v"):
+                x = (kx if name == "k" else vx).float()
+                M = self._means(name, x, a, b)
+                mus = (M[::fg.BLK] @ self.Rt).half()
+                (self.kmu if name == "k" else self.vmu)[:, a // fg.BLK:b // fg.BLK] = mus.transpose(0, 1)
+                y = (x - M) @ self.Rt
+                g = torch.linalg.norm(y, dim=-1)
+                z = y / g.clamp_min(1e-30)[..., None] * _m.sqrt(D)
+                lg = torch.log(g.clamp_min(1e-30))
+                self.lg_seen[name][0] = torch.minimum(self.lg_seen[name][0], lg.min())   # grid-end check (no sync)
+                self.lg_seen[name][1] = torch.maximum(self.lg_seen[name][1], lg.max())
+                c = ((lg - lo) * spn).floor().clamp(0, nlev - 1)         # the grid's ends: log g < -8 or >= 8
+                (self.kg16 if name == "k" else self.vg16)[:, a:b] = torch.exp(lo + (c + 0.5) / spn).half().t()
+                cc = torch.bucketize(z, self.bnd16)
+                (self.khi if name == "k" else self.vhi)[:, a:b] = fg.pack2(cc >> 2).transpose(0, 1)
+                (self.klo if name == "k" else self.vlo)[:, a:b] = fg.pack2(cc & 3).transpose(0, 1)
+
+        def _gs_args(self, kfine, vfine, klev, vlev):
+            return dict(khi=self.khi, klo=self.klo, vhi=self.vhi, vlo=self.vlo, klev=klev, vlev=vlev, kfine=kfine,
+                        vfine=vfine, kg16=self.kg16, vg16=self.vg16, kmu=self.kmu, vmu=self.vmu, mu_block=fg.BLK)
+
+        def _delta(self, qk, idx, m1, klev_f, vlev_f):
+            tpb_d = 64
+            nbd = -(-idx.shape[1] // tpb_d)
+            _, pl, pacc = self._partials(nbd)
+            fg.ext().delta_g16(qk, self.Hkv, self.cap, idx, tpb_d, m1.view(self.Hkv, fg.G).contiguous(), pl, pacc,
+                               self.khi, self.klo, self.vhi, self.vlo, self.kg16, self.vg16, self.kmu, self.vmu,
+                               fg.BLK, self.k4, klev_f, self.v4, vlev_f)
+            return pl.view(nbd, -1).sum(0), pacc.view(nbd, -1, D).sum(0)
+
+    return MtpFovea()
+
+
+def _fkv_truncate(c, p):
+    """drop cache positions >= p (only the unencoded tail can be dropped)."""
+    if p > c.n:
+        raise ValueError(f"MTP FoveaKV cache: write at {p} past its length {c.n}")
+    if p < c.n_comp:
+        raise ValueError(f"MTP FoveaKV cache: position {p} is already encoded (n_comp {c.n_comp}); restore a state")
+    c.n = p
+
+
+def _fkv_append(c, k, v):
+    """append (M, G, D) rows in pieces that fit the raw tail (W + BLK rows), encoding ready blocks as they fill."""
+    cap = c.kraw.shape[0]
+    i, M = 0, k.shape[0]
+    while i < M:
+        t = min(M - i, cap - (c.n - c.n_comp))
+        c.append(k[i:i + t], v[i:i + t])
+        i += t
+
+
+def mtp_fovea_state(c):
+    """the MTP FoveaKV cache's mutable state (lengths and the raw tail; the codes below n_comp are positional)."""
+    return dict(n=c.n, n_comp=c.n_comp, kraw=c.kraw[:c.n - c.n_comp].to("cpu"), vraw=c.vraw[:c.n - c.n_comp].to("cpu"))
+
+
+def mtp_fovea_restore(c, s):
+    c.n, c.n_comp = s["n"], s["n_comp"]
+    t = s["n"] - s["n_comp"]
+    c.kraw[:t].copy_(s["kraw"]); c.vraw[:t].copy_(s["vraw"])
+
+
 class PackedMercuriusEngine:
     rope_scaling, rope_mscale2 = None, 1.0   # rope_scaling (set in __init__)
     f_off = False                    # fovea_offload (set in __init__; engines built without __init__ in tests keep False)
@@ -135,7 +231,7 @@ class PackedMercuriusEngine:
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
                  fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=None, mtp=True, rope_scaling=None,
-                 exact_offload=False):
+                 exact_offload=False, mtp_kv="bf16", mtp_fovea=None):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -165,6 +261,11 @@ class PackedMercuriusEngine:
         "original_max_position_embeddings": n (default: config max_position_embeddings), "beta_fast": 32, "beta_slow": 1}
         = YaRN (HF _compute_yarn_parameters over the rotary_dim frequencies; attention factor 0.1 ln s + 1 on q_rope and
         k_rope, applied as its square on q_rope: the same logits) for contexts past the trained window.
+        mtp_kv: the MTP head's KV cache (a full-attention GQA layer: K and V of Tmax x 4 x 256): "bf16" (default; 1 GiB at
+        256K) or "foveakv" (zero-shot: FoveaKV's GQA cache, third_party/foveakv gpu.FoveaKV: 2-bit coarse plane of every
+        token on the GPU, 2-bit refinement plane in pinned host memory, the hot_frac tokens refined, exact bf16 tail of
+        128..255 tokens; gains on the fixed 10-bit log grid of foveakv_mla (nothing fitted). Drafts only: the verification is unchanged, so only the acceptance can move.
+        mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True).
         exact_offload (kv="exact" only; default False): the exact latent cache ([k_rope | c] bf16 per token and MLA layer)
         in pinned host memory, for contexts whose exact cache does not fit in VRAM (256K: 2.25 GiB). The prompt is
         prefilled segment-major (each run of layers up to an MLA layer over every chunk, with that layer's cache on the
@@ -306,8 +407,14 @@ class PackedMercuriusEngine:
                  "kn": f32("mtp.layer.self_attn.k_norm.weight"),
                  "gu": lin("mtp.layer.mlp.gate_proj", "mtp.layer.mlp.up_proj"), "down": lin("mtp.layer.mlp.down_proj")}
             m["Hh"], m["G"], m["D"] = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
-            m["K"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
-            m["Vc"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
+            if mtp_kv not in ("bf16", "foveakv"):
+                raise ValueError(f"mtp_kv must be 'bf16' or 'foveakv', got {mtp_kv!r}")
+            m["fkv"] = None
+            if mtp_kv == "foveakv":
+                m["fkv"] = _mtp_fovea(m["G"], m["D"], self.Tmax, mtp_fovea or {})
+            else:
+                m["K"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
+                m["Vc"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
             dv = min(draft_vocab or self.V, self.V)
             m["head"] = PackedLin.__new__(PackedLin)                 # the tied head's first dv rows (a view, no copy)
             m["head"].__dict__.update(self.head.__dict__)
@@ -477,6 +584,8 @@ class PackedMercuriusEngine:
         return state_io.load_state(self, path)
 
     def reset(self):
+        if getattr(self, "mtp", None) is not None and self.mtp.get("fkv") is not None:
+            self.mtp["fkv"].n = self.mtp["fkv"].n_comp = 0
         self.pos.zero_()
         self.fovea_on = False
         self.f_enc = 0                                    # compressed prefill: tokens encoded so far
@@ -612,14 +721,23 @@ class PackedMercuriusEngine:
         cos, sin = (f(torch.cat([ang, ang], -1)).to(BF16)[:, None] for f in (torch.cos, torch.sin))
         k = self._rms(k.reshape(M * G, D), m["kn"]).view(M, G, D)
         k = torch.cat([self._rope(k[..., :rd], cos, sin), k[..., rd:]], -1)
-        m["K"].index_copy_(0, pos, k)
-        m["Vc"].index_copy_(0, pos, v.reshape(M, G, D))
+        fkv = m["fkv"]
+        if fkv is not None:                        # positions are written in order; drafts past pos0 are rewritten
+            _fkv_truncate(fkv, pos0)
+            _fkv_append(fkv, k, v.reshape(M, G, D))
+        else:
+            m["K"].index_copy_(0, pos, k)
+            m["Vc"].index_copy_(0, pos, v.reshape(M, G, D))
         if fill_only:                              # prefill: only the cache entries are needed
             return None
         q = self._rms(qg[..., :D].reshape(M * Hh, D), m["qn"]).view(M, Hh, D)
         q = torch.cat([self._rope(q[..., :rd], cos, sin), q[..., rd:]], -1)
         att = m["att"][:M]
-        ext().gqa_attn(q.float().contiguous(), m["K"], m["Vc"], pos, M, NS, D ** -0.5, self.pm, self.pl, self.pacc, att)
+        if fkv is not None:                        # only the last row's output is used (draft logits, next hidden)
+            att.zero_()
+            att[M - 1].copy_(fkv.attend(q[M - 1].float()).view(Hh, D))
+        else:
+            ext().gqa_attn(q.float().contiguous(), m["K"], m["Vc"], pos, M, NS, D ** -0.5, self.pm, self.pl, self.pacc, att)
         m["b_o"][:M].copy_(att.to(BF16).reshape(M, -1) * torch.sigmoid(qg[..., D:].reshape(M, -1)))
         z = m["o"](m["b_o"][:M], M, z, res=z, ldr=self.H)
         self._rms(z, m["ln2"], x)

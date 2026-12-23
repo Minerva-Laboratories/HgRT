@@ -38,7 +38,7 @@ class ContextFull(ValueError):
 
 
 class Backend:
-    def __init__(self, model, tmax, name, slots=2, kv="foveakv", glance=False, mtp=3, log=None, prefill="dense4"):
+    def __init__(self, model, tmax, name, slots=2, kv="foveakv", glance=False, mtp=3, log=None, prefill="dense4", mtp_kv="foveakv"):
         self.log = log
         self.slots = slots
         from transformers import AutoTokenizer
@@ -47,7 +47,7 @@ class Backend:
         self.tok = AutoTokenizer.from_pretrained(model)
         self.k = mtp
         self.engine = PackedMercuriusEngine(model, Tmax=tmax, kv=kv, mtp=mtp > 0, glance=True if glance else None,
-                                            fovea_prefill=prefill if kv == "foveakv" else None)
+                                            fovea_prefill=prefill if kv == "foveakv" else None, mtp_kv=mtp_kv)
         self.engine.capture(ks=tuple(range(mtp + 1)))
         self.session = Session(self.engine)
         self.lock = threading.Lock()
@@ -335,10 +335,12 @@ def main(argv=None):
     ap.add_argument("--mtp", type=int, default=3, help="MTP drafts per block (speculative, lossless for sampling); 0 = off")
     ap.add_argument("--prefill", choices=["dense4", "compressed"], default="dense4",
                     help="kv foveakv: dense4 (default; f16 flash attention over every coded token at 4 bits) or compressed")
+    ap.add_argument("--mtp-kv", choices=["foveakv", "bf16"], default="foveakv",
+                    help="the MTP head's KV cache: foveakv (default; zero-shot, ~0.15 GiB on the GPU at 256K) or bf16 (1 GiB)")
     ap.add_argument("--log", default=None, help="append every raw reply (JSON lines) to this file")
     ap.add_argument("--slots", type=int, default=2, help="slots reported by /props (requests share one cache)")
     a = ap.parse_args(argv)
-    be = Backend(a.model, a.tmax, a.name, a.slots, a.kv, a.glance, a.mtp, a.log, a.prefill)
+    be = Backend(a.model, a.tmax, a.name, a.slots, a.kv, a.glance, a.mtp, a.log, a.prefill, a.mtp_kv)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
     print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (kv {a.kv}{'+glance' if a.glance else ''}, Tmax {be.engine.Tmax}, MTP k {a.mtp})", file=sys.stderr, flush=True)
     srv.serve_forever()
