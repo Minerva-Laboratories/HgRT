@@ -222,7 +222,7 @@ Mercurius (MLA) uses `foveakv_mla` / `packed_ops`, not this codec; nothing it se
 | v2 graph == eager reference, real PG-19 at 128K (Qwen3.5-0.8B layer 15, 256 steps; G = 6 / 8 from single-KV-head regroups) | G = 4 / 6 / 8 at k 5 % and 10 %: hot sets equal except one boundary tie in two of six runs (score gap < 1e-4); outputs within 2.7e-5 relative; codes bit-identical |
 | v2 stack graph == append + attend_kernel; all pages open == the reference over the 4-bit pages + exact parts | pass |
 | v2 end to end vs the paper runner's records (Qwen3.5-0.8B, bf16 / dyn10 / dyn5, 3K / 9K, eager / graph) | 12 / 12 identical |
-| v2 graph read end to end (`dyn10-gread`, `dyn5-gread`) vs the paper runner's `dyn10` / `dyn5` | before the fine-pass fix: 3K identical (4 / 4), dyn5 9K identical (2 / 2), dyn10 9K emitted token 0 (NaN, below). The rerun after the fix has not run yet |
+| v2 graph read end to end (`dyn10-gread`, `dyn5-gread`) vs the paper runner's `dyn10` / `dyn5` (after the fine-pass fix) | 6 / 8 identical (3K: 4 / 4; dyn5 9K: 2 / 2). dyn10 9K (eager and graph decode) differs from token 6 of 64 (paper 2861, HgRT 8611); the first 6 tokens agree. Open: see below |
 
 ### Bugs found and fixed
 - **Graph capture invalidated (the pinned dyn5 9K error).** Python's cyclic GC freed an earlier `GraphDecoder` and its CUDA
@@ -252,13 +252,49 @@ Mercurius (MLA) uses `foveakv_mla` / `packed_ops`, not this codec; nothing it se
 - `cuda_sched.py`: an add/add conflict with `no_gc_capture`; keep both.
 - 24 commits since the merge base touch `packed_ops.cu`, `mercurius_packed.py`, `state_io.py`, `serve/*`, `d4_merge.cu`, `mla_fa.py` and `cuda_sched.py`.
 
+### Speed and memory, v1 vs v2 (one layer, graph step)
+`experiments/codec_bench.py`, `results/codec_v2/bench.jsonl`. Setup:
+- RTX 4050 6 GB; Qwen3.5-0.8B layer 15, PG-19 K / V / queries (`scripts/v2_real_kv.py`), Hkv 2, D 256.
+- "128K" = 130816 prefilled tokens.
+- Time = one captured `graph_attend` replay, averaged over the replays.
+- Persistent = codes + exact parts (`fg.footprint`).
+- Working = allocations of `graph_setup` + capture.
+- "v1 ref" = v1's graph read on its reference (non-tensor-core) kernels.
+
+| Read | Context | v1 (tensor core) us | v1 ref us | v2 us | v2 / v1 | Persistent MiB v1 / v2 | Working MiB v1 / v1 ref / v2 |
+|---|---|---|---|---|---|---|---|
+| dyn10-graph | 32K | 232.9 | 409.1 | 382.7 | 1.64x | 18.15 / 18.53 | 1.81 / 18.06 / 17.89 |
+| dyn5-graph | 32K | 218.9 | 362.8 | 362.8 | 1.66x | 18.15 / 18.53 | 1.48 / 9.61 / 9.64 |
+| stack10 | 32K | 67.6 | | 75.6 | 1.12x | 19.19 / 19.57 | 16.51 / / 8.41 |
+| dyn10-graph | 128K | 523.2 | 1196.4 | 1172.3 | 2.24x | 67.90 / 68.65 | 5.37 / 21.62 / 19.56 |
+| dyn5-graph | 128K | 459.8 | 918.7 | 923.9 | 2.01x | 67.90 / 68.65 | 4.10 / 12.22 / 10.97 |
+| stack10 | 128K | 131.3 | | 146.4 | 1.11x | 71.96 / 72.71 | 16.70 / / 8.61 |
+
+Every dyn and stack row also has a workspace of 1.03 MiB at 32K and 4.02 MiB at 128K (the same for v1 and v2).
+
+v2 at G = 6 / 8 (single-KV-head regroups of the same layer, so Hkv 1):
+
+| Read | Context | G = 6 us | G = 8 us | Persistent MiB | Working MiB G 6 / G 8 |
+|---|---|---|---|---|---|
+| dyn10-graph | 32K | 392.2 | 423.4 | 9.52 | 18.15 / 18.73 |
+| dyn5-graph | 32K | 366.0 | 398.7 | 9.52 | 9.94 / 10.48 |
+| dyn10-graph | 128K | 872.3 | 920.0 | 34.58 | 11.11 / 11.91 |
+| dyn5-graph | 128K | 809.8 | 841.3 | 34.58 | 10.78 / 11.48 |
+
+Reading:
+- v2's dyn graph read is slower than v1's tensor-core path: 1.6x at 32K, 2.0–2.2x at 128K. Its working memory is also higher: 10–20 MiB against 1.5–5.4 MiB per layer.
+- v2's time and working memory are close to v1's graph read on its reference kernels. The gap is mostly v1's tensor-core coarse / delta kernels, which v2 does not have yet.
+- Persistent memory is within 1 % between the codecs.
+- stack10 is 11–12 % slower on v2: the second `dense_attn` for the first block. v2's stack working memory is lower: 8.4–8.6 against 16.5–16.7 MiB.
+
+This is a **regression against v1's tensor-core read**, listed below. The tensor-core port was not started.
+
 ### What is left
-- Rerun `dyn10-gread` / `dyn5-gread` end to end against the paper records after the fine-pass fix (`par2` stage).
-- Speed and memory, v1 vs v2, in `experiments/codec_bench.py`:
-  - graph step time, persistent and working memory, at 32K and 128K;
-  - reads: dyn10 / dyn5 / stack10;
-  - v2 also at G = 6 / 8.
-  - The `bench` stage was not run yet, so there is no v2-vs-v1 speed claim.
-  - v2's passes are CUDA-core kernels; v1's graph read uses tensor-core coarse / delta kernels. If v2 is slower, the next step is tensor-core versions of v2's pass A / B.
-- Dense / sliding-window fixtures on v2 (`pard`).
+- **dyn10 9K end-to-end difference.** HgRT's v2 graph read (`dyn10-gread`) and the paper's eager v2 read emit the same
+  first 6 tokens, then differ.
+  - The per-step check on real 128K data agrees to 2.7e-5 relative, with at most one boundary tie per run, so a near-tie in selection or argmax is a candidate.
+  - Not yet shown: the next step is a run with `HGRT_GREAD_CHECK=1` (prints any step where graph and eager differ by more than 1e-3) on that case.
+- **v2 dyn graph read is 1.6–2.2x slower than v1's tensor-core read and uses more working memory** (table above). Next:
+  tensor-core versions of v2's pass A / pass B / fine pass, written to the reference and checked like the rest.
+- Dense / sliding-window fixtures on v2 (`pard` stage) have not run.
 - `stack` and the Qwen3.5 engine's window kernel stay G = 4.
