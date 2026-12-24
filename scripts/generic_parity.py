@@ -84,6 +84,13 @@ def run(a):
 
 def compare(a):
     p, h = json.load(open(a.a)), json.load(open(a.b))
+    for al in a.alias or []:                        # b's read X compared with a's read Y ("X=Y")
+        x, y = al.split("=")
+        for k in list(h):
+            if f" {x} " in k:
+                h[k.replace(f" {x} ", f" {y} ")] = h.pop(k)
+    if a.only_b:
+        p = {k: v for k, v in p.items() if k in h}
     for key in sorted(set(p) | set(h)):
         x, y = p.get(key, {}), h.get(key, {})
         if "ids" not in x or "ids" not in y:
@@ -113,5 +120,7 @@ r.add_argument("--out", required=True)
 c = sub.add_parser("compare")
 c.add_argument("a")
 c.add_argument("b")
+c.add_argument("--alias", nargs="*", help="READ_B=READ_A: compare b's READ_B records with a's READ_A records")
+c.add_argument("--only-b", action="store_true", help="only the keys present in b")
 a = ap.parse_args()
 run(a) if a.cmd == "run" else compare(a)
