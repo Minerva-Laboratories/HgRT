@@ -8,7 +8,13 @@ channel max/min in the original domain (the Quest bound needs it). Per decode st
   -> FoveaKV pass over the selected pages (page-list mode, both planes) + FoveaKV bf16 window pass
   -> SparsePage combine (unrotates the page partials with FoveaKV's R).
 No host synchronization: m and the grid sizes follow from the token count, so the step is CUDA-graph capturable.
-attend_ref() is the PyTorch reference (the opened pages dequantized at 4 bits + the exact window)."""
+attend_ref() is the PyTorch reference (the opened pages dequantized at 4 bits + the exact window).
+
+Codec v2 (HGRT_FOVEAKV_CODEC=v2): codes, gain grid (fixed 10-bit) and pass kernels are FoveaKV v2's. Exact regions: v2's
+exact first block (page 0, never a candidate page) and the raw tail [raw0, n) with raw0 = 128 * floor((n - W) / 128)
+(block-retired, 128..255 tokens: pages are whole 128-token blocks, so the tail stays block-aligned as in v1; v2's own
+dyn read keeps exactly W). Candidate pages: 1 .. raw0/128 - 1; m = max(1, ceil(rho * raw0/128)) as in v1 (page 0
+counted, read exactly). G = 4 only (SparsePage's kernels)."""
 import math
 import os
 
@@ -22,11 +28,13 @@ from sparsepage.ext import ext as sparsepage_ext            # noqa: E402
 
 BLK, D, G = fg.BLK, fg.D, fg.G
 SIG = 0.5
+V2 = getattr(fg, "CODEC", "v1") == "v2"
 
 
 class StackCache(fg.GainShape):
     def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG):
         super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True)
+        assert G == 4, "stack: SparsePage's kernels are GQA group 4"
         self.rho, self.cov, self.bound, self.sig = rho, cov, bound, sig
         npg = self.cap // BLK
         f16 = lambda *s: torch.zeros(*s, dtype=torch.float16, device=device)
@@ -66,24 +74,50 @@ class StackCache(fg.GainShape):
         self.npg_dev += 1
         self.ncomp_dev += BLK
 
+    def _npg(self):
+        """pages before the exact raw tail (v1: the compressed pages; v2: page 0 is exact, the rest are candidates)"""
+        return (self.raw0 if V2 else self.n_comp) // BLK
+
+    def _tail_v2(self):
+        """v2's exact part for the stack: the first block (unless the tail still holds it) + the raw tail [raw0, n)"""
+        kt, vt = self.kraw[:self.n - self.raw0], self.vraw[:self.n - self.raw0]
+        if self.raw0 == 0:
+            return kt, vt
+        return torch.cat([self.kfirst, kt]), torch.cat([self.vfirst, vt])
+
+    def _window(self):
+        if not V2:
+            return super()._window()
+        kt, vt = self._tail_v2()
+        return kt.transpose(0, 1).contiguous(), vt.transpose(0, 1).contiguous()
+
     def n_open(self):
-        npg = self.n_comp // BLK
+        npg = self._npg()
+        if V2:                                                                  # page 0 (exact) is never opened
+            return min(npg - 1, max(1, math.ceil(self.rho * npg))) if npg > 1 else 0
         return min(npg, max(1, math.ceil(self.rho * npg)))
 
     def page_scores(self, q):
         from sparsepage import page_scores
-        npg = self.n_comp // BLK
+        npg = self._npg()
         qs = (q.float() * self.scale).view(self.Hkv, G, D)
-        return page_scores(qs @ self.Rt, self.kmu[:, :npg], self.U[:, :npg], self.lamres[:, :npg], self.kmx[:, :npg],
-                           self.kmn[:, :npg], self.cov, self.bound, self.sig, q_b=qs)
+        s = page_scores(qs @ self.Rt, self.kmu[:, :npg], self.U[:, :npg], self.lamres[:, :npg], self.kmx[:, :npg],
+                        self.kmn[:, :npg], self.cov, self.bound, self.sig, q_b=qs)
+        if V2:
+            s[:, 0] = -math.inf
+        return s
 
     def attend_kernel(self, q):
         re = sparsepage_ext(D)
-        npg, m = self.n_comp // BLK, self.n_open()
+        npg, m = self._npg(), self.n_open()
+        if V2 and m == 0:                                                       # v2, no candidate page yet
+            return fg.Base._merge(self._window_stats_stack(q), None)
         qs = (q.float() * self.scale).view(self.Hkv, G, D).contiguous()
         qr = (qs @ self.Rt).contiguous()
         re.score(qr, qs, self.kmu, self.U, self.lamres, self.kmx, self.kmn, npg, int(self.cov), int(self.bound),
                  self.sig, self._scores, None)
+        if V2:
+            self._scores[:, 0] = -math.inf
         re.select(self._scores, npg, m, self._sel, None, 0.0, None)
         n_tok = m * BLK
         tpb = fg.tpb_for(n_tok, self.Hkv)
@@ -101,6 +135,15 @@ class StackCache(fg.GainShape):
         re.combine(*p1, nb1, *p2, nb2, self.R, out)
         return out
 
+    def _window_stats_stack(self, q):
+        kw, vw = self._window()
+        nw = kw.shape[1]
+        part = self._partials(-(-nw // 64))
+        qk = (q.float() * self.scale).view(self.Hkv, G, D).contiguous()
+        fg.run_pass(0, qk, self.Hkv, nw, 0, nw, None, 64, 0, part, kb=kw, vb=vw)
+        _, m, l, a = fg.ext().combine_partials(*part, -(-nw // 64), False)
+        return m, l, a
+
     # ---------------------------------------------------------------------------- graph mode (hgrt.engine)
     # Every launch has a fixed grid (sized for the capacity) and reads the live counts from the GPU: compressed pages
     # (npg_dev), compressed tokens (ncomp_dev), selected tokens (ntok_dev, written by the select kernel), window length
@@ -110,7 +153,13 @@ class StackCache(fg.GainShape):
         self.m_max = min(npg_cap, max(1, math.ceil(self.rho * npg_cap)))
         self.tpb_g = fg.tpb_for(self.m_max * BLK, self.Hkv)
         self.nb1_g = -(-self.m_max * BLK // self.tpb_g)
-        self.p1_g, self.p2_g, self.ns_win = self._partials(self.nb1_g), self._partials(ns_win), ns_win
+        self.p1_g, self.ns_win = self._partials(self.nb1_g), ns_win
+        self.p2_g = self._partials(2 * ns_win if V2 else ns_win)                 # v2: + the exact first block
+        if V2:
+            assert self.raw0 >= 2 * BLK, "stack v2 graph decode: prompt of at least 384 tokens (a candidate page)"
+            # the select kernel's m = min(npg, ceil(rho npg)) must leave page 0 out: ceil(rho npg) < npg for npg >= 2
+            assert self.rho <= 0.5, "stack v2 graph decode: rho <= 0.5"
+            self.pos_first = torch.tensor([BLK - 1], dtype=torch.long, device=self.dev)
         i32 = lambda: torch.zeros(1, dtype=torch.int32, device=self.dev)
         self.npg_dev, self.ncomp_dev, self.ntok_dev = i32(), i32(), i32()
         self.out_g = torch.empty(self.Hkv * G, D, device=self.dev)
@@ -118,10 +167,13 @@ class StackCache(fg.GainShape):
         self._sync_dev()
 
     def _sync_dev(self):
-        self.npg_dev.fill_(self.n_comp // BLK)
-        self.ncomp_dev.fill_(self.n_comp)
+        # v2: ncomp_dev holds raw0 (the first raw-tail token; the window kernel reads kraw[0 : pos + 1 - raw0])
+        self.npg_dev.fill_(self._npg())
+        self.ncomp_dev.fill_(self.raw0 if V2 else self.n_comp)
 
     def pre_step(self):
+        if V2:
+            return self._pre_step_v2()
         """before a graph step that appends one token: encode the blocks that this append makes old enough. In decode
         that is exactly one block with a fixed tail length, replayed from a captured CUDA graph (HGRT_ENCODE_GRAPH=0:
         eager, as before); anything else (several blocks at once) runs eagerly."""
@@ -141,6 +193,24 @@ class StackCache(fg.GainShape):
                 self.n += 1
                 return
             self.n_comp = target                                                # host bookkeeping, no sync
+        self.n += 1
+
+    def _pre_step_v2(self):
+        """v2: blocks are encoded as soon as complete (summaries with them); a page becomes a candidate when the raw
+        tail retires it (raw0 advances by a block), so npg_dev / ncomp_dev advance then, not at the encode."""
+        n = self.n
+        if n >= BLK and n % BLK == 0 and self.n_comp < n:
+            assert self.n_comp == n - BLK and self.raw0 == n - BLK, (n, self.n_comp, self.raw0)
+            self._encode(n - BLK, n, self.kraw[:BLK], self.vraw[:BLK])
+            self.n_comp = n
+        raw0n = max(0, ((n + 1 - fg.W) // BLK) * BLK)
+        if raw0n > self.raw0:
+            rem = n - raw0n
+            self.kraw[:rem] = self.kraw[BLK:BLK + rem].clone()
+            self.vraw[:rem] = self.vraw[BLK:BLK + rem].clone()
+            self.raw0 = raw0n
+            self.npg_dev += 1
+            self.ncomp_dev += BLK
         self.n += 1
 
     def _capture_encode(self, rem):
@@ -181,19 +251,28 @@ class StackCache(fg.GainShape):
         qr = (qs @ self.Rt).contiguous()
         re.score(qr, qs.contiguous(), self.kmu, self.U, self.lamres, self.kmx, self.kmn, npg_cap, int(self.cov),
                  int(self.bound), self.sig, self._scores, self.npg_dev)
+        if V2:
+            self._scores[:, 0] = -math.inf                                      # page 0 is read exactly
         re.select(self._scores, npg_cap, self.m_max, self._sel, self.npg_dev, float(self.rho), self.ntok_dev)
         fg.run_pass(1, qr, self.Hkv, self.cap, 0, self.m_max * BLK, None, self.tpb_g, 0, self.p1_g, pages=self._sel,
                     n_dev=self.ntok_dev, **self.gs_g)
         from .kernels import ops
-        ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *self.p2_g, None, True, self.scale)
-        re.combine(*self.p1_g, self.nb1_g, *self.p2_g, self.ns_win, self.R, self.out_g)
+        ns = self.ns_win
+        if V2:
+            ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)
+            ops().dense_attn(q, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
+                             self.scale)
+            ns = 2 * ns
+        else:
+            ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *self.p2_g, None, True, self.scale)
+        re.combine(*self.p1_g, self.nb1_g, *self.p2_g, ns, self.R, self.out_g)
         return self.out_g
 
     def attend_ref(self, q):
         sel = torch.topk(self.page_scores(q), self.n_open(), dim=-1).indices
         self.last_sel = sel
         K, V = self.dequant()                                                   # (n_comp, Hkv, D), original domain
-        kt, vt = self.tail()
+        kt, vt = self._tail_v2() if V2 else self.tail()
         qh = (q.float() * self.scale).view(self.Hkv, G, D)
         out = []
         for h in range(self.Hkv):
@@ -204,13 +283,17 @@ class StackCache(fg.GainShape):
         return torch.cat(out)
 
     def attend(self, q):
-        if self.n_comp == 0:
+        if V2 and self.n_open() == 0:
+            return fg.Base._merge(self._window_stats_stack(q), None)
+        if not V2 and self.n_comp == 0:
             return super().attend(q)
         return self.attend_kernel(q) if self.use_kernel else self.attend_ref(q)
 
     def read_bits(self):
         """bits read per cached token per step: opened pages at 4 bits + gain + mean, summaries, window bf16."""
         nw, npg = self.n - self.n_comp, self.n_comp // BLK
+        if V2:
+            nw, npg = self.n - self.raw0 + (BLK if self.raw0 else 0), self._npg()
         if npg == 0:
             return 16.0
         page_bits = BLK * D * (4 + 8 / D) + 16 * D
