@@ -43,7 +43,7 @@ done = set()
 if os.path.exists(a.out):
     for l in open(a.out):
         r = json.loads(l)
-        done.add((r["codec"], r["read"], r["T"], r.get("tag", "")))
+        done.add((r["codec"], r["read"], r["T"], r.get("tag", ""), r.get("G", 4)))
 os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
 
 
@@ -55,7 +55,7 @@ for T in a.ctx:
     if T + 1 > K.shape[0]:
         print("skip T", T, "> data", K.shape[0]); continue
     for read in a.reads:
-        if (codec, read, T, a.tag) in done:
+        if (codec, read, T, a.tag, fg.G) in done:
             print(codec, read, T, "done earlier"); continue
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
