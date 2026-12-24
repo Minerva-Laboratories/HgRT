@@ -14,12 +14,20 @@ What changes for the graph: every size is a capacity, live counts are read on th
     grid and the top-k work track the live length instead of Tmax; `recapture` tells the caller when the bucket grows.
 Decode-time block encodes reuse FoveaKV.encode_block_dev in a captured graph, as hgrt.stack does.
 Improvements over the llama-mercurius split-attention version (histogram threshold, two coarse sweeps): exact top-k,
-one coarse sweep, the exact bf16 window, FoveaKV's gain / block-mean / rotated codes."""
+one coarse sweep, the exact bf16 window, FoveaKV's gain / block-mean / rotated codes.
+
+Codec v2 (HGRT_FOVEAKV_CODEC=v2, hgrt.deps): DynGraphV2 is the same read as FoveaKV v2's attend (the reference
+formulation: pass A = coarse keys of the compressed tokens [BLK, n - W) -> logits + (m, l); exact top-k on (logit - lse)
+max over the group, lse over pass A + the exact first block and last W tokens; fine pass over the hot tokens marking them
+-inf in the logits; pass B = coarse values of the rest from the stored logits with pass A's max; one combine; merge with
+the exact part). The passes are FoveaKV v2's kernels with the counts on the GPU; csrc/dyn_v2.cu does the glue,
+csrc/dyn_select.cu (select_topk2) the top-k. No subtract-and-add."""
 import math
 import os
 
 import torch
 
+from .cuda_sched import no_gc_capture
 from .deps import foveakv_gpu
 
 fg = foveakv_gpu()
@@ -275,7 +283,201 @@ class DynGraph(fg.FoveaKV):
         return self.out_g
 
 
+_V2 = None
+
+
+def v2_ext():
+    """csrc/dyn_v2.cu (codec v2 step glue), JIT-built once per (head size, GQA group)."""
+    global _V2
+    if _V2 is None:
+        from torch.utils.cpp_extension import load
+        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        name = f"hgrt_dyn_v2_d{D}_g{G}"
+        bd = os.path.join(os.environ.get("HGRT_BUILD_DIR", os.path.expanduser("~/.cache/hgrt")), name)
+        os.makedirs(bd, exist_ok=True)
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", "dyn_v2.cu")
+        _V2 = load(name, [src], build_directory=bd, verbose=False,
+                   extra_cuda_cflags=["-O3", "-allow-unsupported-compiler", f"-DV2_D={D}", f"-DV2_G={G}"])
+    return _V2
+
+
+class DynGraphV2(fg.FoveaKV):
+    """FoveaKV v2's dyn<k> read (FoveaKV.attend, codec v2) inside a CUDA graph; see the module docstring."""
+    NS_WIN = 4                                                          # window splits (64 rows each, as the eager pass)
+
+    def __init__(self, Hkv, Tmax, device="cuda", k_frac=0.1, **kw):
+        assert getattr(fg, "CODEC", "v1") == "v2", "DynGraphV2 needs the v2 codec (HGRT_FOVEAKV_CODEC=v2)"
+        super().__init__(Hkv, Tmax, device, k_frac=k_frac, **kw)
+        assert self.layout == "fovea" and not self.two_stage and not self.static and self.block_mean and not self.offload
+        self.name = f"FoveaKV v2 dyn{k_frac * 100:g} (graph)"
+        self.encode_graph = os.environ.get("HGRT_ENCODE_GRAPH", "1") == "1"
+
+    def graph_setup(self, ns_win=None):
+        assert self.n >= BLK, "graph decode from a prompt of at least 128 tokens (the exact first block is filled)"
+        assert self.logits.dtype == torch.float32, "FOVEAKV_LOGITS16: not supported in graph mode"
+        HG = self.Hkv * G
+        f = lambda *sh: torch.zeros(*sh, device=self.dev)
+        self.qs_g, self.qk_g, self.ar_g, self.out_g = f(HG, D), f(HG, D), f(HG, D), f(HG, D)
+        self.mw_g, self.lw_g, self.aw_g, self.lse_g = f(HG), f(HG), f(HG, D), f(HG)
+        self.cnt_g = torch.zeros(8, dtype=torch.int32, device=self.dev)
+        self.npg_dev = torch.tensor([self.n_comp // BLK], dtype=torch.int32, device=self.dev)
+        self.pw_g = self._partials(self.NS_WIN)
+        self.Rt_c, self.R_c = self.Rt.float().contiguous(), self.R.float().contiguous()
+        self.coarse_g = self._gs_args(0, 0, self.k4, self.v4)
+        self.fine_g = self._gs_args(1, 1, self.k16, self.v16)
+        self.kvB = fg.KV_LOGITS_IN | (fg.KV_MAX_IN if fg.MAX_IN else 0)
+        self.bucket, self.recapture = None, False
+        self._set_bucket()
+
+    def _bucket_for(self, nr):
+        b = MIN_BUCKET
+        while b < nr:
+            b *= 2
+        return min(b, self.cap - BLK)
+
+    def _set_bucket(self):
+        nr = max(0, self.n - W - BLK)
+        b = self._bucket_for(nr + BLK)                    # room for the next steps
+        if b == self.bucket:
+            return
+        self.bucket = b
+        self.k_cap = min(b, math.ceil(self.k_frac * (b + W + BLK)) + 1)
+        self.tpb_g = fg.tpb_for(b, self.Hkv)
+        self.nbB_g = -(-b // self.tpb_g)
+        self.nbF_g = -(-self.k_cap // fg.FINE_TPB)
+        self.pA_g = self._partials(self.nbB_g)
+        self.part_g = self._partials(self.nbB_g + self.nbF_g)
+        z = lambda *sh, dt=torch.int32: torch.zeros(*sh, dtype=dt, device=self.dev)
+        self._sel_buf = torch.empty(self.Hkv, b, device=self.dev)
+        self._h1, self._h2, self._h3 = z(self.Hkv, 4096), z(self.Hkv, 4096), z(self.Hkv, 256)
+        self._state = z(self.Hkv, 8)
+        self._hot = torch.full((self.Hkv, self.k_cap), -1, dtype=torch.int32, device=self.dev)
+        self.recapture = True
+
+    # ---- per step, before the graph: block encode (as soon as a block is complete) and the raw tail's shift
+    def pre_step(self):
+        n = self.n
+        if n >= BLK and n % BLK == 0 and self.n_comp < n:
+            assert self.n_comp == n - BLK and self.raw0 == n - BLK, (n, self.n_comp, self.raw0)
+            if self.encode_graph:
+                if getattr(self, "_enc_graph", None) is None:
+                    self._capture_encode()
+                self._enc_graph.replay()
+            else:
+                self._encode(n - BLK, n, self.kraw[:BLK], self.vraw[:BLK])
+                self.npg_dev += 1
+            self.n_comp = n
+        raw0n = max(0, ((n + 1 - W) // BLK) * BLK)
+        if raw0n > self.raw0:
+            assert raw0n - self.raw0 == BLK
+            rem = n - raw0n
+            self.kraw[:rem] = self.kraw[BLK:BLK + rem].clone()
+            self.vraw[:rem] = self.vraw[BLK:BLK + rem].clone()
+            self.raw0 = raw0n
+        self.n += 1
+        self._set_bucket()
+
+    def _encode_block(self, page):
+        self.encode_block_dev(self.kraw[:BLK], self.vraw[:BLK], page)
+        self.npg_dev += 1
+
+    def _capture_encode(self):
+        self._enc_page = torch.zeros(1, dtype=torch.long, device=self.dev)
+        saved = self.npg_dev.clone()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):                       # warm-up: writes the same codes the first replay writes
+            self._enc_page.copy_(self.npg_dev.long())
+            self._encode_block(self._enc_page)
+        torch.cuda.current_stream().wait_stream(s)
+        self.npg_dev.copy_(saved)
+        g = torch.cuda.CUDAGraph()
+        with no_gc_capture(), torch.cuda.graph(g):
+            self._enc_page.copy_(self.npg_dev.long())
+            self._encode_block(self._enc_page)
+        self._enc_graph = g
+
+    def graph_attend(self, q, k, v, pos):
+        """inside a CUDA graph: append k, v (1, Hkv, D) at position pos (1,) long, attend q (Hq, D) -> (Hq, D) fp32."""
+        e2, e, b, Hkv = v2_ext(), fg.ext(), self.bucket, self.Hkv
+        e2.prologue2(q.float().contiguous(), k.float().reshape(Hkv, D).contiguous(), v.float().reshape(Hkv, D).contiguous(),
+                     pos, self.kraw, self.vraw, float(self.scale), self.qs_g, self.cnt_g)
+        torch.matmul(self.qs_g, self.Rt_c, out=self.qk_g)
+        qk = self.qk_g.view(Hkv, G, D)
+        nr_dev = self.cnt_g[2:3]
+        # pass A: coarse keys of [BLK, n - W) -> logits, (m1, l1)
+        fg.run_pass(1, qk, Hkv, self.cap, BLK, b, None, self.tpb_g, 0, self.pA_g, logits=self.logits,
+                    kvmode=fg.KV_NO_V, n_dev=nr_dev, **self.coarse_g)
+        _, m1, l1, _ = e.combine_partials(*self.pA_g, self.nbB_g, False)
+        # exact first block + last W tokens; lse over both parts
+        e2.window2(self.qs_g, self.kfirst, self.vfirst, self.kraw, self.vraw, self.cnt_g, *self.pw_g)
+        e2.lse2(*self.pw_g, m1, l1, self.mw_g, self.lw_g, self.aw_g, self.lse_g)
+        sel_ext().select_topk2(self.logits, self.lse_g, b, BLK, nr_dev, pos, float(self.k_frac), self._sel_buf,
+                               self._h1, self._h2, self._h3, self._state, self._hot)
+        # fine pass over the hot tokens (marks them -inf), then pass B over the rest from the stored logits
+        fg.run_pass(1, qk, Hkv, self.cap, 0, self.k_cap, self._hot, fg.FINE_TPB, self.nbB_g, self.part_g,
+                    logits=self.logits, kvmode=fg.KV_MARK, **self.fine_g)
+        extra = dict(m_in=m1) if self.kvB & fg.KV_MAX_IN else {}
+        fg.run_pass(1, qk, Hkv, self.cap, BLK, b, None, self.tpb_g, 0, self.part_g, logits=self.logits,
+                    kvmode=self.kvB, n_dev=nr_dev, **extra, **self.coarse_g)
+        _, m, l, a = e.combine_partials(*self.part_g, self.nbB_g + self.nbF_g, False)
+        torch.matmul(a, self.R_c, out=self.ar_g)
+        e2.merge2v(m, l, self.ar_g, self.mw_g, self.lw_g, self.aw_g, self.out_g)
+        self.last_hot, self.last_lse = self._hot, self.lse_g
+        return self.out_g
+
+
+class SelfGraph:
+    """the cache interface (append / attend) through the graph read: each attend replays a CUDA graph of graph_attend
+    (captured per bucket). Lets an eager decode loop (hgrt.generic) run HgRT's graph kernels end to end."""
+
+    def _sg_init(self):
+        HG = self.Hkv * G
+        self.graph_setup()
+        self._q_in = torch.zeros(HG, D, device=self.dev)
+        self._k_in = torch.zeros(1, self.Hkv, D, device=self.dev)
+        self._v_in = torch.zeros_like(self._k_in)
+        self._pos_in = torch.zeros(1, dtype=torch.long, device=self.dev)
+        self._sg_graph = None
+
+    def append(self, k, v):
+        if not hasattr(self, "_sg_graph"):
+            if k.shape[0] != 1 or self.n < BLK:            # prompt-like appends: the eager path
+                return super().append(k, v)
+            self._sg_init()
+        assert k.shape[0] == 1, "graph read: one token per append"
+        p = self.n
+        self.pre_step()
+        self._k_in.copy_(k.reshape(1, self.Hkv, D)); self._v_in.copy_(v.reshape(1, self.Hkv, D)); self._pos_in.fill_(p)
+
+    def attend(self, q):
+        if not hasattr(self, "_sg_graph"):
+            return super().attend(q)
+        self._q_in.copy_(q.reshape(-1, D))
+        if self._sg_graph is None or self.recapture:
+            self.recapture = False
+            args = (self._q_in, self._k_in, self._v_in, self._pos_in)
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):                    # warm-up (JIT builds, workspaces); idempotent for this step
+                self.graph_attend(*args)
+            torch.cuda.current_stream().wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with no_gc_capture(), torch.cuda.graph(g):
+                self.graph_attend(*args)
+            self._sg_graph = g
+        self._sg_graph.replay()
+        return self.out_g.clone()
+
+
 def make_dyn(name, Hkv, Tmax, device="cuda"):
-    """dyn<k>-graph, e.g. dyn10-graph."""
+    """dyn<k>-graph, e.g. dyn10-graph (graph-capable cache; eager attend unless an engine captures graph_attend);
+    dyn<k>-gread: the same cache whose attend() replays its graph_attend graph (the graph read in any decode loop)."""
     k = int(name[3:].split("-")[0]) / 100
-    return DynGraph(Hkv, Tmax, device, k_frac=k)
+    base = DynGraphV2 if fg.CODEC == "v2" else DynGraph
+    if name.endswith("-gread"):
+        cls = type(base.__name__ + "Read", (SelfGraph, base), {})
+        return cls(Hkv, Tmax, device, k_frac=k)
+    return base(Hkv, Tmax, device, k_frac=k)

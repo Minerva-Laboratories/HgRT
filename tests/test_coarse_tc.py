@@ -4,7 +4,8 @@ import torch
 
 from hgrt.dyn import BLK, D, G, coarse_pass, fg
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+              pytest.mark.skipif(__import__("hgrt.deps", fromlist=["x"]).foveakv_gpu().CODEC != "v1", reason="codec v1 (HGRT_FOVEAKV_CODEC=v1)")]
 
 
 def _cache(P, Hkv=4, block_mean=True, seed=0):
