@@ -18,16 +18,17 @@ def _codec():
     return foveakv_gpu().CODEC
 
 
-def _check(k, v, qs, P, k_frac, Hkv):
+def _check(k, v, qs, P, k_frac, Hkv, cap=None):
     from hgrt import cuda_sched
     cuda_sched.apply()
     from hgrt import dyn
     fg = dyn.fg
     steps = qs.shape[0]
     T = P + steps
-    ref = fg.FoveaKV(Hkv, T + 512, k_frac=k_frac)
+    cap = cap or T + 512
+    ref = fg.FoveaKV(Hkv, cap, k_frac=k_frac)
     ref.prefill(k[:P], v[:P])
-    gc = dyn.DynGraphV2(Hkv, T + 512, k_frac=k_frac)
+    gc = dyn.DynGraphV2(Hkv, cap, k_frac=k_frac)
     gc.prefill(k[:P], v[:P])
     gc.graph_setup()
     q_in, k_in, v_in = torch.empty_like(qs[0]).float(), torch.empty(1, Hkv, fg.D, device="cuda"), torch.empty(1, Hkv, fg.D, device="cuda")
@@ -70,6 +71,7 @@ def _check(k, v, qs, P, k_frac, Hkv):
         set_mismatch += swapped
         if not swapped:
             worst = max(worst, err)
+    gc.encode_pending()                                       # a block completed by the last step (ref encodes on append)
     for name in ("khi", "klo", "vhi", "vlo", "kg8", "vg8", "kmu", "vmu", "kfirst", "vfirst"):
         assert torch.equal(getattr(gc, name), getattr(ref, name)), name     # graph encodes == eager encodes
     assert gc.n == ref.n and gc.n_comp == ref.n_comp and gc.raw0 == ref.raw0
@@ -107,3 +109,15 @@ def test_dyn_v2_graph_matches_eager_real(k_frac):
     n = int(os.environ.get("HGRT_V2_REAL_STEPS", q.shape[0]))
     r = _check(k, v, q[:n].float(), P, k_frac, k.shape[1])
     print(f"real {os.path.basename(os.environ['HGRT_V2_REAL'])} k={k_frac}", r)
+
+
+@pytest.mark.skipif(not os.environ.get("HGRT_V2_REAL"), reason="HGRT_V2_REAL not set")
+def test_dyn_v2_fine_pass_pads_real():
+    """k_cap well above k (bucket 8192 inside a 16K cache, 10 %): the hot list's -1 pads must not enter the fine pass
+    (the Qwen3.5-0.8B 9K parity case that read NaN before the fine pass got the device count)"""
+    if _codec() != "v2":
+        pytest.skip("codec v2 only")
+    d = torch.load(os.environ["HGRT_V2_REAL"])
+    k, v, q = d["k"].cuda(), d["v"].cuda(), d["q"].cuda()
+    r = _check(k, v, q[:64].float(), 8076, 0.1, k.shape[1], cap=16384)
+    print("pads", r)

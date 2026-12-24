@@ -357,6 +357,15 @@ class DynGraphV2(fg.FoveaKV):
         self.recapture = True
 
     # ---- per step, before the graph: block encode (as soon as a block is complete) and the raw tail's shift
+    def encode_pending(self):
+        """encode a block completed by the last graph step (pre_step does it before the next step; call this when no
+        step follows, e.g. to compare or save the codes)"""
+        n = self.n
+        if n >= BLK and n % BLK == 0 and self.n_comp < n:
+            self._encode(n - BLK, n, self.kraw[n - BLK - self.raw0:n - self.raw0], self.vraw[n - BLK - self.raw0:n - self.raw0])
+            self.npg_dev += 1
+            self.n_comp = n
+
     def pre_step(self):
         n = self.n
         if n >= BLK and n % BLK == 0 and self.n_comp < n:
@@ -417,8 +426,10 @@ class DynGraphV2(fg.FoveaKV):
         sel_ext().select_topk2(self.logits, self.lse_g, b, BLK, nr_dev, pos, float(self.k_frac), self._sel_buf,
                                self._h1, self._h2, self._h3, self._state, self._hot)
         # fine pass over the hot tokens (marks them -inf), then pass B over the rest from the stored logits
+        # over the first k entries only (k on the GPU, select state[0, 1]): v2's pass kernel stages a lane's value gain
+        # only for tokens >= 0, so a -1 pad entry inside the count would weight stale shared memory by 0 (NaN if stale)
         fg.run_pass(1, qk, Hkv, self.cap, 0, self.k_cap, self._hot, fg.FINE_TPB, self.nbB_g, self.part_g,
-                    logits=self.logits, kvmode=fg.KV_MARK, **self.fine_g)
+                    logits=self.logits, kvmode=fg.KV_MARK, n_dev=self._state[0, 1:2], **self.fine_g)
         extra = dict(m_in=m1) if self.kvB & fg.KV_MAX_IN else {}
         fg.run_pass(1, qk, Hkv, self.cap, BLK, b, None, self.tpb_g, 0, self.part_g, logits=self.logits,
                     kvmode=self.kvB, n_dev=nr_dev, **extra, **self.coarse_g)
@@ -427,6 +438,9 @@ class DynGraphV2(fg.FoveaKV):
         e2.merge2v(m, l, self.ar_g, self.mw_g, self.lw_g, self.aw_g, self.out_g)
         self.last_hot, self.last_lse = self._hot, self.lse_g
         return self.out_g
+
+
+_GREAD_CHECK = os.environ.get("HGRT_GREAD_CHECK") == "1"
 
 
 class SelfGraph:
@@ -469,7 +483,15 @@ class SelfGraph:
                 self.graph_attend(*args)
             self._sg_graph = g
         self._sg_graph.replay()
-        return self.out_g.clone()
+        out = self.out_g.clone()
+        if _GREAD_CHECK:                                   # debug: the eager reference read on the same state
+            ref = super().attend(q).reshape(out.shape).float()
+            e = float((out.float() - ref).abs().max() / ref.abs().max().clamp_min(1e-30))
+            if e > 1e-3 or not bool(torch.isfinite(out).all()):
+                print(f"[gread-check] n={self.n} n_comp={self.n_comp} raw0={self.raw0} bucket={self.bucket} "
+                      f"k_cap={self.k_cap} nbB={self.nbB_g} nbF={self.nbF_g} cnt={self.cnt_g.tolist()} rel={e:.3e} "
+                      f"finite={bool(torch.isfinite(out).all())} hot={int((self._hot >= 0).sum())}", flush=True)
+        return out
 
 
 def make_dyn(name, Hkv, Tmax, device="cuda"):
