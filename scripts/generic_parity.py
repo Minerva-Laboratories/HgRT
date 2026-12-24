@@ -37,6 +37,7 @@ def run(a):
         from hgrt.generic import Runner, generate, stop_ids
         from hgrt.generic.config import DEV
     import torch
+    torch.set_num_threads(a.threads)
     R = Runner(md)
     ids = R.tok(prompt_text(), add_special_tokens=False)["input_ids"]
     stops = stop_ids(R)
@@ -106,6 +107,7 @@ r.add_argument("--T", type=int, nargs="+", default=[3000])
 r.add_argument("--suffix", type=int, default=0)
 r.add_argument("--max-new", type=int, default=64)
 r.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+r.add_argument("--threads", type=int, default=2, help="CPU threads (shared machine)")
 r.add_argument("--graph", action="store_true", help="also run the CUDA-graph decode")
 r.add_argument("--out", required=True)
 c = sub.add_parser("compare")
