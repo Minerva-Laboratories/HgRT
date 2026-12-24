@@ -172,3 +172,16 @@ What this means:
 5. GGUF weights, then a Hugging Face `transformers` cache plug-in for the long tail.
 
 Note: the adapters and graph decoder come from the private FoveaKV-paper repository. Putting them in public HgRT before the ICML 2027 review needs a check of the anonymity policy, so keep this branch local until then.
+
+### Parity queue results (2026-12-24 03:19–03:37, run by the main session from `.local/queue.sh pin dense sfx`)
+
+Emitted tokens, HgRT `hgrt.generic` vs the paper runner (64 tokens per case; records in /media/alex/EXT_DISK/generic_logs/ids/):
+| Comparison | Cases | Identical | Differ | Errors |
+|---|---|---|---|---|
+| HgRT with the paper's FoveaKV, Qwen3.5-0.8B (bf16/dyn10/dyn5, 3K/9K, eager/graph) | 12 | 12 | 0 | 0 |
+| HgRT with the paper's FoveaKV, tiny dense/SWA fixtures (GPU) | 30 | 30 | 0 | 0 |
+| HgRT with the paper's FoveaKV, Qwen3.5-0.8B with a 32-token decoded suffix | 3 | 3 | 0 | 0 |
+| HgRT with its pinned FoveaKV, Qwen3.5-0.8B | 12 | 7 (all bf16 + some) | 4 (dyn10/dyn5 at 3K) | 1 (dyn5 T=9000 graph: CUDA stream-capture invalidated) |
+| HgRT with its pinned FoveaKV, tiny dense/SWA | 30 | 14 | 12 (compressed reads) | 4 (Qwen2 group 7: guard, as designed) |
+
+Reading: the port is exact (every case identical with the same FoveaKV). The pinned FoveaKV gives different compressed-read tokens because its codec differs from the paper's newer copy (expected, not a port error); bf16 is identical. One open bug: pinned dyn5 at 9K under graph capture fails with cudaErrorStreamCaptureInvalidated (no Xid; GPU unaffected) — to investigate.
