@@ -19,8 +19,12 @@ def prompt_text():
 
 def run(a):
     sys.path[:0] = [os.path.join(ROOT, "src"), os.path.join(ROOT, "third_party", "sparsepage", "src")]
-    from hgrt import cuda_sched
-    cuda_sched.apply()
+    os.environ["FOVEAKV_DEVICE"] = a.device
+    if a.device == "cpu":                           # exact 16-bit read only: the compressed reads need CUDA kernels
+        assert a.reads == ["bf16"] and not a.graph, "--device cpu: --reads bf16, no --graph"
+    else:
+        from hgrt import cuda_sched
+        cuda_sched.apply()
     md = os.path.abspath(a.model)
     os.environ["FOVEAKV_MODEL_DIR"] = md
     if a.impl == "paper":
@@ -39,6 +43,10 @@ def run(a):
     out = json.load(open(a.out)) if os.path.exists(a.out) else {}
     decode = R.tok.decode
     for T in a.T:
+        keys = [f"{os.path.basename(md)} {read} T={T} suffix={a.suffix} graph={g}" for read in a.reads
+                for g in ([0, 1] if a.graph and not a.suffix else [0])]
+        if all("ids" in out.get(k, {}) for k in keys):              # resume: no prefill for a finished length
+            continue
         x = torch.tensor(ids[:T - a.suffix], device=DEV)
         suf = ids[T - a.suffix:T]
         snap = R.prefill(x, chunk=1024, extra=a.suffix + a.max_new + 16)
@@ -69,7 +77,8 @@ def run(a):
                 os.replace(a.out + ".tmp", a.out)
         del snap
         torch.cuda.empty_cache()
-    print(f"peak GPU {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
+    if a.device == "cuda":
+        print(f"peak GPU {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB", flush=True)
 
 
 def compare(a):
@@ -96,6 +105,7 @@ r.add_argument("--reads", nargs="+", default=["bf16", "dyn10"])
 r.add_argument("--T", type=int, nargs="+", default=[3000])
 r.add_argument("--suffix", type=int, default=0)
 r.add_argument("--max-new", type=int, default=64)
+r.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
 r.add_argument("--graph", action="store_true", help="also run the CUDA-graph decode")
 r.add_argument("--out", required=True)
 c = sub.add_parser("compare")
