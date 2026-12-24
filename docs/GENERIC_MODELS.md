@@ -73,6 +73,41 @@ Consequence for the order: within the efficient families only **Qwen3.5 up to 9B
 The two kernel items that unlock the most are **G in 2..8** (padding; upstream FoveaKV already has 4..8) and then
 **head_dim 512** (Gemma 4).
 
+## Step 1: `hgrt.generic` (2026-12-24)
+
+Done on `feat/generic`, ported from the paper runner (commit 850d36f) with no algorithm changes:
+- `generic/adapters.py`: dense and Qwen3.5-hybrid adapters, sliding-window layers (exact), exact chunked prefill; compressed
+  reads come from `hgrt.caches.make_cache(name, Hkv, cap)`.
+- `generic/graph.py`: `GraphDecoder`. `generic/decode.py`: greedy `generate` (graph decode is an argument, default off).
+- `generic/weights.py`, `w8_format.py`, `gguf_load.py`, `csrc/w8.cu`: int8 W8A16, FP8, Q8_0 GGUF and 8-bit MoE loading.
+  GGUF, FP8, MoE and the keep-8-bit mode (`FOVEAKV_W8_COMPUTE=w8`) were copied but **not run** here.
+- `cuda_sched.py` (blocking CUDA sync, copied from perf/decode).
+
+```python
+from hgrt import cuda_sched; cuda_sched.apply()
+from hgrt.generic import Runner, generate, stop_ids
+R = Runner(model_dir)                       # W8 / FP8 / GGUF directory
+snap = R.prefill(ids)                       # ids (T,) on the GPU
+out = generate(R, "dyn10", snap, max_new=64, stops=stop_ids(R), graph=True)
+```
+
+Which FoveaKV the reads use: `third_party/foveakv` by default, or `HGRT_FOVEAKV=<checkout>`. A read on a model whose GQA
+group the checkout's kernels do not support raises an error instead of returning wrong numbers.
+
+### Checks: emitted tokens against the paper runner
+
+`scripts/generic_parity.py`, one process per implementation, greedy tokens compared one by one, both reading with the
+**paper's FoveaKV** (`HGRT_FOVEAKV` = a copy of it). Records in `results/generic_parity/`. RTX 4050 6 GB, torch 2.11,
+transformers 5.22.1.
+
+| Model | Reads | Prompt | Decode | Result |
+|---|---|---|---|---|
+| Qwen3.5-0.8B (W8), GPU | bf16, dyn10, dyn5 | 3000 and 9000 tokens | eager and graph | 12 / 12 cases identical (64 tokens each) |
+| tiny Llama / Mistral / Qwen3 (W8), tiny Ministral sliding window, tiny Qwen2 G=7; CPU | bf16 | 600, and 600 with a 16-token decoded suffix | eager | 10 / 10 identical (32 tokens each) |
+
+Limits of this check: the prompt is source code and the continuations are short and similar across reads, so it checks that
+the port computes the same thing, not quality. The tiny models are random-weight adapter fixtures.
+
 ## What already works on any model
 
 | Piece | Where | Model-independent? | Notes |
