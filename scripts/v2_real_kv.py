@@ -30,7 +30,7 @@ cuda_sched.apply()
 os.environ["FOVEAKV_MODEL_DIR"] = os.path.abspath(a.model)
 from hgrt.generic import Runner  # noqa: E402
 
-torch.set_num_threads(2)
+torch.set_num_threads(1)
 R = Runner(a.model)
 ids = R.tok(open(a.book).read(), add_special_tokens=False)["input_ids"]
 assert len(ids) >= a.T, (len(ids), a.T)
