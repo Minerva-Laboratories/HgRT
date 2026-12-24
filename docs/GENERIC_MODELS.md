@@ -18,13 +18,13 @@ re-check against Google's files before adding them). Layer patterns and head siz
 from the transformers 5.22.1 configuration classes. "Stored" layers are the global attention layers that own a
 full-length cache. KiB/token is their 16-bit K + V.
 
-Kernel constraints today:
-- **HgRT's pinned FoveaKV** (`third_party/foveakv`, cb9521d): GQA group **G = 4 only**, head_dim 128 or 256. `hgrt.stack`,
-  `hgrt.dyn` and `csrc/dyn_kernels.cu` take G and D from it (G = 4 is a compile-time constant).
-- **The paper runner's FoveaKV** (newer, private): G in 4..8 (padded to 8 inside the kernels), head_dim 128 or 256; it also
-  has a different gain code and exact-region layout, so its compressed reads are not the same codec as the pinned one.
+Kernel constraints (since 2026-12-24 both codecs are selectable, `HGRT_FOVEAKV_CODEC`; see "FoveaKV codec v2" below):
+- **v1** (`third_party/foveakv`, cb9521d, the former pin): GQA group **G = 4 only**, head_dim 128 or 256.
+- **v2** (`third_party/foveakv_v2`, the paper runner's codec, local pin; default on this branch): G in 4..8 (padded to 8
+  inside the kernels), head_dim 128 or 256; different gain code and exact-region layout from v1.
+- `hgrt.stack` (SparsePage page selection) and the Qwen3.5 engine's window kernel stay G = 4 under both codecs.
 
-| Model | Stored layers (of total) | Other layers | Hkv | head_dim | G | KiB/token | Fits pinned (G=4) | Fits paper (G 4..8) |
+| Model | Stored layers (of total) | Other layers | Hkv | head_dim | G | KiB/token | Fits v1 (G=4) | Fits v2 (G 4..8) |
 |---|---|---|---|---|---|---|---|---|
 | Qwen3.5-0.8B / 2B | 6 of 24 | 18 Gated DeltaNet | 2 | 256 | 4 | 12 | yes | yes |
 | Qwen3.5-4B / 9B | 8 of 32 | 24 DeltaNet | 4 | 256 | 4 | 32 | yes | yes |
@@ -184,4 +184,81 @@ Emitted tokens, HgRT `hgrt.generic` vs the paper runner (64 tokens per case; rec
 | HgRT with its pinned FoveaKV, Qwen3.5-0.8B | 12 | 7 (all bf16 + some) | 4 (dyn10/dyn5 at 3K) | 1 (dyn5 T=9000 graph: CUDA stream-capture invalidated) |
 | HgRT with its pinned FoveaKV, tiny dense/SWA | 30 | 14 | 12 (compressed reads) | 4 (Qwen2 group 7: guard, as designed) |
 
-Reading: the port is exact (every case identical with the same FoveaKV). The pinned FoveaKV gives different compressed-read tokens because its codec differs from the paper's newer copy (expected, not a port error); bf16 is identical. One open bug: pinned dyn5 at 9K under graph capture fails with cudaErrorStreamCaptureInvalidated (no Xid; GPU unaffected) — to investigate.
+Reading: the port is exact (every case identical with the same FoveaKV). The pinned FoveaKV gives different compressed-read tokens because its codec differs from the paper's newer copy (expected, not a port error); bf16 is identical. The pinned dyn5 9K graph-capture error is fixed (see "FoveaKV codec v2" below).
+
+## FoveaKV codec v2 (2026-12-24)
+
+`HGRT_FOVEAKV_CODEC=v1|v2` picks the GQA FoveaKV codec. The default on this branch is **v2**, one codec per process
+(`hgrt.deps.foveakv_gpu()`, and `fg.CODEC` tells callers which one is loaded).
+- **v1** = `third_party/foveakv` (cb9521d), unchanged:
+  - GQA group 4;
+  - 8-bit gain over the prefill's per-head range;
+  - exact raw tail of 128..255 tokens; the graph read uses the coarse pass plus a delta pass.
+- **v2** = `third_party/foveakv_v2`. These are the FoveaKV paper runner's files at 850d36f, copied unmodified and pinned
+  locally only (`PIN.md`):
+  - GQA group 4..8 (padded to 8 in the kernels);
+  - fixed 10-bit log gain grid;
+  - exact first 128 and last 128 tokens; blocks are encoded as soon as they are complete;
+  - the reference read has no subtract-and-add: pass A, then selection, then a fine pass that marks the selected tokens, then pass B from the stored logits.
+
+### What reads the codes, and its v2 path
+| Part | v1 | v2 |
+|---|---|---|
+| `dyn<k>` (eager) | v1's `FoveaKV.attend` | v2's `FoveaKV.attend` (the reference) |
+| `dyn<k>-graph` (`DynGraph` / `DynGraphV2`) | coarse_tc + delta_tc, `select_topk` | pass A, `csrc/dyn_v2.cu` window (first block + last 128), `select_topk2`, fine pass, pass B, merge: the reference's steps inside one CUDA graph with the counts on the GPU; block encode captured (`encode_block_dev`) |
+| `dyn<k>-gread` (new) | the same graph read behind `append` / `attend` (any decode loop, e.g. `hgrt.generic`) | same |
+| `csrc/dyn_select.cu` | `select_topk` (G = 4, float k) | `select_topk2` (G = 4..8 template, token offset, k = ceil in double = the reference's `math.ceil`) |
+| `stack<rho>` (SparsePage pages + FoveaKV page pass) | as before | page 0 = v2's exact first block (never a candidate); the tail stays block-retired so pages are whole blocks; G = 4 only |
+| Qwen3.5 engine `dense_attn`, `third_party/sparsepage` | G = 4 | G = 4 (unchanged) |
+
+Mercurius (MLA) uses `foveakv_mla` / `packed_ops`, not this codec; nothing it serves changes.
+
+### Checks (RTX 4050 6 GB, every job capped and lock-held)
+| Check | Result |
+|---|---|
+| v1 unit tests (`test_dyn_graph`, `test_coarse_tc`, `test_stack`, `test_encode_graph`, `test_generic` with Qwen3.5-0.8B) | 20 passed, 2 skipped (v2-only) |
+| v1 end to end, old pin sequence (Qwen3.5-0.8B, bf16 / dyn10 / dyn5 / stack10 / dyn5-graph, 3K / 9K, eager / graph) vs the 12-24 pinned records | 19 / 20 identical; dyn5 9K graph errors without the GC guard; with the guard it runs and its 64 tokens equal the eager ones |
+| v2 graph == eager reference, synthetic (700 steps across encodes and a bucket change, G = 4 / 6 / 8, Hkv 2 / 4, k 10 % / 5 %) | hot sets identical every step (0 swaps of ~596K selections), outputs within 1.4e-6 relative, codes bit-identical |
+| v2 graph == eager reference, real PG-19 at 128K (Qwen3.5-0.8B layer 15, 256 steps; G = 6 / 8 from single-KV-head regroups) | G = 4 / 6 / 8 at k 5 % and 10 %: hot sets equal except one boundary tie in two of six runs (score gap < 1e-4); outputs within 2.7e-5 relative; codes bit-identical |
+| v2 stack graph == append + attend_kernel; all pages open == the reference over the 4-bit pages + exact parts | pass |
+| v2 end to end vs the paper runner's records (Qwen3.5-0.8B, bf16 / dyn10 / dyn5, 3K / 9K, eager / graph) | 12 / 12 identical |
+| v2 graph read end to end (`dyn10-gread`, `dyn5-gread`) vs the paper runner's `dyn10` / `dyn5` | before the fine-pass fix: 3K identical (4 / 4), dyn5 9K identical (2 / 2), dyn10 9K emitted token 0 (NaN, below). The rerun after the fix has not run yet |
+
+### Bugs found and fixed
+- **Graph capture invalidated (the pinned dyn5 9K error).** Python's cyclic GC freed an earlier `GraphDecoder` and its CUDA
+  graphs and pool in the middle of the next capture, because the decoder sits in a reference cycle through its segment
+  closures, and torch 2.11's `torch.cuda.graph` no longer collects before capturing.
+  - Fix: `cuda_sched.no_gc_capture` runs `gc.collect()` and then keeps the GC off during every HgRT capture
+    (`HGRT_CAPTURE_GC=0` disables the guard).
+  - Mechanism reproduced: `.local/cap_mech.py` shows a graph freed by `gc.collect()` inside another capture raising cudaErrorStreamCaptureInvalidated; with the guard it does not.
+- **NaN in the v2 graph read with many hot-list pads.** The hot list is padded with -1 up to `k_cap`. The paper's pass
+  kernel loads a lane's value gain only for tokens >= 0, so a pad inside the iteration count multiplies stale shared
+  memory by 0, which gives NaN when the stale value is not finite. The paper's own read never passes pads, so its results are unaffected.
+  - Fix: the fine pass iterates the device count k (from the select state).
+  - Regression test: `test_dyn_v2_fine_pass_pads_real`.
+
+### Train / serve consistency (read only)
+- **Mercurius Preview checkpoint.** Its `config.json` sets `kv_cache` format foveakv, gain_bits 8 with no `gain` key (= the per-prefill gain), 4 sinks, window 128, block 128.
+- **HgRT's MLA serving default.** It is the designed read: fixed 10-bit gain, 0 sinks, block-retired tail.
+  `fovea_read="0.3.1"` with `fovea_gain="prefill"` reproduces the Preview's trained regions and gain.
+- **Pipeline default (retraining / Glance).** Fixed 10-bit gain, 0 sinks, block-retired tail.
+- **Effect of moving the GQA codec to v2.** It changes nothing Mercurius serves, because Mercurius uses `foveakv_mla`. No training rollout through a GQA FoveaKV read was found.
+- **perf/agent.** The MTP head's `MtpFovea` there subclasses v1 internals: `_calibrate`, `_encode`, `_delta` and `delta_g16`, the last of which exists only in FoveaKV 985dd9a.
+  - Under v2 its regions and gain would change. Its drafts are verified, so the expected effect is on acceptance and speed, not on the output.
+
+### perf/agent: what needs rebasing (not modified)
+- `mercurius_packed._mtp_fovea` (`MtpFovea`): it relies on v1 internals. Either keep it on v1, or port it to v2's `_encode` / fine pass.
+- `state_io` `MTP_FKV_KEYS`: v2 adds `raw0`, `kfirst` and `vfirst`.
+- `cuda_sched.py`: an add/add conflict with `no_gc_capture`; keep both.
+- 24 commits since the merge base touch `packed_ops.cu`, `mercurius_packed.py`, `state_io.py`, `serve/*`, `d4_merge.cu`, `mla_fa.py` and `cuda_sched.py`.
+
+### What is left
+- Rerun `dyn10-gread` / `dyn5-gread` end to end against the paper records after the fine-pass fix (`par2` stage).
+- Speed and memory, v1 vs v2, in `experiments/codec_bench.py`:
+  - graph step time, persistent and working memory, at 32K and 128K;
+  - reads: dyn10 / dyn5 / stack10;
+  - v2 also at G = 6 / 8.
+  - The `bench` stage was not run yet, so there is no v2-vs-v1 speed claim.
+  - v2's passes are CUDA-core kernels; v1's graph read uses tensor-core coarse / delta kernels. If v2 is slower, the next step is tensor-core versions of v2's pass A / B.
+- Dense / sliding-window fixtures on v2 (`pard`).
+- `stack` and the Qwen3.5 engine's window kernel stay G = 4.
