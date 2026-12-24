@@ -108,6 +108,18 @@ transformers 5.22.1.
 Limits of this check: the prompt is source code and the continuations are short and similar across reads, so it checks that
 the port computes the same thing, not quality. The tiny models are random-weight adapter fixtures.
 
+**Not yet run (GPU was held by other jobs):**
+- Any compressed read through HgRT's own pinned FoveaKV (the default), including `stack10` and `dyn5-graph`. Only the
+  exact 16-bit path has run with the default checkout (CPU). Its compressed tokens need not match the paper runner's,
+  since the codec differs.
+- Graph decode and compressed reads on the dense / sliding-window fixtures, and a decoded suffix on a compressed read.
+- The GPU test `tests/test_generic.py::test_graph_equals_eager` (needs `HGRT_GENERIC_TEST_MODEL`); the CPU tests pass.
+
+To run the first two on this laptop (local helper, untracked; one capped job per stage, waits for the GPU locks, skips
+finished items): `.local/queue.sh pin dense sfx`; records land in `/media/alex/EXT_DISK/generic_logs/ids/`.
+
+Next is step 2 (streaming GQA prefill into the compressed cache).
+
 ## What already works on any model
 
 | Piece | Where | Model-independent? | Notes |
