@@ -1,6 +1,7 @@
 """Piecewise CUDA-graph decode of one token. Ported from the FoveaKV paper runner (gpu/runner.py, commit 850d36f); no algorithm changes."""
 import torch
 
+from ..cuda_sched import no_gc_capture
 from .adapters import Dense16, LinCache
 from .config import DEV
 
@@ -135,11 +136,12 @@ class GraphDecoder:
             torch.cuda.current_stream().wait_stream(st)
             self.pool = torch.cuda.graph_pool_handle()
             self.graphs = []
-            for fn in self.segs:
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=self.pool):
-                    fn()
-                self.graphs.append(g)
+            with no_gc_capture():                             # no garbage freed inside a capture (cuda_sched)
+                for fn in self.segs:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=self.pool):
+                        fn()
+                    self.graphs.append(g)
             for i, (c, r) in saved.items():                   # capture ran the segments: restore the true states
                 self.lin.layers[i].conv_states[0].copy_(c); self.lin.layers[i].recurrent_states[0].copy_(r)
             self.ids.fill_(tok); self.pos.fill_(pos)

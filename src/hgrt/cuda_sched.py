@@ -38,3 +38,25 @@ def current(device=0):
     cu.cuInit(0); cu.cuDeviceGet(ctypes.byref(dev), device)
     cu.cuDevicePrimaryCtxGetState(dev, ctypes.byref(flags), ctypes.byref(active))
     return {v: k for k, v in _FLAGS.items()}.get(flags.value & 7, flags.value), bool(active.value)
+
+
+class no_gc_capture:
+    """Around CUDA-graph captures: collect garbage first, keep Python's cyclic GC off until the capture ends
+    (HGRT_CAPTURE_GC=0 disables the guard). A dead object freed mid-capture (e.g. an earlier decoder's CUDA graphs and
+    their memory pool, held by a reference cycle) releases device memory inside the capture, which invalidates it
+    (cudaErrorStreamCaptureInvalidated); torch 2.11's torch.cuda.graph no longer collects before capturing."""
+
+    def __enter__(self):
+        import gc
+        self.on = os.environ.get("HGRT_CAPTURE_GC", "1") != "0"
+        self.was = gc.isenabled()
+        if self.on:
+            gc.collect()
+            gc.disable()
+        return self
+
+    def __exit__(self, *exc):
+        import gc
+        if self.on and self.was:
+            gc.enable()
+        return False
