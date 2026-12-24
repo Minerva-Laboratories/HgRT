@@ -11,11 +11,73 @@ Dense models (Llama, Mistral, Qwen3) come next with the same code. Each family's
 
 Goal: `hgrt` runs any standard open model with the FoveaKV and Glance reads, not only Mercurius. The method pieces are already model-independent. This note lists what exists, what's missing for composing them, and the order of work.
 
+## Step 0: released configs against the kernel constraints (2026-12-24)
+
+Sources: `config.json` of the official Hugging Face repos, except Gemma 2 / 3 (gated: read from the `unsloth/*` mirrors;
+re-check against Google's files before adding them). Layer patterns and head sizes that the JSON leaves to defaults are
+from the transformers 5.22.1 configuration classes. "Stored" layers are the global attention layers that own a
+full-length cache. KiB/token is their 16-bit K + V.
+
+Kernel constraints today:
+- **HgRT's pinned FoveaKV** (`third_party/foveakv`, cb9521d): GQA group **G = 4 only**, head_dim 128 or 256. `hgrt.stack`,
+  `hgrt.dyn` and `csrc/dyn_kernels.cu` take G and D from it (G = 4 is a compile-time constant).
+- **The paper runner's FoveaKV** (newer, private): G in 4..8 (padded to 8 inside the kernels), head_dim 128 or 256; it also
+  has a different gain code and exact-region layout, so its compressed reads are not the same codec as the pinned one.
+
+| Model | Stored layers (of total) | Other layers | Hkv | head_dim | G | KiB/token | Fits pinned (G=4) | Fits paper (G 4..8) |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B / 2B | 6 of 24 | 18 Gated DeltaNet | 2 | 256 | 4 | 12 | yes | yes |
+| Qwen3.5-4B / 9B | 8 of 32 | 24 DeltaNet | 4 | 256 | 4 | 32 | yes | yes |
+| Qwen3.5-27B | 16 of 64 | 48 DeltaNet | 4 | 256 | 6 | 64 | no | yes |
+| Qwen3.5-35B-A3B | 10 of 40 (MoE) | 30 DeltaNet | 2 | 256 | 8 | 20 | no | yes |
+| Mercurius-0.5-4B | 8 of 32 (MLA, rank 512) | 24 GDN-2 | 4 groups | 256 | 4 | latent | own engine (done) | own engine |
+| Gemma-2-2B | 13 of 26 | 13 sliding (W 4096) | 4 | 256 | 2 | 52 | no | no |
+| Gemma-2-9B | 21 of 42 | 21 sliding (W 4096) | 8 | 256 | 2 | 168 | no | no |
+| Gemma-3-1B | 4 of 26 | 22 sliding (W 512) | 1 | 256 | 4 | 4 | yes, needs Gemma adapter | yes, needs Gemma adapter |
+| Gemma-3-4B / 12B | 5 of 34 / 8 of 48 | sliding (W 1024) | 4 / 8 | 256 | 2 | 20 / 64 | no | no |
+| Gemma-3-27B | 10 of 62 | sliding (W 1024) | 16 | 128 | 2 | 80 | no | no |
+| Gemma-4-E2B | 3 stored (7 full of 35; last 20 layers share KV) | sliding (W 512) | 1 | **512** | 8 | 6 | no | no |
+| Gemma-4-E4B | 4 stored (7 full of 42; last 18 share KV) | sliding (W 512) | 2 | **512** | 4 | 16 | no | no |
+| Gemma-4-26B-A4B | 5 of 30 | sliding (W 1024; Hkv 8, D 256, G 2) | 2 | **512** | 8 | 20 | no | no |
+| Gemma-4-31B | 10 of 60 | sliding (W 1024; Hkv 16, D 256, G 2) | 4 | **512** | 8 | 80 | no | no |
+| Nemotron-Nano-9B-v2 | 4 of 56 | 27 Mamba-2, 25 MLP | 8 | 128 | 5 | 16 | no | yes |
+| Nemotron-3-Nano-4B | 4 of 42 | 21 Mamba-2, 17 MLP | 8 | 128 | 5 | 16 | no | yes |
+| Nemotron-3-Nano-30B-A3B | 6 of 52 | 23 Mamba-2, 23 MoE | 2 | 128 | **16** | 6 | no | no |
+| Nemotron-3-Super-120B | 8 of 88 | 40 Mamba-2, 40 MoE | 2 | 128 | **16** | 8 | no | no |
+| Nemotron-H-4B-Instruct-128K | 4 of 52 | 24 Mamba-2, 24 MLP | 8 | **96** | 4 | 12 | no | no |
+| Llama-3.1-8B, Mistral-7B (dense) | 32 of 32 | - | 8 | 128 | 4 | 128 | yes | yes |
+| Qwen3-8B (dense) | 36 of 36 | - | 8 | 128 | 4 | 144 | yes | yes |
+
+What each family needs:
+
+- **Qwen3.5**: nothing new up to 9B. 27B and 35B-A3B need the G = 6 / 8 kernels, i.e. moving HgRT's FoveaKV pin to a
+  release that has `FOVEAKV_GQA_GROUP` (and teaching `stack.py`, `dyn.py` and `dyn_kernels.cu` the same).
+- **Mercurius**: already served by `hgrt.mercurius_engine`; `hgrt.generic` does not load its MLA checkpoint.
+- **Gemma 2 / 3**: (a) G = 2: pad the query group to 4 (zero queries, outputs dropped); HgRT has no such padding yet.
+  (b) An adapter of its own: pre- and post-sublayer norms on both sublayers, sqrt(hidden) embedding scale, two RoPE bases
+  (local and global), attention scale from `query_pre_attn_scalar` rather than 1/sqrt(head_dim) (the kernels assume the
+  latter, so q must be pre-scaled), q/k norms (Gemma 3). (c) Gemma 2 also caps attention logits (50 x tanh(x / 50)), which the
+  compressed-read kernels cannot apply: Gemma 2 reads would differ from the model, so it goes last or stays exact.
+  Sliding layers reuse `Window16`; their window cache is large for 27B (416 MiB) and Gemma 2 (W 4096).
+- **Gemma 4**: global layers use **head_dim 512**, which neither kernel set supports (new kernel work, or a split of each
+  512-wide head into two 256-wide reads that share the softmax, which the current kernels cannot express). Also: partial
+  RoPE on global layers, `attention_k_eq_v` on 26B / 31B (global V = K), K/V shared across layers on E2B / E4B (one cache,
+  several query layers: the adapter needs attend without append), per-layer inputs on E2B / E4B.
+- **Nemotron**: its own forward loop (one sublayer per block: Mamba-2, attention, MLP or MoE), a recurrent-state adapter
+  (the mixer calls the same `get/update_conv_state` / `get/update_recurrent_state` API that `LinCache` implements; state
+  shapes differ), no RoPE. Nano-9B-v2 / 3-Nano-4B: G = 5 (paper kernels only). 30B / 120B: G = 16, split into two groups of
+  8 over the same K/V (two reads, or new kernels). H-4B: head_dim 96, unsupported (pad to 128 or skip).
+- **Dense** (Llama, Mistral, Qwen3): the dense adapter covers them; only the cache size limits context.
+
+Consequence for the order: within the efficient families only **Qwen3.5 up to 9B and Gemma-3-1B** fit the pinned kernels.
+The two kernel items that unlock the most are **G in 2..8** (padding; upstream FoveaKV already has 4..8) and then
+**head_dim 512** (Gemma 4).
+
 ## What already works on any model
 
 | Piece | Where | Model-independent? | Notes |
 |---|---|---|---|
-| FoveaKV caches (dyn5/dyn10, offloaded `-off` variants, gs/tq, KIVI, Quest, SpeCache) | `third_party/foveakv/gpu/foveakv_gpu.py` (`make(name, Hkv, Tmax)`) | Yes: they take K/V of shape (T, Hkv, D) | Constraints: GQA group of 4–8 (larger is padded to 8), head_dim 128 or 256. `prefill(k, v)` takes the whole prompt; `append(k, v)` takes any number of rows and encodes complete blocks as they fill |
+| FoveaKV caches (dyn5/dyn10, offloaded `-off` variants, gs/tq, KIVI, Quest, SpeCache) | `third_party/foveakv/gpu/foveakv_gpu.py` (`make(name, Hkv, Tmax)`) | Yes: they take K/V of shape (T, Hkv, D) | Constraints: see step 0 below (HgRT's pinned FoveaKV: GQA group 4 only; head_dim 128 or 256). `prefill(k, v)` takes the whole prompt; `append(k, v)` takes any number of rows and encodes complete blocks as they fill |
 | Glance / SparsePage page selection | `sparsepage.SparsePageCache`, and `hgrt.stack` (`stack10` = FoveaKV 2+2-bit pages + top 10% pages + bf16 window) | Yes: operates on per-head K/V pages | Its post-hoc quality on models not trained with it has been measured on Qwen3.5 only (SparsePage repo); to check per family |
 | Cache by name | `hgrt.caches.make_cache(name, Hkv, Tmax)` | Yes | One factory for all reads |
 | Model adapters: dense (Llama, Qwen3, Mistral, Ministral) and hybrid (Qwen3.5) | FoveaKV-paper `gpu/runner.py` (`Runner`) | Yes, per family | Used for the FoveaKV paper runs on 5 models from 0.8B to 31B. Loads 8-bit weight checkpoints (W8A16) or FP8 releases |
