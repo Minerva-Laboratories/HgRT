@@ -270,7 +270,7 @@ Mercurius (MLA) uses `foveakv_mla` / `packed_ops`, not this codec; nothing it se
 | dyn5-graph | 128K | 459.8 | 918.7 | 923.9 | 2.01x | 67.90 / 68.65 | 4.10 / 12.22 / 10.97 |
 | stack10 | 128K | 131.3 | | 146.4 | 1.11x | 71.96 / 72.71 | 16.70 / / 8.61 |
 
-Every dyn and stack row also has a workspace of 1.03 MiB at 32K and 4.02 MiB at 128K (the same for v1 and v2).
+Every dyn row also has a workspace of 1.03 MiB at 32K and 4.02 MiB at 128K (the same for v1 and v2); stack rows have none.
 
 v2 at G = 6 / 8 (single-KV-head regroups of the same layer, so Hkv 1):
 
