@@ -1,0 +1,10 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 5772 MiB):
+  Device 0: NVIDIA GeForce RTX 4050 Laptop GPU, compute capability 8.9, VMM: yes, VRAM: 5772 MiB
+layer 0: relative error 9.62e-03
+ggml_backend_cuda_graph_compute: CUDA graph warmup complete
+ggml_backend_cuda_graph_compute: CUDA graph warmup complete
+  8 experts, batch 1, cuda: median 0.308 ms; load 3.39 GB/s
+layer 39: relative error 1.13e-02
+ggml_backend_cuda_graph_compute: CUDA graph warmup complete
+ggml_backend_cuda_graph_compute: CUDA graph warmup complete
+  8 experts, batch 1, cuda: median 0.304 ms; load 3.31 GB/s

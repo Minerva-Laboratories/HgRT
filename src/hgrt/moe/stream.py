@@ -3,7 +3,7 @@
 Per layer and token: the router's ids split into VRAM hits (GPU kernel), host hits and NVMe misses (both
 computed on the CPU: StreamConfig.cpu_kernel); the next layer's predicted experts are submitted to the
 reader before this layer's misses are computed.  Every choice is an option.  The VRAM tier is bookkeeping
-only here (its experts are computed on the CPU) until the ggml path of gpu.py has run on a GPU."""
+only here (its experts are computed on the CPU) until gpu.py is wired in."""
 import time
 from dataclasses import dataclass
 

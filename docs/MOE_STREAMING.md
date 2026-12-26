@@ -56,7 +56,7 @@ PCIe (6.7 GB/s) is slower than the CPU on a missed expert, so misses are not upl
 | `gguf_index.py` | GGUF tensor table; byte ranges of each expert (no repacking, no extra disk) |
 | `csrc/moe_cpu.cpp`, `cpu.py` | CPU experts on ggml `vec_dot`, loaded from a llama.cpp build (`HGRT_GGML_DIR`) |
 | `csrc/moe_fast.cpp`, `cpu_fast.py` | repacked AVX-512 VNNI expert kernel: batched over experts and tokens, threaded |
-| `csrc/moe_ggml.cpp`, `gpu.py` | VRAM experts through ggml's own `mul_mat_id` (no kernel of ours); checked on the CPU backend, **GPU run pending** |
+| `csrc/moe_ggml.cpp`, `gpu.py` | VRAM experts through ggml's own `mul_mat_id` (no kernel of ours); checked on CPU and GPU |
 | `reader.py` | O_DIRECT record reads on a thread pool |
 | `policy.py`, `stream.py` | slot policies; one-layer step over the three tiers with prefetch |
 | `predict.py`, `sim.py` | next-router prediction; trace-driven tier simulation |
@@ -64,7 +64,7 @@ PCIe (6.7 GB/s) is slower than the CPU on a missed expert, so misses are not upl
 | `experiments/moe/gpu_run.sh`, `gpu_baseline.sh`, `req.py`, `gpu_check.py`, `bench_cpu.py` | GPU lock wrapper, llama.cpp arms, checks, CPU kernel benchmark |
 
 Not yet in HgRT: the Qwen3.5-MoE engine itself (GDN, attention, Q8_0 dense layers, tokeniser loop). `stream.py`
-computes its "VRAM" tier on the CPU until the ggml path has run on the GPU.
+still computes its "VRAM" tier on the CPU: wiring it to `gpu.py` is part of the engine work.
 
 ## 5. Glance + FoveaKV on this model
 
@@ -133,8 +133,9 @@ Best arm again with 6 threads (same prompts, `--n-cpu-moe 40 --moe-cache 2800 -t
 
 ### First CUDA kernel (removed)
 A plain fp32 CUDA kernel of ours matched the reference (6e-7) but took 1.4 ms per 8 experts (about 11 GB/s) on the
-GPU; upload was 6.5 GB/s. It is replaced by ggml's `mul_mat_id` (`gpu.py`), not yet run on the GPU. On ggml's CPU
-backend that graph is 1.7e-2 from the fp32 reference (int8 activations), as expected of ggml.
+GPU; upload was 6.5 GB/s. It is replaced by ggml's `mul_mat_id` (`gpu.py`). On the GPU (layers 0 and 39): 9.6e-3 and 1.1e-2 from the fp32
+reference (ggml's CPU backend: 1.7e-2), 0.31 ms per 8 experts at batch 1 (about 50 GB/s, 4.5x the removed kernel),
+slot load 3.3 to 3.4 GB/s through `ggml_backend_tensor_set` (6.5 GB/s from pinned memory), 133 MiB VRAM.
 
 ### CPU expert kernel (`bench_cpu.py`, `results/moe/cpu_kernel.txt`)
 Inventory: ggml's `vec_dot` for Q4_K/Q5_K/Q6_K in this llama.cpp build is AVX2-width (no `vpdpbusd` in q4_K); its
@@ -173,9 +174,7 @@ turned out too high.
 The miss path's compute is then about 10 % of the step; NVMe reading stays the bottleneck.
 
 ## 8. Next tests (smallest first)
-1. `gpu_run.sh OUT gpucheck 2G python experiments/moe/gpu_check.py`: ggml `mul_mat_id` on the GPU against the
-   reference, time per 8 experts, load rate. About 1 min of GPU, under 200 MiB VRAM.
-2. Engine end to end in HgRT against the 6-thread stock arm, same prompt and caps: tok/s, VRAM, host memory
+1. Engine end to end in HgRT against the 6-thread stock arm, same prompt and caps: tok/s, VRAM, host memory
    (persistent and working), NVMe MB per token (diskstats), prefetch cover, logit parity. No quality claim without
    official tasks; routing and experts are exact, only kernel rounding differs.
 

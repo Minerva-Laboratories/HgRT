@@ -36,10 +36,22 @@ def lib():
     return _lib
 
 
+def blocking_sync():
+    """Make the CUDA primary context sleep instead of spin-waiting (laptop CPU heat); HGRT_CUDA_SYNC=blocking,
+    the default here.  ggml does not read the variable, so it is set on the context before ggml starts it."""
+    if os.environ.get("HGRT_CUDA_SYNC", "blocking") == "blocking":
+        cuda = C.CDLL("libcuda.so.1")
+        rc = cuda.cuInit(0) or cuda.cuDevicePrimaryCtxSetFlags_v2(0, 4)
+        if rc:
+            raise RuntimeError(f"cannot set CUDA blocking sync: {rc}")
+
+
 class ExpertSlots:
     """n_slots experts of one tensor shape held by ggml; run() applies the selected slots to one vector."""
 
     def __init__(self, n_slots, types, d=2048, h=512, cuda=True):
+        if cuda:
+            blocking_sync()
         self.h = lib().moe_gg_new(int(cuda), n_slots, d, h, *types)
         if not self.h:
             raise RuntimeError("ggml backend or buffer allocation failed")
