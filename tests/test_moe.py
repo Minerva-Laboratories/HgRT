@@ -157,3 +157,32 @@ def test_ggml_slots(table, layer):
         ref += pj * (ws[2] @ (g / (1 + np.exp(-g)) * (ws[1] @ x)))
     assert rel(slots.run(ids, p, x), ref) < 0.03
     slots.close()
+
+
+def test_fast_coverage(monkeypatch):
+    from hgrt.moe import cpu_fast
+    monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: True)
+    ok = ((12, 512, 2048), (12, 512, 2048), (14, 2048, 512))
+    assert cpu_fast.supported(ok)
+    assert not cpu_fast.supported(ok[:2] + ((8, 2048, 512),))             # Q8_0 down
+    assert not cpu_fast.supported(((12, 520, 2048),) + ok[1:])
+    monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: False)
+    assert not cpu_fast.supported(ok)
+
+
+@real
+def test_stream_default_and_fallback(table, monkeypatch):
+    from hgrt.moe import cpu_fast
+    r = ExpertReader(table)
+    assert StreamConfig().cpu_kernel == "vnni"
+    assert all(ExpertStreamer(table, r).fast) == cpu_fast.cpu_supported()
+    assert not any(ExpertStreamer(table, r, StreamConfig(cpu_kernel="ggml")).fast)
+    monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: False)         # a CPU without AVX-512 VNNI
+    st = ExpertStreamer(table, r, StreamConfig(vram_slots=2, host_slots=4, prefetch=0))
+    assert not any(st.fast)
+    x = np.random.default_rng(0).standard_normal((1, 2048)).astype(np.float32)
+    ref = np.zeros_like(x)
+    s = table.slices(0, 5)
+    cpu.expert([plain(q[0], q[1]) for q in s.parts], [q[2] for q in s.parts], x, [0], [1.0], ref)
+    assert rel(st.step(0, x, [5], [1.0]), ref) < 2e-6
+    r.close()

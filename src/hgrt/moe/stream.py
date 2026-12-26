@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import cpu
+from . import cpu, cpu_fast
 from .policy import Slots
 
 
@@ -22,7 +22,8 @@ class StreamConfig:
     prefetch: int = 8             # predicted experts of the next layer to read ahead; 0 = off
     queue_depth: int = 4
     direct: bool = True
-    cpu_kernel: str = "ggml"      # "vnni": repack on entry to the pool, one batched call per layer (cpu_fast)
+    cpu_kernel: str = "vnni"      # repack on entry to the pool, one batched call per layer (cpu_fast); layers
+                                  # or CPUs it does not cover use "ggml", which can also be asked for
     cpu_threads: int = 2          # of the "vnni" kernel (process-wide)
 
 
@@ -34,14 +35,12 @@ class ExpertStreamer:
         self.data = {}            # (layer, expert) -> [gate, up, down] bytes (host or "VRAM" resident)
         self.flight = {}          # (layer, expert) -> future
         self.spare = {}           # shapes -> repacked buffers of evicted experts
-        if cfg.cpu_kernel == "vnni":
-            from . import cpu_fast
-            self.fast = cpu_fast
-            cpu_fast.threads(cfg.cpu_threads)
-        elif cfg.cpu_kernel != "ggml":
+        if cfg.cpu_kernel not in ("vnni", "ggml"):
             raise ValueError(f"cpu_kernel: {cfg.cpu_kernel!r}")
-        else:
-            self.fast = None
+        self.fast = [cfg.cpu_kernel == "vnni" and cpu_fast.supported(self._shapes(l))        # per layer
+                     for l in range(table.n_layers)]
+        if any(self.fast):
+            cpu_fast.threads(cfg.cpu_threads)
         self.stats = dict(vram=0, host=0, miss=0, prefetched=0, used_prefetch=0, wait_s=0.0, cpu_s=0.0, repack_s=0.0)
 
     def prefetch(self, layer, ids):
@@ -63,11 +62,11 @@ class ExpertStreamer:
         t = time.perf_counter()
         rec = f.result()
         self.stats["wait_s"] += time.perf_counter() - t
-        if self.fast:
+        if self.fast[layer]:
             shapes = self._shapes(layer)
             free = self.spare.get(shapes)
             t = time.perf_counter()
-            packed = self.fast.repack(rec, shapes, free.pop() if free else None)
+            packed = cpu_fast.repack(rec, shapes, free.pop() if free else None)
             self.stats["repack_s"] += time.perf_counter() - t
             self.reader.release(rec)
             rec = packed
@@ -92,7 +91,7 @@ class ExpertStreamer:
         for k in (out, e):
             if k is not None and k not in v and k not in h and (layer, k) in self.data:
                 rec = self.data.pop((layer, k))
-                if self.fast:
+                if self.fast[layer]:
                     self.spare.setdefault(self._shapes(layer), []).append(rec)
                 else:
                     self.reader.release(rec)
@@ -111,16 +110,17 @@ class ExpertStreamer:
             tier = "vram" if e in self.vram[layer] else "host" if e in self.host[layer] else "miss"
             self.stats[tier] += 1
             rec = self._bytes(layer, e)
-            if self.fast:
+            if self.fast[layer]:
                 recs.append(rec)
                 continue
             t = time.perf_counter()
             cpu.expert(rec, types, x, [0], [p[j]], y)
             self.stats["cpu_s"] += time.perf_counter() - t
-        if self.fast:
+        if self.fast[layer]:
             t = time.perf_counter()
             x32 = np.ascontiguousarray(x, np.float32)
-            self.fast.ffn(recs, types, x32, np.asarray([p[j] for j in order], np.float32)[:, None], y)
+            cpu_fast.ffn(recs, types, x32, np.asarray([p[j] for j in order], np.float32)[:, None], y,
+                         h=self._shapes(layer)[0][1])
             self.stats["cpu_s"] += time.perf_counter() - t
         for e in ids:
             self._place(layer, e, set(ids))

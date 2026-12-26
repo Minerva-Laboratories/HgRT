@@ -160,7 +160,8 @@ Microseconds per expert (median of single calls 1 ms apart, 6 random experts of 
   size. It pays after about 5 uses at batch 1, or is free on an idle core. Not measured inside the streaming loop.
 - Fusing gate and up into one memory pass was not done: they are separate tensors, so it saves no bytes read.
   Overlap with GPU compute needs the engine.
-- `StreamConfig(cpu_kernel="vnni", cpu_threads=2)` selects it; the default stays `ggml`.
+- Default: `StreamConfig(cpu_kernel="vnni", cpu_threads=2)`; `"ggml"` is the option. A CPU without AVX-512
+  F/BW/VL/VNNI, or a layer whose expert tensors are not Q4_K/Q5_K/Q6_K, falls back to ggml by itself.
 
 ## 7. Estimate for this design [E, not measured]
 Per token, 36 fixed VRAM slots and 52 host slots: NVMe 70 MB at 2.0 to 2.3 GB/s = 31 to 35 ms (less what prefetch

@@ -1,5 +1,5 @@
 """AVX-512 VNNI expert kernel (csrc/moe_fast.cpp): repack once, then batched, threaded FFN calls.
-Needs avx512f/bw/vnni (Zen 4, Ice Lake and later)."""
+Needs AVX-512 F/BW/VL/VNNI (Zen 4, Ice Lake and later) and covers Q4_K, Q5_K and Q6_K; see supported()."""
 import ctypes as C
 import hashlib
 import os
@@ -14,6 +14,24 @@ _lib = None
 
 class _Traits(C.Structure):
     _fields_ = [("from_float", C.c_void_p), ("vec_dot", C.c_void_p), ("vec_dot_type", C.c_int), ("nrows", C.c_int64)]
+
+
+TYPES = (12, 13, 14)                       # ggml ids: Q4_K, Q5_K, Q6_K
+_FLAGS = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx2", "f16c"}
+
+
+def cpu_supported():
+    try:
+        with open("/proc/cpuinfo") as f:
+            flags = next((l for l in f if l.startswith("flags")), "")
+    except OSError:
+        return False
+    return _FLAGS <= set(flags.split())
+
+
+def supported(shapes):
+    """shapes = ((type, rows, row_len), ...) of one layer's gate, up, down: can this kernel run them here?"""
+    return cpu_supported() and all(t in TYPES and M % 16 == 0 and K % 256 == 0 for t, M, K in shapes)
 
 
 def lib():
