@@ -20,9 +20,9 @@ for l in /media/alex/EXT_DISK/GPU_LOCK_*; do
   else echo "GPU locked: $l"; exit 1; fi
 done
 ( set -C; echo "moe-stream llama.cpp baseline pid $$ $(date)" > "$LOCK" )
-"$W" "$out/watch" 1150 $UNIT > "$out/watch.out" 2>&1 & WP=$!
+setsid "$W" "$out/watch" 1150 $UNIT > "$out/watch.out" 2>&1 & WP=$!
 cleanup() { systemctl --user stop $UNIT 2>/dev/null || true
-            local kids; kids=$(pgrep -P $WP || true); kill $WP $kids 2>/dev/null || true; rm -f "$LOCK"; }
+            kill -- -$WP 2>/dev/null || true; rm -f "$LOCK"; }
 trap cleanup EXIT
 K=$(grep -l k10temp /sys/class/hwmon/hwmon*/name | head -1); K=${K%name}temp1_input
 sectors() { awk '$3=="nvme0n1"{print $6}' /proc/diskstats; }
@@ -36,7 +36,7 @@ for arm in "$@"; do
     -p StandardOutput=file:"$out/$tag.server.log" -p StandardError=inherit -E LD_LIBRARY_PATH=$B \
     -E GGML_CUDA_MOE_CACHE_RESERVE_MB=300 -E HGRT_CUDA_SYNC=blocking \
     "$B/llama-server" -m "$M" -ngl 99 --n-cpu-moe "$nc" --moe-cache "$cache" --no-repack --fit off -c 2048 -np 1 \
-    -t 2 -tb 2 --poll 0 -fa on --no-warmup --port 8099 --host 127.0.0.1 -lv 4
+    -t "${THREADS:-2}" -tb "${THREADS:-2}" --poll 0 -fa on --no-warmup --port 8099 --host 127.0.0.1 -lv 4
   ( while systemctl --user is-active -q $UNIT; do
       p=$(systemctl --user show -p MainPID --value $UNIT)
       echo "$(date +%T) rss_kB $(awk '/^VmRSS/{print $2}' /proc/$p/status 2>/dev/null) anon_kB $(awk '/^RssAnon/{print $2}' /proc/$p/status 2>/dev/null) vram_MiB $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) cpu_C $(( $(cat $K) / 1000 )) gpu_C $(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader)"

@@ -64,14 +64,3 @@ extern "C" void moe_expert(const void * gate, const void * up, const void * down
     matmul(td, (const uint8_t *)down, d, h, g.data(), n, o.data(), q);
     for (int i = 0; i < n; ++i) for (int k = 0; k < d; ++k) y[(size_t)idx[i] * d + k] += p[i] * o[(size_t)i * d + k];
 }
-
-// decode check of moe_quant.h (the CUDA kernel's decoder) on the host
-#include "moe_quant.h"
-extern "C" void moe_hd_matvec(int type, const void * w, int M, int K, const float * x, float * out) {
-    const int nv = moe_block_values(type), nb = moe_block_bytes(type);
-    for (int m = 0; m < M; ++m) {
-        float s = 0;
-        for (int i = 0; i < K / nv; ++i) s += moe_block_dot(type, (const uint8_t *)w + ((size_t)m * (K / nv) + i) * nb, x + i * nv);
-        out[m] = s;
-    }
-}

@@ -1,60 +1,52 @@
-"""GPU check of csrc/moe_gemv.cu against the ggml-dequantised reference, plus the slot upload rate.
-NOT YET RUN.  Needs the GPU lock; about 1 minute and under 200 MiB of VRAM."""
+"""The ggml mul_mat_id expert path on the GPU (csrc/moe_ggml.cpp: ggml's own quantised CUDA kernels) against
+the dequantised fp32 reference, on 8 experts of layers 0 and 39; time per call and expert upload rate.
+
+Needs the GPU lock and gpu_watch (gpu_run.sh).  MOE_CPU=1 runs the same graph on ggml's CPU backend (check only).
+"""
 import os
+import sys
 import time
 
 import numpy as np
-import torch
-from torch.utils.cpp_extension import load
 
-import hgrt.moe
-from hgrt.moe import cpu
+from hgrt.moe import gpu
+from hgrt.moe.cpu import dequant
 from hgrt.moe.gguf_index import GGUF, ExpertTable
 
-src = os.path.join(os.path.dirname(hgrt.moe.__file__), "csrc", "moe_gemv_torch.cu")
-bd = os.path.expanduser("~/.cache/hgrt/moe_gemv")
-os.makedirs(bd, exist_ok=True)
-ext = load("hgrt_moe_gemv", [src], build_directory=bd, extra_cuda_cflags=["-O3", "--use_fast_math",
-                                                                         "-allow-unsupported-compiler"])
-path = os.environ.get("HGRT_MOE_GGUF", os.path.expanduser("~/models-nvme/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"))
+cuda = not os.environ.get("MOE_CPU")
+path = os.environ.get("HGRT_MOE_GGUF", "/home/alex/models-nvme/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
 table = ExpertTable(GGUF(path))
-raw = np.memmap(path, np.uint8, "r")
-torch.manual_seed(0)
-for layer in (0, 39):                     # 39 has a Q6_K down matrix
-    n = 8
+rng = np.random.default_rng(0)
+f = open(path, "rb", buffering=0)
+n = 8
+for layer in (0, 39):
+    parts = table.slices(layer, 0).parts
     recs = []
     for e in range(n):
-        s = table.slices(layer, e).parts
-        recs.append(np.concatenate([raw[o:o + size] for o, size, *_ in s]))
-    parts = table.slices(layer, 0).parts
-    host = torch.from_numpy(np.stack(recs)).pin_memory()
-    slots = host.cuda()
-    x = torch.randn(2048)
-    p = torch.full((n,), 1.0 / n)
-    y = torch.zeros(2048, device="cuda")
-    ext.moe_ffn(slots, list(range(n)), p.tolist(), parts[0][1], parts[0][1] + parts[1][1], parts[0][2], parts[1][2],
-                parts[2][2], x.cuda(), 512, y)
-    ref = np.zeros(2048, np.float32)
-    for e in range(n):
-        ws = [cpu.dequant(t, recs[e][off:off + size], rows * k).reshape(rows, k) for off, (_, size, t, rows, k) in
-              zip((0, parts[0][1], parts[0][1] + parts[1][1]), parts)]
-        g, u = ws[0] @ x.numpy(), ws[1] @ x.numpy()
-        ref += float(p[e]) * (ws[2] @ (g / (1 + np.exp(-g)) * u))
-    err = np.linalg.norm(y.cpu().numpy() - ref) / np.linalg.norm(ref)
-    print(f"layer {layer}: relative error {err:.2e}", flush=True)
-    for _ in range(3):
-        torch.cuda.synchronize()
-        t = time.perf_counter()
-        for _ in range(50):
-            ext.moe_ffn(slots, list(range(n)), p.tolist(), parts[0][1], parts[0][1] + parts[1][1], parts[0][2],
-                        parts[1][2], parts[2][2], x.cuda(), 512, y)
-        torch.cuda.synchronize()
-        print(f"  8 experts, batch 1: {(time.perf_counter() - t) / 50 * 1e3:.3f} ms", flush=True)
-    dst = torch.empty_like(slots)
-    torch.cuda.synchronize()
+        rec = []
+        for off, nb, *_ in table.slices(layer, e).parts:
+            f.seek(off)
+            rec.append(np.frombuffer(f.read(nb), np.uint8).copy())
+        recs.append(rec)
+    slots = gpu.ExpertSlots(n, [q[2] for q in parts], cuda=cuda)
     t = time.perf_counter()
-    for _ in range(20):
-        for j in range(n):
-            dst[j].copy_(host[j], non_blocking=True)
-    torch.cuda.synchronize()
-    print(f"  upload {20 * n * host.shape[1] / (time.perf_counter() - t) / 1e9:.2f} GB/s per 1.9 MB record", flush=True)
+    for e in range(n):
+        slots.load(e, recs[e])
+    up = sum(x.nbytes for r in recs for x in r) / (time.perf_counter() - t) / 1e9
+    x = rng.standard_normal(2048).astype(np.float32)
+    p = np.full(n, 1 / n, np.float32)
+    ref = np.zeros(2048, np.float32)
+    for rec, pe in zip(recs, p):
+        g_, u_, d_ = [dequant(q[2], b, q[3] * q[4]).reshape(q[3], q[4]) for b, q in zip(rec, parts)]
+        g = g_ @ x
+        ref += pe * (d_ @ (g / (1 + np.exp(-g)) * (u_ @ x)))
+    y = slots.run(np.arange(n), p, x)
+    print(f"layer {layer}: relative error {np.linalg.norm(y - ref) / np.linalg.norm(ref):.2e}", flush=True)
+    ts = []
+    for _ in range(100 if cuda else 3):
+        t = time.perf_counter()
+        slots.run(np.arange(n), p, x)
+        ts.append(time.perf_counter() - t)
+    where = "cuda" if cuda else "cpu"
+    print(f"  {n} experts, batch 1, {where}: median {np.median(ts) * 1e3:.3f} ms; load {up:.2f} GB/s", flush=True)
+    slots.close()

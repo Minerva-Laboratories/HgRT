@@ -19,7 +19,7 @@ def lib():
     if _lib is not None:
         return _lib
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc")
-    src = [os.path.join(here, n) for n in ("moe_cpu.cpp", "moe_quant.h")]
+    src = [os.path.join(here, n) for n in ("moe_cpu.cpp",)]
     tag = hashlib.sha1(b"".join(open(s, "rb").read() for s in src)).hexdigest()[:12]
     bd = os.path.join(os.environ.get("HGRT_BUILD_DIR", os.path.expanduser("~/.cache/hgrt")), "moe")
     os.makedirs(bd, exist_ok=True)
@@ -36,7 +36,6 @@ def lib():
     L.moe_dequant.argtypes = [i, vp, vp, i64]
     L.moe_matmul.argtypes = [i, vp, i, i, vp, i, vp]
     L.moe_expert.argtypes = [vp, vp, vp, i, i, i, i, i, vp, vp, vp, i, vp]
-    L.moe_hd_matvec.argtypes = [i, vp, i, i, vp, vp]
     _lib = L
     return L
 

@@ -55,15 +55,16 @@ PCIe (6.7 GB/s) is slower than the CPU on a missed expert, so misses are not upl
 |---|---|
 | `gguf_index.py` | GGUF tensor table; byte ranges of each expert (no repacking, no extra disk) |
 | `csrc/moe_cpu.cpp`, `cpu.py` | CPU experts on ggml `vec_dot`, loaded from a llama.cpp build (`HGRT_GGML_DIR`) |
-| `csrc/moe_quant.h`, `csrc/moe_gemv.cu(+_torch.cu)` | Q4_K/Q5_K/Q6_K/Q8_0 block decoders; CUDA expert kernel (**not yet run**) |
+| `csrc/moe_fast.cpp`, `cpu_fast.py` | repacked AVX-512 VNNI expert kernel: batched over experts and tokens, threaded |
+| `csrc/moe_ggml.cpp`, `gpu.py` | VRAM experts through ggml's own `mul_mat_id` (no kernel of ours); checked on the CPU backend, **GPU run pending** |
 | `reader.py` | O_DIRECT record reads on a thread pool |
 | `policy.py`, `stream.py` | slot policies; one-layer step over the three tiers with prefetch |
 | `predict.py`, `sim.py` | next-router prediction; trace-driven tier simulation |
 | `experiments/moe/trace.py`, `analyze.py` | CPU routing trace of the whole model, layer by layer |
-| `experiments/moe/gpu_baseline.sh`, `req.py`, `gpu_check.py` | llama.cpp arms; GPU kernel check |
+| `experiments/moe/gpu_run.sh`, `gpu_baseline.sh`, `req.py`, `gpu_check.py`, `bench_cpu.py` | GPU lock wrapper, llama.cpp arms, checks, CPU kernel benchmark |
 
 Not yet in HgRT: the Qwen3.5-MoE engine itself (GDN, attention, Q8_0 dense layers, tokeniser loop). `stream.py`
-computes its "VRAM" tier on the CPU until the CUDA kernel has run.
+computes its "VRAM" tier on the CPU until the ggml path has run on the GPU.
 
 ## 5. Glance + FoveaKV on this model
 
@@ -127,22 +128,56 @@ Build 10846, `-ngl 99 --no-repack -c 2048 -t 2`, mmap, 5 GB unit cap, ~465-token
 
 Decode reads the NVMe at about 0.75 GB/s in every arm, the rate of the mmap test above: page faults are the limit.
 
+Best arm again with 6 threads (same prompts, `--n-cpu-moe 40 --moe-cache 2800 -t 6`): decode 6.45 / 7.12 tok/s
+(2 threads: 5.5 / 6.4), prefill 26.5 / 28.8, NVMe 136 / 107 MB per token, VRAM 5379 MiB, CPU peak 76 C.
+
+### First CUDA kernel (removed)
+A plain fp32 CUDA kernel of ours matched the reference (6e-7) but took 1.4 ms per 8 experts (about 11 GB/s) on the
+GPU; upload was 6.5 GB/s. It is replaced by ggml's `mul_mat_id` (`gpu.py`), not yet run on the GPU. On ggml's CPU
+backend that graph is 1.7e-2 from the fp32 reference (int8 activations), as expected of ggml.
+
+### CPU expert kernel (`bench_cpu.py`, `results/moe/cpu_kernel.txt`)
+Inventory: ggml's `vec_dot` for Q4_K/Q5_K/Q6_K in this llama.cpp build is AVX2-width (no `vpdpbusd` in q4_K); its
+repacked kernels cover Q4_0/Q4_K for dense matrices, not Q5_K/Q6_K experts; llamafile sgemm has no K-quants;
+HgRT has no CPU kernels. New: `moe_fast.cpp`, 16 rows interleaved, AVX-512 VNNI, gate/up/SiLU/down per expert,
+all missed experts of a layer and up to any number of tokens in one threaded call. Activations and integer sums are
+ggml's, and outputs differ from the `vec_dot` path by < 2e-6 (tests).
+
+Microseconds per expert (median of single calls 1 ms apart, 6 random experts of 40 per call, layers 0 / 20 / 39):
+
+| kernel | batch 1 | batch 4 |
+|---|---|---|
+| ggml `vec_dot`, 1 thread | 118 / 112 / 114 | 417 / 396 / 363 |
+| new, 1 thread | 66 / 57 / 59 | 99 / 96 / 107 |
+| new, 2 threads | 51 / 48 / 52 | 72 / 62 / 63 |
+| new, 6 threads | 61 / 63 / 60 | 60 / 60 / 59 |
+
+- Batch 1 is limited by DRAM: 2 threads reach 37 to 40 GB/s and 6 add nothing (the machine reads 32 to 43 GB/s).
+  Keep 2 threads at batch 1. Pinning made 6 threads worse.
+- With 12 ms between calls every kernel is slower (new: about 165 us per expert at batch 1, ggml 197): the DRAM and
+  fabric clocks drop when idle. The decode gap between layers should be about 0.5 ms; to be confirmed in the engine.
+- Repacking: 0.3 ms per expert into reused buffers (6 to 7 GB/s, 1 thread), 1 ms into fresh pages; 1.04 to 1.05x
+  size. It pays after about 5 uses at batch 1, or is free on an idle core. Not measured inside the streaming loop.
+- Fusing gate and up into one memory pass was not done: they are separate tensors, so it saves no bytes read.
+  Overlap with GPU compute needs the engine.
+- `StreamConfig(cpu_kernel="vnni", cpu_threads=2)` selects it; the default stays `ggml`.
+
 ## 7. Estimate for this design [E, not measured]
 Per token, 36 fixed VRAM slots and 52 host slots: NVMe 70 MB at 2.0 to 2.3 GB/s = 31 to 35 ms (less what prefetch
-hides); 127 CPU experts = 14 core-ms (3 to 7 ms on several cores); GPU mixers, dense layers and VRAM experts about
+hides); 127 CPU experts = about 6 ms with the new kernel on 2 threads (15 ms with ggml on 1); GPU mixers, dense layers and VRAM experts about
 20 ms; hand-offs a few ms. About 50 to 65 ms serial, 15 to 20 tok/s, against 6.4 measured for the best stock arm
 under the same caps. The GPU terms are untested, and the earlier desk estimate for stock llama.cpp (9 to 15 tok/s)
 turned out too high.
 
+The miss path's compute is then about 10 % of the step; NVMe reading stays the bottleneck.
+
 ## 8. Next tests (smallest first)
-1. `experiments/moe/gpu_check.py`: CUDA expert kernel against the reference, time per 8 experts, upload GB/s.
-   About 1 to 2 min of GPU, under 200 MiB VRAM. Compiling the torch binding needs more than the 1.5 GB job cap.
-2. llama.cpp best arm again with 6 threads and a larger memory cap: the fair upper baseline.
-3. Engine end to end in HgRT against that arm, same prompt and caps: tok/s, VRAM, host memory (persistent and
-   working), NVMe MB per token (diskstats), prefetch cover, logit parity. No quality claim without official tasks;
-   routing and experts are exact, only kernel rounding differs.
+1. `gpu_run.sh OUT gpucheck 2G python experiments/moe/gpu_check.py`: ggml `mul_mat_id` on the GPU against the
+   reference, time per 8 experts, load rate. About 1 min of GPU, under 200 MiB VRAM.
+2. Engine end to end in HgRT against the 6-thread stock arm, same prompt and caps: tok/s, VRAM, host memory
+   (persistent and working), NVMe MB per token (diskstats), prefetch cover, logit parity. No quality claim without
+   official tasks; routing and experts are exact, only kernel rounding differs.
 
 ## 9. Engine work left
 Qwen3.5-MoE in HgRT: Gated DeltaNet and attention (kernels exist), batch-1 GEMVs for Q8_0 (exist) and Q6_K lm_head
-(missing), router and shared expert on the GPU, hand-off of the activation to the CPU, pinned host pool, then
-tensor-core expert kernels.
+(missing), router and shared expert on the GPU, hand-off of the activation to the CPU, pinned host pool.
