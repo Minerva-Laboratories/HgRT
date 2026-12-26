@@ -1,0 +1,285 @@
+"""The routed experts of all layers across three tiers, as the engine uses them.
+
+VRAM: per layer a fixed set of slots computed by ggml's mul_mat_id (gpu.ExpertSlots), filled once from the
+routes seen in the prompt.  Host: repacked records under a slot policy, computed by the AVX-512 kernel.
+NVMe: O_DIRECT reads; a miss is computed on the CPU and enters the host pool.  Routing and experts are exact."""
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import numpy as np
+
+from . import cpu, cpu_fast, gpu
+from .policy import Slots
+
+
+_ROW0 = np.zeros(1, np.int32)
+
+
+class Tiers:
+    def __init__(self, table, reader, host_slots=56, host_policy="heat", prefetch=8, cpu_threads=6,
+                 spin_us=200, pack_threads=8, cpu_kernel="ggml"):
+        self.table, self.reader = table, reader
+        self.work = ThreadPoolExecutor(cpu_threads)         # "ggml" kernel: one expert per task
+        self.loader = ThreadPoolExecutor(pack_threads)      # read + repack off the decode thread
+        self.n_prefetch = prefetch
+        L = table.n_layers
+        self.host = [Slots(host_slots, host_policy) for _ in range(L)]
+        self.data = {}                              # (layer, expert) -> repacked record
+        self.flight = [dict() for _ in range(L)]    # expert -> read future
+        self.dead = []                              # prefetched, not used: buffers to reuse
+        self.spare = {}                             # shapes -> repacked buffers of evicted records
+        self.shapes = [tuple((s[2], s[3], s[4]) for s in table.slices(l, 0).parts) for l in range(L)]
+        self.types = [[s[0] for s in sh] for sh in self.shapes]
+        self.h = [sh[0][1] for sh in self.shapes]
+        if cpu_kernel not in ("ggml", "vnni"):
+            raise ValueError(f"cpu_kernel: {cpu_kernel!r}")
+        self.fast = cpu_kernel == "vnni"            # repacked records; "ggml" keeps the file's bytes
+        if self.fast:
+            if not all(cpu_fast.supported(s) for s in self.shapes):
+                raise RuntimeError("the vnni expert kernel does not cover this CPU or these expert types")
+            cpu_fast.threads(cpu_threads, spin_us=spin_us)
+        self.vram = [dict() for _ in range(L)]      # expert -> slot
+        self.slots = None                           # per layer gpu.ExpertSlots
+        self.reset_stats()
+
+    def reset_stats(self):
+        self.stats = dict(vram=0, host=0, miss=0, prefetched=0, used_prefetch=0, read_wait_s=0.0, cpu_s=0.0,
+                          gpu_wait_s=0.0)
+        self.reader.bytes_read = self.reader.reads = 0
+
+    # ---- host pool ------------------------------------------------------------------------------------------
+    def _load(self, layer, e):
+        """(loader thread) read one record and repack it."""
+        raw = self.reader.submit(layer, e).result()
+        if not self.fast:
+            return raw
+        shapes = self.shapes[layer]
+        try:
+            buf = self.spare[shapes].pop()
+        except (KeyError, IndexError):
+            buf = None
+        out = cpu_fast.repack(raw, shapes, buf)
+        self.reader.release(raw)
+        return out
+
+    def _free(self, layer, rec):
+        """a record nobody holds: its buffers are reused."""
+        if self.fast:
+            self.spare.setdefault(self.shapes[layer], []).append(rec)
+        else:
+            self.reader.release(rec)
+
+    def _submit(self, layer, e):
+        return self.loader.submit(self._load, layer, e)
+
+    def prefetch(self, layer, ids):
+        f, v = self.flight[layer], self.vram[layer]
+        for e in ids[: self.n_prefetch]:
+            e = int(e)
+            if e not in f and e not in v and (layer, e) not in self.data:
+                f[e] = self._submit(layer, e)
+                self.stats["prefetched"] += 1
+
+    def _sweep(self, layer):
+        """reads of this layer that no token asked for: reuse their buffers when they finish."""
+        self.dead += [(layer, f) for f in self.flight[layer].values()]
+        self.flight[layer] = {}
+        keep = []
+        for l, f in self.dead:
+            if f.done():
+                self._free(l, f.result())
+            else:
+                keep.append((l, f))
+        self.dead = keep
+
+    def _records(self, layer, ids):
+        """repacked records of `ids` (any tier below VRAM); misses are read together, then enter the pool."""
+        recs, pend = {}, {}
+        for e in ids:
+            r = self.data.get((layer, e))
+            if r is not None:
+                recs[e] = r
+                self.stats["host"] += 1
+                continue
+            self.stats["miss"] += 1
+            f = self.flight[layer].pop(e, None)
+            if f is not None:
+                self.stats["used_prefetch"] += 1
+            else:
+                f = self._submit(layer, e)
+            pend[e] = f
+        t = time.perf_counter()
+        for e, f in pend.items():
+            recs[e] = f.result()
+        self.stats["read_wait_s"] += time.perf_counter() - t
+        return recs
+
+    def _one(self, layer, rec, x, p):
+        out = np.zeros((1, x.shape[1]), np.float32)
+        cpu.expert(rec, self.types[layer], x, _ROW0, [p], out)
+        return out
+
+    def _stream(self, layer, es, pe, x, y):
+        """"ggml" kernel, one token: resident records start at once, misses as their reads land."""
+        recs, pend, jobs = {}, {}, {}
+        for e in es:
+            r = self.data.get((layer, e))
+            if r is not None:
+                self.stats["host"] += 1
+                recs[e] = r
+                jobs[e] = self.work.submit(self._one, layer, r, x, pe[e])
+                continue
+            self.stats["miss"] += 1
+            f = self.flight[layer].pop(e, None)
+            if f is None:
+                f = self._submit(layer, e)
+            else:
+                self.stats["used_prefetch"] += 1
+            pend[f] = e
+        t = time.perf_counter()
+        for f in as_completed(pend):
+            e = pend[f]
+            recs[e] = f.result()
+            jobs[e] = self.work.submit(self._one, layer, recs[e], x, pe[e])
+        t1 = time.perf_counter()
+        for e in es:                                   # fixed order: the float sum does not depend on timing
+            y += jobs[e].result()
+        self.stats["read_wait_s"] += t1 - t
+        self.stats["cpu_s"] += time.perf_counter() - t1
+        return recs
+
+    def _place(self, layer, recs):
+        h, protect = self.host[layer], recs.keys()
+        for e, r in recs.items():
+            if e in h:
+                h.touch(e)
+                continue
+            ok, out = h.insert(e, protect)
+            if out is not None:
+                self._drop(layer, out)
+            if ok:
+                self.data[(layer, e)] = r
+            else:
+                self._free(layer, r)
+
+    def _drop(self, layer, e):
+        r = self.data.pop((layer, e), None)
+        if r is not None:
+            self._free(layer, r)
+
+    # ---- VRAM set -------------------------------------------------------------------------------------------
+    def set_vram(self, counts, n_slots):
+        """counts (layers, experts): routes of the current prompt.  The n_slots most used experts of each layer
+        hold a VRAM slot; only the ones not already there are uploaded."""
+        if n_slots <= 0:
+            return
+        if self.slots is None:
+            self.slots = [gpu.ExpertSlots(n_slots, self.types[l], h=self.h[l]) for l in range(self.table.n_layers)]
+            self.n_slots = n_slots
+        for l, s in enumerate(self.slots):
+            top = [int(e) for e in np.argsort(-counts[l], kind="stable")[:self.n_slots]]
+            have = self.vram[l]
+            free = [j for j in range(self.n_slots) if j not in set(have.values())]
+            want = set(top)
+            out = [e for e in have if e not in want]
+            new = [e for e in top if e not in have]
+            out = out[: max(0, len(new) - len(free))]
+            free += [have.pop(e) for e in out]
+            todo = []
+            for e in new:
+                r = None if self.fast else self.data.get((l, e))      # "ggml" records are the file's bytes
+                todo.append((e, r, None if r is not None else self.reader.submit(l, e)))
+            for (e, r, f), j in zip(todo, free):
+                raw = r if f is None else f.result()
+                s.load(j, raw)
+                if f is not None:
+                    self.reader.release(raw)
+                have[e] = j
+                if e in self.host[l]:
+                    del self.host[l].uses[e]
+                    self._drop(l, e)
+
+    # ---- one token ------------------------------------------------------------------------------------------
+    def step(self, layer, x, ids, p, y):
+        """x (1, d) fp32 router input, ids/p (k,) routed experts; y (1, d) fp32 <- routed-expert sum."""
+        v = self.vram[layer]
+        ids = [int(e) for e in ids]
+        on = [j for j, e in enumerate(ids) if e in v]
+        off = [j for j, e in enumerate(ids) if e not in v]
+        if on:
+            k = len(ids)
+            self._gi = np.zeros(k, np.int32)
+            self._gp = np.zeros(k, np.float32)
+            for n, j in enumerate(on):
+                self._gi[n], self._gp[n] = v[ids[j]], p[j]
+            self.slots[layer].submit(self._gi, self._gp, x[0])
+            self.stats["vram"] += len(on)
+        y[:] = 0
+        if off:
+            es = [ids[j] for j in off]
+            pe = {ids[j]: p[j] for j in off}
+            if self.fast:
+                recs = self._records(layer, es)
+                t = time.perf_counter()
+                cpu_fast.ffn([recs[e] for e in es], self.types[layer], x,
+                             np.asarray([pe[e] for e in es], np.float32)[:, None], y, h=self.h[layer])
+                self.stats["cpu_s"] += time.perf_counter() - t
+            else:
+                recs = self._stream(layer, es, pe, x, y)
+            self._place(layer, recs)
+        if on:
+            if not hasattr(self, "_gy"):
+                self._gy = np.empty(x.shape[1], np.float32)
+            t = time.perf_counter()
+            self.slots[layer].get(self._gy)
+            self.stats["gpu_wait_s"] += time.perf_counter() - t
+            y[0] += self._gy
+        self._sweep(layer)
+
+    # ---- a chunk of tokens (prefill) ------------------------------------------------------------------------
+    def chunk(self, layer, x, ids, p, batch=16):
+        """x (nt, d) fp32, ids/p (nt, k) -> y (nt, d).  All experts on the CPU kernel, `batch` experts a call."""
+        nt, d = x.shape
+        used = np.unique(ids)
+        y = np.zeros((nt, d), np.float32)
+        self.prefetch_all(layer, used)
+        row = np.full(self.table.n_experts, -1, np.int64)
+        for a in range(0, len(used), batch):
+            es = [int(e) for e in used[a: a + batch]]
+            row[:] = -1
+            row[es] = np.arange(len(es))
+            pm = np.zeros((len(es), nt), np.float32)
+            t_i, k_i = np.nonzero(row[ids] >= 0)
+            pm[row[ids[t_i, k_i]], t_i] = p[t_i, k_i]
+            recs = self._records(layer, es)
+            t = time.perf_counter()
+            if self.fast:
+                cpu_fast.ffn([recs[e] for e in es], self.types[layer], x, pm, y, h=self.h[layer])
+            else:
+                def one(m, e):
+                    rows = np.nonzero(pm[m])[0]
+                    out = np.zeros((len(rows), d), np.float32)
+                    cpu.expert(recs[e], self.types[layer], np.ascontiguousarray(x[rows]), np.arange(len(rows)),
+                               pm[m, rows], out)
+                    return rows, out
+                for rows, out in self.work.map(one, range(len(es)), es):
+                    y[rows] += out
+            self.stats["cpu_s"] += time.perf_counter() - t
+            self._place(layer, recs)
+        self._sweep(layer)
+        return y
+
+    def prefetch_all(self, layer, ids):
+        f = self.flight[layer]
+        for e in ids:
+            e = int(e)
+            if e not in f and (layer, e) not in self.data:
+                f[e] = self._submit(layer, e)
+                self.stats["prefetched"] += 1
+
+    def close(self):
+        self.loader.shutdown()
+        self.work.shutdown()
+        for s in self.slots or []:
+            s.close()
+        self.reader.close()

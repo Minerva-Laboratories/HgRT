@@ -1,0 +1,419 @@
+"""Qwen3.5 / 3.6 MoE (GGUF qwen35moe) on a small GPU with streamed experts.
+
+GPU: Gated DeltaNet and gated full attention (transformers modules, Q8_0 weights kept 8-bit, the w8 GEMVs),
+exact 16-bit KV, router, shared expert; lm_head in its stored type on ggml.  Host: embedding lookup and the
+routed experts (moe.tiers).  Decode is one CUDA graph per GPU segment between hand-offs.
+
+    R = MoeRunner(model_dir)              # config + tokenizer files and the .gguf (or a link to it)
+    snap = R.prefill(ids)                 # ids: list of ints
+    out = R.generate(snap, 64)"""
+import glob
+import os
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .. import cuda_sched
+from ..generic.adapters import Dense16, LinCache, Runner, Store
+from ..generic.config import configure
+from ..generic.gguf_load import tensors as gguf_tensors
+from ..generic.weights import W8Q
+from . import gpu
+from .gguf_index import GGUF, ExpertTable
+from .reader import ExpertReader
+from .tiers import Tiers
+
+DEV = "cuda"
+
+
+@dataclass
+class MoeConfig:
+    ctx: int = 4096                  # positions of the exact KV store
+    prefill_chunk: int = 512
+    vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
+    vram_refresh: bool = True        # re-pick the VRAM set from each prompt's routes (False: fixed by the first)
+    vram_margin_mib: int = 500       # left free when vram_slots is automatic
+    host_slots: int = 56             # experts per layer held in host memory (about 2 MB each)
+    host_policy: str = "heat"
+    prefetch: int = 8                # next layer's predicted experts read ahead; 0 = off
+    cpu_kernel: str = "ggml"         # misses on the CPU: "ggml" vec_dot, or "vnni" (ours, repacked; see gate)
+    cpu_threads: int = 6             # of the "vnni" kernel
+    direct: bool = True              # O_DIRECT reads (False: through the page cache)
+    queue_depth: int = 16
+    graph: bool = True
+    stream_fp32: bool = True         # residual stream in fp32 (sublayers in bf16)
+
+
+class Embedding:
+    """Q8_0 token embedding, dequantised per row from the mmapped file (exact values; not kept in VRAM)."""
+
+    def __init__(self, g):
+        t = g.tensors["token_embd.weight"]
+        assert t.type_name == "Q8_0", t.type_name
+        d, V = t.shape
+        self.d = d
+        self.raw = np.memmap(g.path, np.uint8, "r", t.offset, (V, d // 32, 34))
+
+    def __call__(self, ids, out):
+        r = np.ascontiguousarray(self.raw[ids])                          # (n, d/32, 34)
+        sc = np.ascontiguousarray(r[..., :2]).view(np.float16).astype(np.float32)
+        out[:] = (r[..., 2:].view(np.int8) * sc).reshape(len(ids), self.d)
+        return out
+
+
+def load_model(cfg, gguf_path):
+    """transformers text model with 8-bit block Linears; experts, embedding and lm_head are not loaded."""
+    from transformers import Qwen3_5MoeForCausalLM
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    with torch.device("meta"):
+        m = Qwen3_5MoeForCausalLM(cfg)
+    torch.set_default_dtype(old)
+    for lay in m.model.layers:
+        lay.mlp.experts = nn.Identity()
+        for mod in list(lay.modules()):
+            for cn, ch in list(mod.named_children()):
+                if isinstance(ch, nn.Linear):
+                    setattr(mod, cn, W8Q(ch.out_features, ch.in_features, ch.bias is not None, False, 32))
+    m.model.embed_tokens = nn.Identity()
+    m.lm_head = nn.Identity()
+    params = dict(m.named_parameters())
+    skip = r"^(?!.*_exps)(?!token_embd)(?!output\.weight)"
+    fp32 = ("layernorm.weight", "model.norm.weight", "mlp.gate.weight", "shared_expert_gate.weight")
+    for k, t in gguf_tensors(gguf_path, cfg, DEV, True, prefix="model.", only=skip):
+        mod_name, attr = k.rsplit(".", 1)
+        mod = m.get_submodule(mod_name)
+        if k not in params:                       # a Linear the file keeps in 16/32 bit (small GDN gates)
+            assert attr == "weight" and mod_name + ".codes" in params, k
+            old_mod = mod
+            mod = nn.Linear(old_mod.in_features, old_mod.out_features, bias=False, device="meta",
+                            dtype=torch.bfloat16)
+            parent, _, cn = mod_name.rpartition(".")
+            setattr(m.get_submodule(parent), cn, mod)
+            params.pop(mod_name + ".codes"), params.pop(mod_name + ".scale")
+        p = getattr(mod, attr)
+        assert tuple(p.shape) == tuple(t.shape), (k, p.shape, t.shape)
+        dtype = torch.float32 if k.endswith(fp32) else p.dtype
+        if isinstance(p, nn.Parameter):
+            setattr(mod, attr, nn.Parameter(t.to(dtype).contiguous(), requires_grad=False))
+        else:
+            mod.register_buffer(attr, t.to(dtype))
+    for name, mod in list(m.named_modules()):
+        if any(b.is_meta for b in mod.buffers(recurse=False)) and hasattr(mod, "inv_freq"):
+            with torch.device(DEV):
+                new = type(mod)(config=mod.config)
+            parent, _, cn = name.rpartition(".")
+            setattr(m.get_submodule(parent) if parent else m, cn, new)
+    left = [n for n, t in list(m.named_parameters()) + list(m.named_buffers()) if t.is_meta]
+    assert not left, f"uninitialised tensors: {left[:10]}"
+    return m.eval()
+
+
+class MoeRunner(Runner):
+    def __init__(self, d, mc=None):
+        from tokenizers import Tokenizer
+        from transformers import AutoConfig
+        cuda_sched.apply()
+        gpu.blocking_sync()
+        self.mc = mc or MoeConfig()
+        self.dir = d
+        configure(d)
+        path, = glob.glob(os.path.join(d, "*.gguf"))
+        self.g = GGUF(path)
+        cfg = AutoConfig.from_pretrained(d).text_config
+        cfg.dtype = torch.bfloat16
+        self.cfg = cfg
+        self.tok = Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
+        self.m = load_model(cfg, path)
+        self.hybrid, self.types = True, list(cfg.layer_types)
+        self.n_layers = cfg.num_hidden_layers
+        self.attn_ids = [i for i, t in enumerate(self.types) if t == "full_attention"]
+        self.lin_ids = [i for i, t in enumerate(self.types) if t != "full_attention"]
+        self.hd, self.H = cfg.head_dim, cfg.hidden_size
+        self.Hkv, self.G = cfg.num_key_value_heads, cfg.num_attention_heads // cfg.num_key_value_heads
+        self.topk = cfg.num_experts_per_tok
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_rotary_pos_emb
+        self.rope, self.mrope, self.l4 = apply_rotary_pos_emb, True, None
+        self.emb = Embedding(self.g)
+        out = self.g.tensors["output.weight"]
+        raw = np.memmap(path, np.uint8, "r", out.offset, (out.nbytes,))
+        torch.cuda.synchronize()
+        self.lm = gpu.Dense(out.type, out.shape[0], out.shape[1], raw)
+        self.g.meta = {k: v for k, v in self.g.meta.items() if not k.startswith("tokenizer.")}
+        table = ExpertTable(self.g)
+        self.table = table
+        self.tiers = Tiers(table, ExpertReader(table, self.mc.queue_depth, self.mc.direct), self.mc.host_slots,
+                           self.mc.host_policy, self.mc.prefetch, self.mc.cpu_threads,
+                           cpu_kernel=self.mc.cpu_kernel)
+        self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
+        self.stream_dtype = torch.float32 if self.mc.stream_fp32 else torch.bfloat16
+        self._graphs = None
+        self.stores = None
+        self.timing = {}
+
+    # ---- the MoE front: router, shared expert (GPU) ---------------------------------------------------------
+    def _front(self, layer, h):
+        """h (..., H) after the token mixer -> router input x (n, H) fp32, ids, weights, gated shared expert."""
+        x = layer.post_attention_layernorm(h.float()).reshape(-1, self.H)
+        s, ids = torch.topk(x @ layer.mlp.gate.weight.T, self.topk, dim=-1)
+        p = torch.softmax(s, -1)
+        with torch.autocast(DEV, dtype=torch.bfloat16, cache_enabled=False):
+            xb = x.to(torch.bfloat16)
+            sh = layer.mlp.shared_expert(xb)
+        sh = sh.float() * torch.sigmoid(x @ layer.mlp.shared_expert_gate.weight.T)
+        return x, ids, p, sh
+
+    def _embed(self, ids_np):
+        e = np.empty((len(ids_np), self.H), np.float32)
+        self.emb(ids_np, e)
+        return torch.from_numpy(e).to(DEV).to(self.stream_dtype)
+
+    def logits_np(self, h):
+        """h (n, H) hidden after the last layer -> logits (n, V) fp32 on the host."""
+        with torch.no_grad():
+            hn = self.m.model.norm(h.float()).float().cpu().numpy()
+        return self.lm(hn)
+
+    # ---- prefill --------------------------------------------------------------------------------------------
+    @torch.no_grad()
+    def prefill(self, ids, collect=False, fill_vram=True):
+        """ids (list of ints) from position 0 -> snapshot.  collect: keep every position's hidden state."""
+        ids = np.asarray(ids, np.int64)
+        T = len(ids)
+        mm = self.m.model
+        cap = -(-self.mc.ctx // 128) * 128
+        assert T < cap, (T, cap)
+        if self.stores is None:
+            self.stores = {i: Store(self.Hkv, self.hd, cap) for i in self.attn_ids}
+        for st in self.stores.values():
+            st.n = 0
+        lin = LinCache(self.lin_ids)
+        self.counts[:] = 0
+        hid = []
+        tm = self.timing = dict(gpu_s=0.0, expert_s=0.0)
+        for a in range(0, T, self.mc.prefill_chunk):
+            part = ids[a: a + self.mc.prefill_chunk]
+            n = len(part)
+            h = self._embed(part)[None]
+            pos = torch.arange(a, a + n, device=DEV)[None]
+            with torch.autocast(DEV, dtype=torch.bfloat16):
+                cos, sin = mm.rotary_emb(h, pos[None].expand(3, *pos.shape))
+            for i, layer in enumerate(mm.layers):
+                t0 = time.perf_counter()
+                with torch.autocast(DEV, dtype=torch.bfloat16):
+                    y = layer.input_layernorm(h)
+                    if i in self.stores:
+                        y = self._attn(layer.self_attn, y, cos, sin, self.stores[i], True)
+                    else:
+                        y = layer.linear_attn(y, cache_params=lin)
+                h = h + y.to(self.stream_dtype)
+                x, ei, p, sh = self._front(layer, h)
+                x, ei, p = x.cpu().numpy(), ei.cpu().numpy(), p.cpu().numpy()
+                t1 = time.perf_counter()
+                np.add.at(self.counts[i], ei.reshape(-1), 1)
+                ye = self.tiers.chunk(i, x, ei, p)
+                h = h + (torch.from_numpy(ye).to(DEV) + sh)[None].to(self.stream_dtype)
+                t2 = time.perf_counter()
+                tm["gpu_s"] += t1 - t0
+                tm["expert_s"] += t2 - t1
+            hid.append(h[0] if collect else h[0, -1:])
+        last = self.logits_np(hid[-1][-1:])[0]
+        snap = dict(lin=lin, T=T, last_logits=last)
+        if collect:
+            snap["hidden"] = torch.cat(hid)
+        if fill_vram and (self.tiers.slots is None or self.mc.vram_refresh):
+            torch.cuda.synchronize()
+            self.tiers.set_vram(self.counts, self.tiers.n_slots if self.tiers.slots else self.n_vram_slots())
+        return snap
+
+    def n_vram_slots(self):
+        if self.mc.vram_slots >= 0:
+            return self.mc.vram_slots
+        torch.cuda.empty_cache()
+        free = torch.cuda.mem_get_info()[0] - self.mc.vram_margin_mib * (1 << 20)
+        per = sum(self.table.expert_nbytes(l) for l in range(self.n_layers))
+        return max(0, min(int(free // per), self.table.n_experts))
+
+    # ---- decode ---------------------------------------------------------------------------------------------
+    def _alloc(self):
+        H = self.H
+        pin = lambda *s, dtype=torch.float32: torch.zeros(*s, dtype=dtype, pin_memory=True)
+        hb = self.stream_dtype
+        b = dict(emb=pin(1, H), pos=torch.zeros(1, 1, dtype=torch.long, device=DEV),
+                 h=torch.zeros(1, 1, H, dtype=hb, device=DEV), r=torch.zeros(1, 1, H, dtype=hb, device=DEV),
+                 sh=torch.zeros(1, H, device=DEV), ye=torch.zeros(1, H, device=DEV), hx=pin(1, H),
+                 hids=pin(self.topk, dtype=torch.long), hp=pin(self.topk), hnext=pin(self.topk, dtype=torch.long),
+                 yh=pin(1, H), hf=pin(1, H), q={}, k={}, v={}, gate={}, o={})
+        for i in self.attn_ids:
+            q = torch.zeros(1, self.Hkv * self.G, 1, self.hd, dtype=torch.bfloat16, device=DEV)
+            kv = torch.zeros(1, self.Hkv, 1, self.hd, dtype=torch.bfloat16, device=DEV)
+            b["q"][i], b["k"][i], b["v"][i] = q, kv, kv.clone()
+            b["gate"][i] = torch.zeros(1, 1, self.Hkv * self.G * self.hd, dtype=torch.bfloat16, device=DEV)
+            b["o"][i] = torch.zeros_like(b["gate"][i])
+        with torch.autocast(DEV, dtype=torch.bfloat16):
+            cos, sin = self.m.model.rotary_emb(b["h"].to(torch.bfloat16), b["pos"][None].expand(3, 1, 1))
+        b["cos"], b["sin"] = cos.clone(), sin.clone()
+        self.b = b
+        self.lin = LinCache(self.lin_ids)
+        self.yh_np, self.hx_np = b["yh"].numpy(), b["hx"].numpy()
+        self.hids_np, self.hp_np, self.hnext_np = b["hids"].numpy(), b["hp"].numpy(), b["hnext"].numpy()
+
+    def _ac(self):
+        return torch.autocast(DEV, dtype=torch.bfloat16, cache_enabled=False)
+
+    def _combine(self):
+        b = self.b
+        b["ye"].copy_(b["yh"], non_blocking=True)
+        b["h"].add_((b["ye"] + b["sh"])[None].to(b["h"].dtype))
+
+    def _moe_front(self, i):
+        b, layers = self.b, self.m.model.layers
+        x, ids, p, sh = self._front(layers[i], b["h"])
+        b["sh"].copy_(sh)
+        b["hx"].copy_(x, non_blocking=True)
+        b["hids"].copy_(ids[0], non_blocking=True)
+        b["hp"].copy_(p[0], non_blocking=True)
+        if self.mc.prefetch and i + 1 < self.n_layers:          # the next router on this layer's MoE input
+            nx = layers[i + 1]
+            xn = nx.post_attention_layernorm(b["h"].float()).reshape(-1, self.H)
+            b["hnext"].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, self.topk, dim=-1)[1][0], non_blocking=True)
+
+    def _segments(self):
+        """[(fn, layer whose attention read follows, layer whose experts follow)]"""
+        R, b, mm = self, self.b, self.m.model
+        segs = []
+        for i, layer in enumerate(mm.layers):
+            att = i in R.attn_ids
+
+            def head(i=i, layer=layer, att=att):
+                if i == 0:
+                    b["h"].copy_(b["emb"][None], non_blocking=True)
+                    with R._ac():
+                        cos, sin = mm.rotary_emb(b["h"].to(torch.bfloat16), b["pos"][None].expand(3, 1, 1))
+                    b["cos"].copy_(cos), b["sin"].copy_(sin)
+                else:
+                    R._combine()
+                with R._ac():
+                    y = layer.input_layernorm(b["h"])
+                    if att:
+                        a = layer.self_attn
+                        q, gate = torch.chunk(a.q_proj(y).view(1, 1, -1, 2 * R.hd), 2, dim=-1)
+                        q = a.q_norm(q).transpose(1, 2)
+                        k = a.k_norm(a.k_proj(y).view(1, 1, -1, R.hd)).transpose(1, 2)
+                        v = a.v_proj(y).view(1, 1, -1, R.hd).transpose(1, 2)
+                        q, k = R.rope(q, k, b["cos"], b["sin"])
+                        b["q"][i].copy_(q), b["k"][i].copy_(k), b["v"][i].copy_(v)
+                        b["gate"][i].copy_(gate.reshape(1, 1, -1))
+                        return
+                    y = layer.linear_attn(y, cache_params=R.lin)
+                b["h"].add_(y.to(b["h"].dtype))
+                R._moe_front(i)
+
+            if att:
+                def tail(i=i, layer=layer):
+                    with R._ac():
+                        o = b["o"][i] * torch.sigmoid(b["gate"][i])
+                        y = layer.self_attn.o_proj(o)
+                    b["h"].add_(y.to(b["h"].dtype))
+                    R._moe_front(i)
+                segs.append((head, i, None))
+                segs.append((tail, None, i))
+            else:
+                segs.append((head, None, i))
+
+        def last():
+            R._combine()
+            b["hf"].copy_(mm.norm(b["h"].float()).float().reshape(1, -1), non_blocking=True)
+        segs.append((last, None, None))
+        return segs
+
+    def _attend(self, i, cache):
+        b = self.b
+        cache.append(b["k"][i][0][:, 0][None], b["v"][i][0][:, 0][None])
+        o = cache.attend(b["q"][i][0, :, 0].float())
+        b["o"][i].copy_(o.reshape(1, 1, -1))
+
+    def _capture(self):
+        st = torch.cuda.Stream()
+        st.wait_stream(torch.cuda.current_stream())
+        saved = {i: (l.conv_states[0].clone(), l.recurrent_states[0].clone()) for i, l in self.lin.layers.items()}
+        with torch.cuda.stream(st):
+            for _ in range(2):
+                for fn, _, _ in self.segs:
+                    fn()
+        torch.cuda.current_stream().wait_stream(st)
+        pool = torch.cuda.graph_pool_handle()
+        graphs = []
+        with cuda_sched.no_gc_capture():
+            for fn, att, moe in self.segs:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    fn()
+                graphs.append((g.replay, att, moe))
+        for i, (c, r) in saved.items():
+            self.lin.layers[i].conv_states[0].copy_(c)
+            self.lin.layers[i].recurrent_states[0].copy_(r)
+        return graphs
+
+    @torch.no_grad()
+    def start(self, snap):
+        """decoder state from a prefill snapshot"""
+        if not hasattr(self, "b"):
+            self._alloc()
+            self.segs = self._segments()
+        self.lin.load_(snap["lin"])
+        self.kv = {i: Dense16(st, snap["T"], self.G) for i, st in self.stores.items()}
+        self.b["yh"].zero_()
+        if self.mc.graph and self._graphs is None:
+            self._graphs = self._capture()
+
+    @torch.no_grad()
+    def step(self, tok, pos):
+        """token at position pos -> logits (V,) fp32 numpy"""
+        b, tiers = self.b, self.tiers
+        self.emb([tok], b["emb"].numpy())
+        b["pos"].fill_(pos)
+        stream = torch.cuda.current_stream()
+        tm = self.timing
+        t = time.perf_counter()
+        for fn, att, moe in (self._graphs if self.mc.graph else self.segs):
+            fn()
+            if att is not None:
+                self._attend(att, self.kv[att])
+            elif moe is not None:
+                stream.synchronize()
+                t1 = time.perf_counter()
+                tm["gpu_s"] += t1 - t
+                np.add.at(self.counts[moe], self.hids_np, 1)
+                if self.mc.prefetch and moe + 1 < self.n_layers:
+                    tiers.prefetch(moe + 1, self.hnext_np)
+                tiers.step(moe, self.hx_np, self.hids_np, self.hp_np, self.yh_np)
+                t = time.perf_counter()
+                tm["expert_s"] += t - t1
+        stream.synchronize()
+        t1 = time.perf_counter()
+        lg = self.lm(b["hf"].numpy())[0]
+        t2 = time.perf_counter()
+        tm["gpu_s"] += t1 - t
+        tm["lm_s"] = tm.get("lm_s", 0.0) + t2 - t1
+        return lg
+
+    def generate(self, snap, max_new=64, stops=(), logits=None):
+        """greedy; `logits`: optional list that receives each step's logits"""
+        self.start(snap)
+        lg, pos, out = snap["last_logits"], snap["T"], []
+        self.timing = dict(gpu_s=0.0, expert_s=0.0)
+        while len(out) < max_new:
+            if logits is not None:
+                logits.append(lg)
+            nxt = int(lg.argmax())
+            out.append(nxt)
+            if nxt in stops or len(out) == max_new:
+                break
+            lg = self.step(nxt, pos)
+            pos += 1
+        return out

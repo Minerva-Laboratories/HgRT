@@ -324,7 +324,7 @@ struct Job {
     float * gu, * o;                // [ne][nt][2 h], [ne][nt][d]
     q8k * hq;                       // [ne][nt][h / 256]
     int gsplit, dsplit;
-    int toks(int e, int * t) const { int n = 0; for (int i = 0; i < nt; ++i) if (use[e * nt + i]) t[n++] = i; return n; }
+    int toks(int e, std::vector<int> & t) const { t.resize(nt); int n = 0; for (int i = 0; i < nt; ++i) if (use[(size_t)e * nt + i]) t[n++] = i; return n; }
 };
 
 static void run_gemv(int type, const uint8_t * w, int nb, int g0, int g1, const q8k * const * a, int n, float * out,
@@ -338,19 +338,20 @@ static void run_gemv(int type, const uint8_t * w, int nb, int g0, int g1, const 
 static void task_up(void * p, int i) {                 // gate and up rows of one expert
     const Job & j = *(const Job *)p;
     const int e = i / j.gsplit, part = i % j.gsplit, ng = j.h / 16;
-    int t[64];
+    thread_local std::vector<int> t;
     const int n = j.toks(e, t);
-    const q8k * a[64];
+    thread_local std::vector<const q8k *> a;
+    a.resize(n);
     for (int k = 0; k < n; ++k) a[k] = j.xq + (size_t)t[k] * (j.d / 256);
     const int g0 = ng * part / j.gsplit, g1 = ng * (part + 1) / j.gsplit;
     float * gu = j.gu + (size_t)e * j.nt * 2 * j.h;
     for (int m = 0; m < 2; ++m)
-        run_gemv(j.type[m], j.w[3 * e + m], j.d / 256, g0, g1, a, n, gu + m * j.h, 2 * (size_t)j.h);
+        run_gemv(j.type[m], j.w[3 * e + m], j.d / 256, g0, g1, a.data(), n, gu + m * j.h, 2 * (size_t)j.h);
 }
 
 static void task_silu(void * p, int e) {
     const Job & j = *(const Job *)p;
-    int t[64];
+    thread_local std::vector<int> t;
     const int n = j.toks(e, t);
     std::vector<float> h(j.h);
     for (int k = 0; k < n; ++k) {
@@ -363,11 +364,12 @@ static void task_silu(void * p, int e) {
 static void task_down(void * p, int i) {
     const Job & j = *(const Job *)p;
     const int e = i / j.dsplit, part = i % j.dsplit, ng = j.d / 16;
-    int t[64];
+    thread_local std::vector<int> t;
     const int n = j.toks(e, t);
-    const q8k * a[64];
+    thread_local std::vector<const q8k *> a;
+    a.resize(n);
     for (int k = 0; k < n; ++k) a[k] = j.hq + ((size_t)e * j.nt + k) * (j.h / 256);
-    run_gemv(j.type[2], j.w[3 * e + 2], j.h / 256, ng * part / j.dsplit, ng * (part + 1) / j.dsplit, a, n,
+    run_gemv(j.type[2], j.w[3 * e + 2], j.h / 256, ng * part / j.dsplit, ng * (part + 1) / j.dsplit, a.data(), n,
              j.o + (size_t)e * j.nt * j.d, j.d);
 }
 

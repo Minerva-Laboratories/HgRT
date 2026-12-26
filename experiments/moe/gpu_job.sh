@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# One GPU job under GPU_LOCK_moehgrt and gpu_watch, as unit mres-moehgrt-<name> in mresearch.slice.
+#   gpu_job.sh NAME cmd...      (waits for the locks; log in $OUT/NAME.log)
+set -uo pipefail
+name=$1; shift
+OUT=${OUT:-/media/alex/EXT_DISK/moe_hgrt}; mkdir -p "$OUT/$name.watch"
+W=/home/alex/Desktop/qwen-harness/replay/gpu_watch.sh
+LOCK=/media/alex/EXT_DISK/GPU_LOCK_moehgrt; UNIT=mres-moehgrt-$name
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+k10=$(grep -l k10temp /sys/class/hwmon/hwmon*/name | head -1); k10=${k10%name}temp1_input
+free() {
+  pgrep -x cc1plus >/dev/null && return 1                       # a parallel build next to a GPU job overheats the CPU
+  (( $(cat $k10) < 75000 )) || return 1
+  [ -e ~/.cache/mresearch.hold ] || [ -e ~/.cache/mresearch.stayoff ] && return 1
+  for l in /media/alex/EXT_DISK/GPU_LOCK_*; do
+    [ -e "$l" ] || continue
+    if [ "${l##*/}" = GPU_LOCK_godot ]; then flock -n "$l" true || return 1; else return 1; fi
+  done
+  (( $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) < 600 )) || return 1
+  (( $(awk '/MemAvailable/{print $2}' /proc/meminfo) > 4000000 ))
+}
+end=$(( $(date +%s) + ${WAITMAX:-1200} ))
+while :; do
+  if free && ( set -C; echo "$UNIT $$ $(date)" > "$LOCK" ) 2>/dev/null; then break; fi
+  (( $(date +%s) > end )) && { echo "GPU never free"; exit 75; }
+  sleep 10
+done
+rm -f "$OUT/$name.watch/verdict.log"
+setsid "$W" "$OUT/$name.watch" 0 $UNIT > "$OUT/$name.watch/watch.out" 2>&1 & WP=$!
+cleanup() { systemctl --user stop $UNIT 2>/dev/null || true; kill -- -$WP 2>/dev/null || true; rm -f "$LOCK"; }
+trap cleanup EXIT
+systemctl --user reset-failed $UNIT 2>/dev/null || true
+t0=$(date +%s)
+systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p Nice=19 -p IOSchedulingClass=idle \
+  -p MemorySwapMax=0 -p RuntimeMaxSec=${RT:-1200} -p WorkingDirectory="$ROOT" \
+  -p StandardOutput=file:"$OUT/$name.log" -p StandardError=file:"$OUT/$name.err" \
+  -E PYTHONPATH="$ROOT/src" -E HGRT_CUDA_SYNC=blocking -E OMP_NUM_THREADS=1 -E MKL_NUM_THREADS=1 -E PYTHONUNBUFFERED=1 \
+  -E PYTHONDONTWRITEBYTECODE=1 -E HGRT_BUILD_DIR="$OUT/build" -E MAX_JOBS=6 -E CC=/usr/bin/gcc -E CXX=/usr/bin/g++ -E TOKENIZERS_PARALLELISM=false \
+  -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  -E PATH=/home/alex/venvs/gen/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin "$@"
+rc=$?
+echo "rc=$rc wall=$(( $(date +%s) - t0 ))s"; tail -n ${TAIL:-40} "$OUT/$name.log"; (( rc )) && tail -30 "$OUT/$name.err"
+cat "$OUT/$name.watch/verdict.log" 2>/dev/null
+echo "kernel GPU error lines: $(journalctl -k --since "@$t0" --no-pager | grep -ciE 'Xid|NVRM|fallen' || true)"
+exit $rc

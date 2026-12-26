@@ -135,6 +135,12 @@ def test_fast_kernel(table, layer, nthreads):
             ref[rows] += (g / (1 + np.exp(-g)) * u) @ ws[2].T * p[e, rows, None]
         assert rel(got, ggml) < 2e-6
         assert rel(got, ref) < 1.05 * rel(ggml, ref) + 1e-6
+    x = rng.standard_normal((71, 2048)).astype(np.float32)   # a prefill chunk: batched == one token at a time
+    p = rng.random((len(ids), 71)).astype(np.float32)
+    got = cpu_fast.ffn(packed, types, x, p, np.zeros_like(x))
+    one = np.concatenate([cpu_fast.ffn(packed, types, x[t:t + 1], p[:, t:t + 1], np.zeros_like(x[:1]))
+                          for t in range(71)])
+    assert rel(got, one) < 1e-6
     cpu_fast.threads(1)
 
 
@@ -174,11 +180,11 @@ def test_fast_coverage(monkeypatch):
 def test_stream_default_and_fallback(table, monkeypatch):
     from hgrt.moe import cpu_fast
     r = ExpertReader(table)
-    assert StreamConfig().cpu_kernel == "vnni"
-    assert all(ExpertStreamer(table, r).fast) == cpu_fast.cpu_supported()
-    assert not any(ExpertStreamer(table, r, StreamConfig(cpu_kernel="ggml")).fast)
+    assert StreamConfig().cpu_kernel == "ggml"
+    assert not any(ExpertStreamer(table, r).fast)
+    assert all(ExpertStreamer(table, r, StreamConfig(cpu_kernel="vnni")).fast) == cpu_fast.cpu_supported()
     monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: False)         # a CPU without AVX-512 VNNI
-    st = ExpertStreamer(table, r, StreamConfig(vram_slots=2, host_slots=4, prefetch=0))
+    st = ExpertStreamer(table, r, StreamConfig(vram_slots=2, host_slots=4, prefetch=0, cpu_kernel="vnni"))
     assert not any(st.fast)
     x = np.random.default_rng(0).standard_normal((1, 2048)).astype(np.float32)
     ref = np.zeros_like(x)
@@ -186,3 +192,38 @@ def test_stream_default_and_fallback(table, monkeypatch):
     cpu.expert([plain(q[0], q[1]) for q in s.parts], [q[2] for q in s.parts], x, [0], [1.0], ref)
     assert rel(st.step(0, x, [5], [1.0]), ref) < 2e-6
     r.close()
+
+
+@real
+@pytest.mark.parametrize("kernel", ["ggml", "vnni"])
+def test_tiers_match_direct(table, kernel):
+    """Tiers (the engine's path) with a pool too small for the routes: evictions and reused buffers, against
+    ggml on the file's own bytes."""
+    from hgrt.moe.tiers import Tiers
+    rng = np.random.default_rng(7)
+    t = Tiers(table, ExpertReader(table, 8), host_slots=10, prefetch=4, cpu_kernel=kernel)
+    types = [q[2] for q in table.slices(0, 0).parts]
+
+    def direct(layer, x, ids, p):
+        y = np.zeros_like(x)
+        for i in range(len(x)):
+            for e, pe in zip(ids[i], p[i]):
+                rec = [plain(q[0], q[1]) for q in table.slices(layer, int(e)).parts]
+                cpu.expert(rec, [q[2] for q in table.slices(layer, 0).parts], x, [i], [pe], y)
+        return y
+
+    for it in range(12):
+        layer = it % 2
+        x = rng.standard_normal((1, 2048)).astype(np.float32)
+        ids = rng.choice(40, 8, replace=False)[None]
+        p = rng.random((1, 8)).astype(np.float32) / 4
+        y = np.zeros_like(x)
+        t.prefetch(layer, rng.choice(40, 8, replace=False))
+        t.step(layer, x, ids[0], p[0], y)
+        assert rel(y, direct(layer, x, ids, p)) < 3e-3, it
+        if it % 4 == 3:
+            x = rng.standard_normal((5, 2048)).astype(np.float32)
+            ids = np.stack([rng.choice(40, 8, replace=False) for _ in range(5)])
+            p = rng.random((5, 8)).astype(np.float32) / 4
+            assert rel(t.chunk(layer, x, ids, p, batch=7), direct(layer, x, ids, p)) < 3e-3, it
+    t.close()

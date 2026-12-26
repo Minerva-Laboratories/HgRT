@@ -22,8 +22,8 @@ class StreamConfig:
     prefetch: int = 8             # predicted experts of the next layer to read ahead; 0 = off
     queue_depth: int = 4
     direct: bool = True
-    cpu_kernel: str = "vnni"      # repack on entry to the pool, one batched call per layer (cpu_fast); layers
-                                  # or CPUs it does not cover use "ggml", which can also be asked for
+    cpu_kernel: str = "ggml"      # "vnni": repack on entry to the pool, one batched call per layer
+                                  # (cpu_fast); an option until it passes the token-level gate
     cpu_threads: int = 2          # of the "vnni" kernel (process-wide)
 
 

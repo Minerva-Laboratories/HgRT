@@ -32,6 +32,11 @@ def lib():
         L.moe_gg_load.argtypes = [vp, i, vp, vp, vp]
         L.moe_gg_run.argtypes = [vp, vp, vp, i, vp, vp]
         L.moe_gg_free.argtypes = [vp]
+        L.moe_gg_submit.argtypes = [vp, vp, vp, i, vp]
+        L.moe_gg_get.argtypes = [vp, vp]
+        L.gg_dense_new.restype = vp
+        L.gg_dense_new.argtypes = [i, i, C.c_int64, C.c_int64, vp]
+        L.gg_dense_run.argtypes = [vp, vp, i, vp]
         _lib = L
     return _lib
 
@@ -69,5 +74,34 @@ class ExpertSlots:
             raise RuntimeError(f"ggml graph failed: {rc}")
         return y
 
+    def submit(self, ids, p, x):
+        """ids int32 (k,), p fp32 (k,), x fp32 (d,): contiguous arrays, kept alive until get()."""
+        if lib().moe_gg_submit(self.h, ids.ctypes.data, p.ctypes.data, len(ids), x.ctypes.data):
+            raise RuntimeError("ggml graph failed")
+
+    def get(self, y):
+        lib().moe_gg_get(self.h, y.ctypes.data)
+        return y
+
     def close(self):
         lib().moe_gg_free(self.h)
+
+
+class Dense:
+    """One matrix (rows x d) in its stored GGUF type, y = x W^T on ggml's mul_mat."""
+
+    def __init__(self, type_id, d, rows, data, cuda=True):
+        if cuda:
+            blocking_sync()
+        self.h = lib().gg_dense_new(int(cuda), type_id, d, rows, data.ctypes.data)
+        if not self.h:
+            raise RuntimeError("ggml backend or buffer allocation failed")
+        self.d, self.rows = d, rows
+
+    def __call__(self, x, out=None):
+        x = np.ascontiguousarray(x, np.float32).reshape(-1, self.d)
+        if out is None:
+            out = np.empty((len(x), self.rows), np.float32)
+        if lib().gg_dense_run(self.h, x.ctypes.data, len(x), out.ctypes.data):
+            raise RuntimeError("ggml graph failed")
+        return out
