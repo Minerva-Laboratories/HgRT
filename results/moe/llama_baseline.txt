@@ -1,0 +1,19 @@
+ncmoe40_cacheoff load_s 24 load_nvme_GB 25
+ncmoe40_cacheoff first: prompt_n 471 prefill_tok/s 25.7 gen_n 200 decode_tok/s 3.38 nvme_prefill_GB 18.8 nvme_decode_GB 46.4 nvme_decode_MB_per_tok 233 ttft_s 18.4
+ncmoe40_cacheoff first: cgroup_peak_MB 5226
+ncmoe40_cacheoff second: prompt_n 457 prefill_tok/s 27.6 gen_n 200 decode_tok/s 3.11 nvme_prefill_GB 16.0 nvme_decode_GB 48.2 nvme_decode_MB_per_tok 242 ttft_s 16.7
+ncmoe40_cacheoff second: cgroup_peak_MB 5226
+ncmoe40_cacheoff: peak vram_MiB 2577 rss_MB 5180 anon_MB 514 cpu_C 75 gpu_C 53
+ncmoe40_cache2800 load_s 25 load_nvme_GB 25
+ncmoe40_cache2800 first: prompt_n 471 prefill_tok/s 25.8 gen_n 200 decode_tok/s 5.53 nvme_prefill_GB 18.6 nvme_decode_GB 28.5 nvme_decode_MB_per_tok 143 ttft_s 18.3
+ncmoe40_cache2800 first: cgroup_peak_MB 5226
+ncmoe40_cache2800 second: prompt_n 457 prefill_tok/s 28.6 gen_n 200 decode_tok/s 6.36 nvme_prefill_GB 16.0 nvme_decode_GB 21.1 nvme_decode_MB_per_tok 106 ttft_s 16.1
+ncmoe40_cache2800 second: cgroup_peak_MB 5226
+ncmoe40_cache2800: peak vram_MiB 5379 rss_MB 5198 anon_MB 518 cpu_C 75 gpu_C 51
+ncmoe34_cacheoff load_s 24 load_nvme_GB 25
+ncmoe34_cacheoff first: prompt_n 471 prefill_tok/s 31.4 gen_n 200 decode_tok/s 3.97 nvme_prefill_GB 15.9 nvme_decode_GB 38.6 nvme_decode_MB_per_tok 194 ttft_s 15.0
+ncmoe34_cacheoff first: cgroup_peak_MB 5226
+ncmoe34_cacheoff second: prompt_n 457 prefill_tok/s 32.5 gen_n 200 decode_tok/s 5.00 nvme_prefill_GB 13.4 nvme_decode_GB 27.1 nvme_decode_MB_per_tok 136 ttft_s 14.2
+ncmoe34_cacheoff second: cgroup_peak_MB 5226
+ncmoe34_cacheoff: peak vram_MiB 5429 rss_MB 5181 anon_MB 515 cpu_C 72 gpu_C 49
+kernel GPU error lines: 0

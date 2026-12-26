@@ -1,0 +1,12 @@
+32 tokens: 953 records, 1.82 GB (57 MB/token), 548 layer batches
+O_DIRECT, queue depth 3        0.95 s   1.91 GB/s    29.7 ms/token
+  CPU 0.29 core-s
+O_DIRECT, queue depth 8        0.91 s   2.01 GB/s    28.3 ms/token
+  CPU 0.32 core-s
+O_DIRECT, queue depth 16       0.92 s   1.99 GB/s    28.6 ms/token
+  CPU 0.34 core-s
+16 layer batches, depth 8      0.79 s   2.30 GB/s    24.7 ms/token
+16 layer batches, depth 16     0.80 s   2.29 GB/s    24.9 ms/token
+mmap page faults, 1 thread     2.07 s   0.88 GB/s    64.7 ms/token
+CPU expert, layer  0: 0.118 core-ms per expert = 16.1 GB/s per core (wall 0.05 s)
+CPU expert, layer 39: 0.112 core-ms per expert = 18.1 GB/s per core (wall 0.05 s)
