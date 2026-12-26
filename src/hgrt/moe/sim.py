@@ -1,0 +1,68 @@
+"""Trace-driven simulation of the expert tiers (no weights, no timing): hit rates and NVMe bytes per token.
+
+trace["ids"]: (layers, sequences, tokens, k) routed experts; trace["pred"][name]: (layers, sequences,
+tokens, n) predicted experts of that layer from the given prediction point (layer 0 has none).
+Sequences are independent sessions: every one starts cold, and `warmup` tokens are not counted."""
+import numpy as np
+
+from .policy import Slots
+
+
+def simulate(ids, expert_mb, vram_slots, host_slots, vram_policy="static", host_policy="heat",
+             pred=None, prefetch=0, warmup=64):
+    L, S, T, k = ids.shape
+    n_vram = n_host = n_miss = n_total = 0
+    mb_demand = mb_wasted = 0.0
+    covered = 0
+    for s in range(S):
+        # "hot": the VRAM set is the most routed experts of the warmup tokens (chosen online), then fixed
+        vram = [Slots(vram_slots, "static" if vram_policy == "hot" else vram_policy) for _ in range(L)]
+        seen = [dict() for _ in range(L)]
+        host = [Slots(host_slots, host_policy) for _ in range(L)]
+        for t in range(T):
+            count = t >= warmup
+            if vram_policy == "hot" and t == warmup:
+                for l in range(L):
+                    vram[l] = Slots(vram_slots, "static")
+                    for e in sorted(seen[l], key=seen[l].get, reverse=True)[:vram_slots]:
+                        vram[l].insert(e)
+                        host[l].uses.pop(e, None)
+            for l in range(L):
+                need = [int(e) for e in ids[l, s, t]]
+                need_set = set(need)
+                if t < warmup:
+                    for e in need:
+                        seen[l][e] = seen[l].get(e, 0) + 1
+                v, h = vram[l], host[l]
+                v.tick(), h.tick()
+                fetched = set()
+                if pred is not None and prefetch and l > 0:
+                    fetched = {int(e) for e in pred[l, s, t, :prefetch] if e not in v and e not in h}
+                    if count:
+                        mb_wasted += len(fetched - need_set) * expert_mb
+                for e in need:
+                    tier = 0 if e in v else 1 if e in h else 2
+                    if count:
+                        n_total += 1
+                        n_vram += tier == 0
+                        n_host += tier == 1
+                        if tier == 2:
+                            n_miss += 1
+                            mb_demand += expert_mb
+                            covered += e in fetched
+                for e in need:
+                    if e in v:
+                        v.touch(e)
+                    elif v.insert(e, need_set)[0]:
+                        continue
+                    elif e in h:
+                        h.touch(e)
+                    else:
+                        h.insert(e, need_set)
+                for e in fetched - need_set:                    # a wasted read still lands in the host pool
+                    h.insert(e, need_set)
+    tok = S * (T - warmup)
+    return dict(vram_hit=n_vram / n_total, host_hit=n_host / n_total, nvme_miss=n_miss / n_total,
+                nvme_demand_mb_tok=mb_demand / tok, nvme_wasted_mb_tok=mb_wasted / tok,
+                prefetch_covers=covered / max(1, n_miss),
+                gpu_miss_experts_tok=(n_total - n_vram) / tok)

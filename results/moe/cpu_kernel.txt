@@ -1,0 +1,61 @@
+layer 0: repack 1100 us/expert (1.7 GB/s, 1 thread), size 1.052x
+layer 20: repack 1047 us/expert (1.8 GB/s, 1 thread), size 1.052x
+layer 39: repack 1117 us/expert (1.8 GB/s, 1 thread), size 1.036x
+layer 0 in cache ggml 1 thread: 105.0 us/expert
+layer 0 in cache moe_fast 1 thread: 72.8 us/expert
+layer 0 batch 1 gap 1 ms ggml vec_dot      1 thread :   118.0 us/expert,   16.1 GB/s (weights x tokens)
+layer 0 batch 1 gap 12 ms ggml vec_dot      1 thread :   197.0 us/expert,    9.6 GB/s (weights x tokens)
+layer 0 batch 1 gap 1 ms moe_fast 1 thread(s):    66.2 us/expert,   28.7 GB/s (weights x tokens)
+layer 0 batch 1 gap 12 ms moe_fast 1 thread(s):   167.6 us/expert,   11.3 GB/s (weights x tokens)
+layer 0 batch 1 gap 1 ms moe_fast 2 thread(s):    51.2 us/expert,   37.1 GB/s (weights x tokens)
+layer 0 batch 1 gap 12 ms moe_fast 2 thread(s):   165.1 us/expert,   11.5 GB/s (weights x tokens)
+layer 0 batch 1 gap 1 ms moe_fast 6 thread(s):    61.2 us/expert,   31.1 GB/s (weights x tokens)
+layer 0 batch 1 gap 12 ms moe_fast 6 thread(s):   166.6 us/expert,   11.4 GB/s (weights x tokens)
+layer 0 batch 4 gap 1 ms ggml vec_dot      1 thread :   416.5 us/expert,   18.3 GB/s (weights x tokens)
+layer 0 batch 4 gap 12 ms ggml vec_dot      1 thread :   450.7 us/expert,   16.9 GB/s (weights x tokens)
+layer 0 batch 4 gap 1 ms moe_fast 1 thread(s):    98.8 us/expert,   77.0 GB/s (weights x tokens)
+layer 0 batch 4 gap 12 ms moe_fast 1 thread(s):   176.6 us/expert,   43.1 GB/s (weights x tokens)
+layer 0 batch 4 gap 1 ms moe_fast 2 thread(s):    71.7 us/expert,  106.0 GB/s (weights x tokens)
+layer 0 batch 4 gap 12 ms moe_fast 2 thread(s):   162.3 us/expert,   46.8 GB/s (weights x tokens)
+layer 0 batch 4 gap 1 ms moe_fast 6 thread(s):    59.8 us/expert,  127.1 GB/s (weights x tokens)
+layer 0 batch 4 gap 12 ms moe_fast 6 thread(s):   142.7 us/expert,   53.3 GB/s (weights x tokens)
+layer 20 in cache ggml 1 thread: 106.1 us/expert
+layer 20 in cache moe_fast 1 thread: 72.4 us/expert
+layer 20 batch 1 gap 1 ms ggml vec_dot      1 thread :   112.2 us/expert,   16.9 GB/s (weights x tokens)
+layer 20 batch 1 gap 12 ms ggml vec_dot      1 thread :   197.6 us/expert,    9.6 GB/s (weights x tokens)
+layer 20 batch 1 gap 1 ms moe_fast 1 thread(s):    57.1 us/expert,   33.3 GB/s (weights x tokens)
+layer 20 batch 1 gap 12 ms moe_fast 1 thread(s):   169.2 us/expert,   11.2 GB/s (weights x tokens)
+layer 20 batch 1 gap 1 ms moe_fast 2 thread(s):    47.9 us/expert,   39.7 GB/s (weights x tokens)
+layer 20 batch 1 gap 12 ms moe_fast 2 thread(s):   163.9 us/expert,   11.6 GB/s (weights x tokens)
+layer 20 batch 1 gap 1 ms moe_fast 6 thread(s):    62.6 us/expert,   30.4 GB/s (weights x tokens)
+layer 20 batch 1 gap 12 ms moe_fast 6 thread(s):   107.2 us/expert,   17.7 GB/s (weights x tokens)
+layer 20 batch 4 gap 1 ms ggml vec_dot      1 thread :   395.7 us/expert,   19.2 GB/s (weights x tokens)
+layer 20 batch 4 gap 12 ms ggml vec_dot      1 thread :   447.9 us/expert,   17.0 GB/s (weights x tokens)
+layer 20 batch 4 gap 1 ms moe_fast 1 thread(s):    95.7 us/expert,   79.4 GB/s (weights x tokens)
+layer 20 batch 4 gap 12 ms moe_fast 1 thread(s):   174.5 us/expert,   43.6 GB/s (weights x tokens)
+layer 20 batch 4 gap 1 ms moe_fast 2 thread(s):    62.2 us/expert,  122.2 GB/s (weights x tokens)
+layer 20 batch 4 gap 12 ms moe_fast 2 thread(s):   126.7 us/expert,   60.0 GB/s (weights x tokens)
+layer 20 batch 4 gap 1 ms moe_fast 6 thread(s):    60.4 us/expert,  126.0 GB/s (weights x tokens)
+layer 20 batch 4 gap 12 ms moe_fast 6 thread(s):    96.6 us/expert,   78.7 GB/s (weights x tokens)
+layer 39 in cache ggml 1 thread: 99.1 us/expert
+layer 39 in cache moe_fast 1 thread: 78.8 us/expert
+layer 39 batch 1 gap 1 ms ggml vec_dot      1 thread :   114.0 us/expert,   17.9 GB/s (weights x tokens)
+layer 39 batch 1 gap 12 ms ggml vec_dot      1 thread :   196.8 us/expert,   10.4 GB/s (weights x tokens)
+layer 39 batch 1 gap 1 ms moe_fast 1 thread(s):    58.9 us/expert,   34.6 GB/s (weights x tokens)
+layer 39 batch 1 gap 12 ms moe_fast 1 thread(s):   141.3 us/expert,   14.4 GB/s (weights x tokens)
+layer 39 batch 1 gap 1 ms moe_fast 2 thread(s):    51.7 us/expert,   39.5 GB/s (weights x tokens)
+layer 39 batch 1 gap 12 ms moe_fast 2 thread(s):    70.5 us/expert,   28.9 GB/s (weights x tokens)
+layer 39 batch 1 gap 1 ms moe_fast 6 thread(s):    60.0 us/expert,   34.0 GB/s (weights x tokens)
+layer 39 batch 1 gap 12 ms moe_fast 6 thread(s):   103.1 us/expert,   19.8 GB/s (weights x tokens)
+layer 39 batch 4 gap 1 ms ggml vec_dot      1 thread :   362.9 us/expert,   22.5 GB/s (weights x tokens)
+layer 39 batch 4 gap 12 ms ggml vec_dot      1 thread :   411.2 us/expert,   19.8 GB/s (weights x tokens)
+layer 39 batch 4 gap 1 ms moe_fast 1 thread(s):   106.9 us/expert,   76.3 GB/s (weights x tokens)
+layer 39 batch 4 gap 12 ms moe_fast 1 thread(s):   172.6 us/expert,   47.3 GB/s (weights x tokens)
+layer 39 batch 4 gap 1 ms moe_fast 2 thread(s):    62.7 us/expert,  130.1 GB/s (weights x tokens)
+layer 39 batch 4 gap 12 ms moe_fast 2 thread(s):   105.4 us/expert,   77.4 GB/s (weights x tokens)
+layer 39 batch 4 gap 1 ms moe_fast 6 thread(s):    59.2 us/expert,  137.8 GB/s (weights x tokens)
+layer 39 batch 4 gap 12 ms moe_fast 6 thread(s):    74.6 us/expert,  109.4 GB/s (weights x tokens)
+layer 0: repack into warm buffers 282 us/expert (6.7 GB/s)
+layer 0: repack 1062 us/expert (1.8 GB/s, 1 thread), size 1.052x
+layer 39: repack into warm buffers 327 us/expert (6.2 GB/s)
+layer 39: repack 618 us/expert (3.3 GB/s, 1 thread), size 1.036x

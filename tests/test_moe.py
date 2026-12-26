@@ -1,0 +1,188 @@
+"""MoE expert kernels, reader and policies.  The kernel checks use a real Qwen3.6-35B-A3B GGUF
+(HGRT_MOE_GGUF); the reference is ggml's dequantize_row_* followed by a plain fp32 matmul."""
+import os
+
+import numpy as np
+import pytest
+
+from hgrt.moe import cpu, predict, sim
+from hgrt.moe.gguf_index import GGUF, ExpertTable
+from hgrt.moe.policy import Slots
+from hgrt.moe.reader import ExpertReader
+from hgrt.moe.stream import ExpertStreamer, StreamConfig
+
+PATH = os.environ.get("HGRT_MOE_GGUF", os.path.expanduser("~/models-nvme/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"))
+real = pytest.mark.skipif(not os.path.exists(PATH), reason="no GGUF")
+
+
+@pytest.fixture(scope="module")
+def table():
+    return ExpertTable(GGUF(PATH))
+
+
+def plain(off, n):
+    with open(PATH, "rb") as f:
+        f.seek(off)
+        return np.frombuffer(f.read(n), np.uint8)
+
+
+def ref_weight(buf, part):
+    _, _, t, rows, k = part
+    return cpu.dequant(t, buf, rows * k).reshape(rows, k)
+
+
+def rel(a, b):
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+@real
+@pytest.mark.parametrize("layer,expert", [(0, 0), (19, 137), (39, 255)])     # layer 39: Q6_K down
+def test_reader_and_kernels(table, layer, expert):
+    s = table.slices(layer, expert)
+    assert s.nbytes == table.expert_nbytes(layer) in (1900544, 2039808)
+    r = ExpertReader(table)
+    rec = r.submit(layer, expert).result()
+    r.close()
+    for buf, part in zip(rec, s.parts):
+        assert np.array_equal(buf, plain(part[0], part[1]))
+    rng = np.random.default_rng(layer)
+    ws = [ref_weight(b, p) for b, p in zip(rec, s.parts)]
+    for buf, part, w in zip(rec, s.parts, ws):
+        _, _, t, rows, k = part
+        x = rng.standard_normal((3, k)).astype(np.float32)
+        assert rel(cpu.matmul(t, buf, rows, k, x), x @ w.T) < 0.02          # int8 activations, as llama.cpp
+    x = rng.standard_normal((5, 2048)).astype(np.float32)
+    idx, p = [0, 2, 4], np.array([0.5, 0.25, 1.0], np.float32)
+    y = np.zeros_like(x)
+    cpu.expert(rec, [q[2] for q in s.parts], x, idx, p, y)
+    g, u = x[idx] @ ws[0].T, x[idx] @ ws[1].T
+    ref = (g / (1 + np.exp(-g)) * u) @ ws[2].T * p[:, None]
+    assert rel(y[idx], ref) < 0.03 and not y[[1, 3]].any()
+
+
+@real
+@pytest.mark.parametrize("kernel", ["ggml", "vnni"])
+def test_stream_matches_direct(table, kernel):
+    rng = np.random.default_rng(0)
+    r = ExpertReader(table)
+    st = ExpertStreamer(table, r, StreamConfig(vram_slots=4, host_slots=8, prefetch=4, cpu_kernel=kernel))
+    for t in range(3):
+        for l in range(2):
+            x = rng.standard_normal((1, 2048)).astype(np.float32)
+            ids = rng.choice(12, 8, replace=False)
+            p = np.full(8, 0.125, np.float32)
+            got = st.step(l, x, ids, p, next_ids=rng.choice(12, 8, replace=False))
+            ref = np.zeros_like(x)
+            for e, pe in zip(ids, p):
+                s = table.slices(l, int(e))
+                cpu.expert([plain(q[0], q[1]) for q in s.parts], [q[2] for q in s.parts], x, [0], [pe], ref)
+            assert rel(got, ref) < 2e-6
+    st_ = st.stats
+    assert st_["vram"] + st_["host"] + st_["miss"] == 48 and st_["used_prefetch"] > 0
+    assert all(len(v) <= 4 for v in st.vram) and all(len(h) <= 8 for h in st.host)
+    assert all((l, e) in st.data for l in range(2) for e in list(st.vram[l].uses) + list(st.host[l].uses))
+    r.close()
+
+
+@pytest.mark.parametrize("policy", ["lru", "heat", "lfu", "static"])
+def test_slots(policy):
+    s = Slots(3, policy)
+    for k in [1, 2, 3, 4, 1, 5, 2, 6]:
+        ok, out = s.insert(k, protect={1}) if k not in s else (True, None)
+        assert len(s) <= 3 and (out is None or out != 1)
+
+
+def test_sim_and_route():
+    rng = np.random.default_rng(1)
+    ids = np.stack([np.stack([rng.choice(32, 8, replace=False) for _ in range(2 * 80)]).reshape(2, 80, 8)
+                    for _ in range(3)])
+    r = sim.simulate(ids, 1.9, 32, 0, warmup=40)
+    assert r["vram_hit"] == 1.0 and r["nvme_demand_mb_tok"] == 0
+    r = sim.simulate(ids, 1.9, 8, 8, pred=ids, prefetch=8, warmup=8)
+    assert abs(r["prefetch_covers"] - 2 / 3) < 0.05 and r["nvme_wasted_mb_tok"] == 0
+    logits = rng.standard_normal((4, 32)).astype(np.float32)
+    got, p = predict.route(logits)
+    assert np.array_equal(got, np.argsort(-logits, axis=1)[:, :8]) and np.allclose(p.sum(1), 1)
+
+
+@real
+@pytest.mark.parametrize("layer", [0, 39])                  # Q4_K + Q5_K, and Q6_K down
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_fast_kernel(table, layer, nthreads):
+    """The VNNI kernel against the ggml vec_dot path (same integer sums) and the dequantised fp32 reference."""
+    from hgrt.moe import cpu_fast
+    cpu_fast.threads(nthreads)
+    rng = np.random.default_rng(layer)
+    parts = table.slices(layer, 0).parts
+    types = [q[2] for q in parts]
+    ids = [3, 77, 200]
+    raw = [[plain(q[0], q[1]) for q in table.slices(layer, e).parts] for e in ids]
+    packed = [cpu_fast.repack(r, [(q[2], q[3], q[4]) for q in parts]) for r in raw]
+    for nt in (1, 2, 3, 4, 6):
+        x = rng.standard_normal((nt, 2048)).astype(np.float32)
+        p = rng.random((len(ids), nt)).astype(np.float32)
+        p[1, 0] = 0                                          # token 0 does not route expert 1
+        got = cpu_fast.ffn(packed, types, x, p, np.zeros_like(x))
+        ggml = np.zeros_like(x)
+        ref = np.zeros_like(x)
+        for e, rec in enumerate(raw):
+            rows = [t for t in range(nt) if p[e, t]]
+            if not rows:
+                continue
+            cpu.expert(rec, types, x, rows, p[e, rows], ggml)
+            ws = [ref_weight(b, q) for b, q in zip(rec, parts)]
+            g, u = x[rows] @ ws[0].T, x[rows] @ ws[1].T
+            ref[rows] += (g / (1 + np.exp(-g)) * u) @ ws[2].T * p[e, rows, None]
+        assert rel(got, ggml) < 2e-6
+        assert rel(got, ref) < 1.05 * rel(ggml, ref) + 1e-6
+    cpu_fast.threads(1)
+
+
+@real
+@pytest.mark.parametrize("layer", [0, 39])
+def test_ggml_slots(table, layer):
+    """The GPU path's graph (ggml mul_mat_id over expert slots) on ggml's CPU backend."""
+    from hgrt.moe import gpu
+    parts = table.slices(layer, 0).parts
+    recs = [[plain(q[0], q[1]) for q in table.slices(layer, e).parts] for e in (3, 77, 200, 9)]
+    slots = gpu.ExpertSlots(4, [q[2] for q in parts], cuda=False)
+    for j, r in enumerate(recs):
+        slots.load(j, r)
+    x = np.random.default_rng(layer).standard_normal(2048).astype(np.float32)
+    ids, p = [2, 0, 3], np.array([0.5, 0.25, 1.0], np.float32)
+    ref = np.zeros(2048, np.float32)
+    for j, pj in zip(ids, p):
+        ws = [ref_weight(b, q) for b, q in zip(recs[j], parts)]
+        g = ws[0] @ x
+        ref += pj * (ws[2] @ (g / (1 + np.exp(-g)) * (ws[1] @ x)))
+    assert rel(slots.run(ids, p, x), ref) < 0.03
+    slots.close()
+
+
+def test_fast_coverage(monkeypatch):
+    from hgrt.moe import cpu_fast
+    monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: True)
+    ok = ((12, 512, 2048), (12, 512, 2048), (14, 2048, 512))
+    assert cpu_fast.supported(ok)
+    assert not cpu_fast.supported(ok[:2] + ((8, 2048, 512),))             # Q8_0 down
+    assert not cpu_fast.supported(((12, 520, 2048),) + ok[1:])
+    monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: False)
+    assert not cpu_fast.supported(ok)
+
+
+@real
+def test_stream_default_and_fallback(table, monkeypatch):
+    from hgrt.moe import cpu_fast
+    r = ExpertReader(table)
+    assert StreamConfig().cpu_kernel == "vnni"
+    assert all(ExpertStreamer(table, r).fast) == cpu_fast.cpu_supported()
+    assert not any(ExpertStreamer(table, r, StreamConfig(cpu_kernel="ggml")).fast)
+    monkeypatch.setattr(cpu_fast, "cpu_supported", lambda: False)         # a CPU without AVX-512 VNNI
+    st = ExpertStreamer(table, r, StreamConfig(vram_slots=2, host_slots=4, prefetch=0))
+    assert not any(st.fast)
+    x = np.random.default_rng(0).standard_normal((1, 2048)).astype(np.float32)
+    ref = np.zeros_like(x)
+    s = table.slices(0, 5)
+    cpu.expert([plain(q[0], q[1]) for q in s.parts], [q[2] for q in s.parts], x, [0], [1.0], ref)
+    assert rel(st.step(0, x, [5], [1.0]), ref) < 2e-6
+    r.close()
