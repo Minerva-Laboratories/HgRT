@@ -1,0 +1,77 @@
+"""hgrt.serve.moe without the model: session reuse / rollback over a fake engine whose logits depend on the whole
+prefix (so a wrongly restored state shows), and the sampler's greedy / penalty paths."""
+import numpy as np
+import pytest
+import torch
+
+from hgrt.generic.adapters import LinCache
+from hgrt.serve.moe import MoeBackend, MoeSession, _stop_hold
+
+B = 9                                   # the boundary token
+
+
+class Fake:
+    """state = a running hash of the tokens fed, held in a one-layer LinCache; prefill and step update it"""
+
+    def _lin(self, h):
+        c = LinCache([0])
+        c.layers[0].conv_states[0] = torch.zeros(1)
+        c.layers[0].recurrent_states[0] = torch.tensor([h], dtype=torch.float64)
+        return c
+
+    def prefill(self, ids, past=None):
+        h = float(past["lin"].layers[0].recurrent_states[0]) if past else 0.0
+        for t in ids:
+            h = (h * 31 + t) % 1000003
+        return dict(lin=self._lin(h), T=(past["T"] if past else 0) + len(ids), last_logits=self._logits(h))
+
+    def _logits(self, h):
+        return np.asarray([h, -h], np.float32)
+
+    def start(self, snap):
+        self.lin = snap["lin"].clone()
+
+    def step(self, tok, pos):
+        s = self.lin.layers[0].recurrent_states[0]
+        s.copy_((s * 31 + tok) % 1000003)
+        return self._logits(float(s))
+
+
+def want(ids):
+    return Fake().prefill(ids)["last_logits"]
+
+
+@pytest.fixture(autouse=True)
+def cpu_states(monkeypatch):
+    import hgrt.serve.moe as m
+    monkeypatch.setattr(m, "_move", lambda lin, device: lin)
+
+
+def test_reuse_and_rollback():
+    s = MoeSession(Fake(), B)
+    p1 = [B, 1, 2, B, 3, 4]
+    assert np.array_equal(s.feed(p1), want(p1))
+    for t in (5, 6):
+        lg = s.step(t)
+    assert np.array_equal(lg, want(p1 + [5, 6])) and s.tokens == p1 + [5, 6]
+    p2 = p1 + [5, 6, 7, B, 8]                        # a continuation: no rollback
+    assert np.array_equal(s.feed(p2), want(p2)) and s.stats["rollbacks"] == 0
+    p3 = [B, 1, 2, B, 100, 101, B, 102]              # departs after the second boundary of p1 (state saved at 3)
+    assert np.array_equal(s.feed(p3), want(p3)) and s.stats["rollbacks"] == 1
+    assert s.tokens == p3
+    p4 = [7, 7, 7]                                   # nothing in common
+    assert np.array_equal(s.feed(p4), want(p4)) and s.tokens == p4
+    assert np.array_equal(s.feed(p4), want(p4))      # the same prompt again: the last token is fed anew
+
+
+def test_pick():
+    be = MoeBackend.__new__(MoeBackend)
+    p = dict(temperature=0.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0,
+             repetition_last_n=64)
+    lg = np.asarray([1.0, 3.0, 2.0], np.float32)
+    g = torch.Generator()
+    assert be.pick(lg, p, [1, 1], g, ()) == 1
+    assert be.pick(lg, dict(p, repetition_penalty=2.0), [1], g, ()) == 2
+    assert be.pick(lg, p, [], g, (1,)) == 2
+    assert np.array_equal(lg, np.asarray([1.0, 3.0, 2.0], np.float32))       # the engine's buffer is not modified
+    assert _stop_hold("abc ST", ["STOP"]) == 2 and _stop_hold("abc", ["STOP"]) == 0

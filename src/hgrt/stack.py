@@ -34,7 +34,7 @@ V2 = getattr(fg, "CODEC", "v1") == "v2"
 class StackCache(fg.GainShape):
     def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG):
         super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True)
-        assert G == 4, "stack: SparsePage's kernels are GQA group 4"
+        assert G in (4, 8), "stack: GQA group 4 or 8 (SparsePage scores 4 query heads per call)"
         self.rho, self.cov, self.bound, self.sig = rho, cov, bound, sig
         npg = self.cap // BLK
         f16 = lambda *s: torch.zeros(*s, dtype=torch.float16, device=device)
@@ -107,6 +107,19 @@ class StackCache(fg.GainShape):
             s[:, 0] = -math.inf
         return s
 
+    def _score(self, re, qr, qs, npg):
+        """page scores into self._scores. SparsePage's kernel takes 4 query heads per KV head; a group of 8 is scored as
+        two halves and combined by max, which is the score's definition over the group."""
+        def one(a, out):
+            re.score(qr[:, a:a + 4].contiguous(), qs[:, a:a + 4].contiguous(), self.kmu, self.U, self.lamres, self.kmx,
+                     self.kmn, npg, int(self.cov), int(self.bound), self.sig, out, None)
+        one(0, self._scores)
+        if G == 8:
+            if not hasattr(self, "_scores2"):
+                self._scores2 = torch.empty_like(self._scores)
+            one(4, self._scores2)
+            torch.maximum(self._scores[:, :npg], self._scores2[:, :npg], out=self._scores[:, :npg])
+
     def attend_kernel(self, q):
         re = sparsepage_ext(D)
         npg, m = self._npg(), self.n_open()
@@ -114,8 +127,7 @@ class StackCache(fg.GainShape):
             return fg.Base._merge(self._window_stats_stack(q), None)
         qs = (q.float() * self.scale).view(self.Hkv, G, D).contiguous()
         qr = (qs @ self.Rt).contiguous()
-        re.score(qr, qs, self.kmu, self.U, self.lamres, self.kmx, self.kmn, npg, int(self.cov), int(self.bound),
-                 self.sig, self._scores, None)
+        self._score(re, qr, qs, npg)
         if V2:
             self._scores[:, 0] = -math.inf
         re.select(self._scores, npg, m, self._sel, None, 0.0, None)

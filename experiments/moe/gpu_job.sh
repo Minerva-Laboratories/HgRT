@@ -10,7 +10,7 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 k10=$(grep -l k10temp /sys/class/hwmon/hwmon*/name | head -1); k10=${k10%name}temp1_input
 free() {
   pgrep -x cc1plus >/dev/null && return 1                       # a parallel build next to a GPU job overheats the CPU
-  (( $(cat $k10) < 75000 )) || return 1
+  (( $(cat $k10) < ${CPUMAX:-78000} )) || return 1
   [ -e ~/.cache/mresearch.hold ] || [ -e ~/.cache/mresearch.stayoff ] && return 1
   for l in /media/alex/EXT_DISK/GPU_LOCK_*; do
     [ -e "$l" ] || continue
@@ -32,7 +32,7 @@ trap cleanup EXIT
 systemctl --user reset-failed $UNIT 2>/dev/null || true
 t0=$(date +%s)
 systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p Nice=19 -p IOSchedulingClass=idle \
-  -p MemorySwapMax=0 -p RuntimeMaxSec=${RT:-1200} -p WorkingDirectory="$ROOT" \
+  -p MemorySwapMax=0 -p MemoryMax=${MEM:-8G} -p CPUQuota=${CPUQ:-600%} -p RuntimeMaxSec=${RT:-1200} -p WorkingDirectory="$ROOT" \
   -p StandardOutput=file:"$OUT/$name.log" -p StandardError=file:"$OUT/$name.err" \
   -E PYTHONPATH="$ROOT/src" -E HGRT_CUDA_SYNC=blocking -E OMP_NUM_THREADS=1 -E MKL_NUM_THREADS=1 -E PYTHONUNBUFFERED=1 \
   -E PYTHONDONTWRITEBYTECODE=1 -E HGRT_BUILD_DIR="$OUT/build" -E MAX_JOBS=6 -E CC=/usr/bin/gcc -E CXX=/usr/bin/g++ -E TOKENIZERS_PARALLELISM=false \

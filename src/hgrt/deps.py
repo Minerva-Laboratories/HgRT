@@ -8,6 +8,7 @@ FoveaKV codec (one per process; both define the module `gpu.foveakv_gpu`):
       exact tail, coarse pass + delta.
 HGRT_FOVEAKV=<checkout> overrides the directory; the codec is then read from the module itself (fg.CODEC)."""
 import importlib
+import importlib.util
 import os
 import sys
 
@@ -24,6 +25,12 @@ def codec_requested():
 
 def foveakv_root():
     return os.environ.get("HGRT_FOVEAKV") or os.path.join(ROOT, "third_party", CODECS[codec_requested()])
+
+
+def sparsepage_path():
+    """the submodule's source on sys.path when the package is not installed"""
+    if importlib.util.find_spec("sparsepage") is None:
+        sys.path.append(os.path.join(ROOT, "third_party", "sparsepage", "src"))
 
 
 def foveakv_gpu():

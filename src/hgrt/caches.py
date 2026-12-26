@@ -2,10 +2,12 @@
 dyn<k>-gread: the same with attend() replaying the graph read),
 sparsepage* (SparsePage on bf16 pages), anything else a FoveaKV scheme
 (bf16, bf16-kernel, gs2, gs4, dyn5, dyn10, quest5, kivi2, ...; see FoveaKV gpu/foveakv_gpu.make)."""
-from .deps import foveakv_gpu
+from .deps import foveakv_gpu, sparsepage_path
 
 
 def make_cache(name, Hkv, Tmax, device="cuda"):
+    if name.startswith(("stack", "sparsepage")):
+        sparsepage_path()
     if name.startswith("stack"):
         from .stack import make_stack
         return make_stack(name, Hkv, Tmax, device)

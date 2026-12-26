@@ -38,6 +38,8 @@ class ContextFull(ValueError):
 
 
 class Backend:
+    template_preserves_thinking = False
+
     def __init__(self, model, tmax, name, slots=2, kv="foveakv", glance=False, mtp=3, log=None, prefill="dense4", mtp_kv="foveakv"):
         self.log = log
         self.slots = slots
@@ -65,7 +67,8 @@ class Backend:
                     except ValueError:
                         f["arguments"] = {}
         kw = dict(body.get("chat_template_kwargs") or {})
-        kw.pop("preserve_thinking", None)               # not a Qwen3.5 template variable
+        if not self.template_preserves_thinking:
+            kw.pop("preserve_thinking", None)           # not a Qwen3.5 template variable
         thinking = kw.get("enable_thinking", True)
         text = self.tok.apply_chat_template(msgs, tools=body.get("tools") or None, add_generation_prompt=True,
                                             tokenize=False, **kw)
@@ -129,7 +132,7 @@ class Backend:
         p = self.sampling(body, thinking)
         max_new = int(body.get("max_tokens") or body.get("max_completion_tokens") or 32768)
         out, finish, info = self.run(ids, p, max_new, body.get("seed"), on_text)
-        raw = self.tok.decode(out)
+        raw = info.pop("text") if "text" in info else self.tok.decode(out)     # "text": cut at a stop string
         r = parse_reply(raw, body.get("tools"), thinking=bool(thinking))
         self.log_reply("chat", raw, finish, r)
         if r["tool_calls"] and finish == "stop":
@@ -149,7 +152,7 @@ class Backend:
         out, finish, info = self.run(ids, p, 32768 if n < 0 else n, body.get("seed"), on_text, banned)
         print(json.dumps({"t": time.strftime("%H:%M:%S"), "ep": "completion", **info, "finish": finish}),
               file=sys.stderr, flush=True)
-        text = self.tok.decode(out)
+        text = info.pop("text") if "text" in info else self.tok.decode(out)
         self.log_reply("completion", text, finish, None)
         return text, finish, len(ids), len(out)
 
