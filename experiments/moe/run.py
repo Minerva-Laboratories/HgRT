@@ -96,7 +96,7 @@ for j, rr in enumerate(ref["runs"][: a.prompts]):
     row["agree"] = sum(x == y for x, y in zip(out, ref_t))
     row["mismatch_at"] = [i for i, (x, y) in enumerate(zip(out, ref_t)) if x != y]
     print(f"  argmax agrees at {row['agree']}/{len(ref_t)} positions, differs at {row['mismatch_at'][:12]}", flush=True)
-    for i in range(min(same + 1, len(out)) if a.free else len(out)):
+    for i in range(min(same + 1, len(out), len(rr["probs"])) if a.free else len(out)):
         lp = logits[i] - logits[i].max()
         lp = lp - np.log(np.exp(lp).sum())
         top = rr["probs"][i]["top_logprobs"]

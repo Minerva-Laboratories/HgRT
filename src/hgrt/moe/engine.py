@@ -37,11 +37,12 @@ class MoeConfig:
     vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
     vram_refresh: bool = True        # re-pick the VRAM set from each prompt's routes (False: fixed by the first)
     vram_margin_mib: int = 500       # left free when vram_slots is automatic
-    host_slots: int = 56             # experts per layer held in host memory (about 2 MB each)
+    host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "heat"
     prefetch: int = 8                # next layer's predicted experts read ahead; 0 = off
     cpu_kernel: str = "ggml"         # misses on the CPU: "ggml" vec_dot, or "vnni" (ours, repacked; see gate)
-    cpu_threads: int = 6             # of the "vnni" kernel
+    prefetch_depth: int = 1          # layers ahead that are predicted from this layer's MoE input
+    cpu_threads: int = 4             # expert tasks ("ggml") or kernel threads ("vnni")
     direct: bool = True              # O_DIRECT reads (False: through the page cache)
     queue_depth: int = 16
     graph: bool = True
@@ -246,7 +247,7 @@ class MoeRunner(Runner):
         b = dict(emb=pin(1, H), pos=torch.zeros(1, 1, dtype=torch.long, device=DEV),
                  h=torch.zeros(1, 1, H, dtype=hb, device=DEV), r=torch.zeros(1, 1, H, dtype=hb, device=DEV),
                  sh=torch.zeros(1, H, device=DEV), ye=torch.zeros(1, H, device=DEV), hx=pin(1, H),
-                 hids=pin(self.topk, dtype=torch.long), hp=pin(self.topk), hnext=pin(self.topk, dtype=torch.long),
+                 hids=pin(self.topk, dtype=torch.long), hp=pin(self.topk), hnext=pin(max(self.mc.prefetch_depth, 1), self.topk, dtype=torch.long),
                  yh=pin(1, H), hf=pin(1, H), q={}, k={}, v={}, gate={}, o={})
         for i in self.attn_ids:
             q = torch.zeros(1, self.Hkv * self.G, 1, self.hd, dtype=torch.bfloat16, device=DEV)
@@ -277,10 +278,12 @@ class MoeRunner(Runner):
         b["hx"].copy_(x, non_blocking=True)
         b["hids"].copy_(ids[0], non_blocking=True)
         b["hp"].copy_(p[0], non_blocking=True)
-        if self.mc.prefetch and i + 1 < self.n_layers:          # the next router on this layer's MoE input
-            nx = layers[i + 1]
+        for d in range(self.mc.prefetch_depth if self.mc.prefetch else 0):   # later routers on this MoE input
+            if i + 1 + d >= self.n_layers:
+                break
+            nx = layers[i + 1 + d]
             xn = nx.post_attention_layernorm(b["h"].float()).reshape(-1, self.H)
-            b["hnext"].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, self.topk, dim=-1)[1][0], non_blocking=True)
+            b["hnext"][d].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, self.topk, dim=-1)[1][0], non_blocking=True)
 
     def _segments(self):
         """[(fn, layer whose attention read follows, layer whose experts follow)]"""
@@ -389,8 +392,9 @@ class MoeRunner(Runner):
                 t1 = time.perf_counter()
                 tm["gpu_s"] += t1 - t
                 np.add.at(self.counts[moe], self.hids_np, 1)
-                if self.mc.prefetch and moe + 1 < self.n_layers:
-                    tiers.prefetch(moe + 1, self.hnext_np)
+                for d in range(self.mc.prefetch_depth if self.mc.prefetch else 0):
+                    if moe + 1 + d < self.n_layers:
+                        tiers.prefetch(moe + 1 + d, self.hnext_np[d])
                 tiers.step(moe, self.hx_np, self.hids_np, self.hp_np, self.yh_np)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
