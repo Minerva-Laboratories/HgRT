@@ -34,6 +34,9 @@ ap.add_argument("--set", nargs="*", default=[])
 ap.add_argument("--select", default="prefix", help='k=auto: "prefix" (best verified prefix) or "greedy" (Mercurius)')
 ap.add_argument("--prefix-book", default=None, help="long-context arm: this many book tokens before every prompt")
 ap.add_argument("--prefix-tokens", type=int, default=0)
+ap.add_argument("--price", default="pass", help='auto: V(M) from the whole pass ("pass") or the verify call ("verify")')
+ap.add_argument("--probe", type=int, default=64, help="auto: plain-pass probe interval (0 = off)")
+ap.add_argument("--head-skip", action="store_true", help="auto: skip the head on passes the 0-draft option wins")
 ap.add_argument("--prompts", default=None, help="comma list of prompt indices (default all, plus the chat prompt)")
 a = ap.parse_args()
 STR = ("cpu_kernel", "host_policy", "prefill_experts", "page_read", "pf_read", "glance_heads")
@@ -42,6 +45,54 @@ kw = {k: (v if k in STR else (v == "True") if v in ("True", "False") else float(
 R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192 + a.prefix_tokens, host_slots=a.host_slots), **kw)))
 H = MTPHead(R, a.mtp, cpu_threads=2)
 S = Speculator(R, H, a.k if a.k == "auto" else int(a.k), kmax=a.kmax, select=a.select)
+S.price, S.probe, S.head_skip = a.price, a.probe, a.head_skip
+
+
+def catchup_check(snap, ms=(1, 2, 4, 8), depth=4):
+    """head-skip catch-up on real rows: the head primed up to the last m rows, then those m rows (a) one by one, as
+    the always-on head sees them, (b) in one batched pass, as after skipped passes; then `depth` chained drafts from
+    each.  -> per m: drafts equal, max |logit diff| of the first draft"""
+    h, ids, T = snap["hidden_last"], snap["ids_last"], snap["T"]
+    W = len(h)
+    hd = S.head
+    out = {}
+    for m in ms:
+        res = []
+        for batched in (False, True):
+            hd.reset(T - W)
+            e0 = W - 1 - m
+            for a_ in range(0, e0, 512):
+                e = min(a_ + 512, e0)
+                hd.forward(h[a_:e], ids[a_ + 1:e + 1], np.arange(T - W + a_, T - W + e))
+            if batched:
+                lg, z = hd.forward(h[e0:W - 1], ids[e0 + 1:W], np.arange(T - W + e0, T - 1))
+            else:
+                for r in range(e0, W - 1):
+                    lg, z = hd.forward(h[r:r + 1], ids[r + 1:r + 2], np.arange(T - W + r, T - W + r + 1))
+            n0 = hd.n
+            first = np.asarray(lg[-1], np.float32)
+            d = [int(first.argmax())]
+            for s_ in range(1, depth):
+                lg2, z = hd.forward(z[-1:], [d[-1]], [T - 1 + s_], main_hidden=False)
+                d.append(int(np.asarray(lg2[0]).argmax()))
+            hd.n = n0
+            res.append((d, first))
+        out[m] = dict(drafts_equal=res[0][0] == res[1][0], one_by_one=res[0][0], batched=res[1][0],
+                      max_abs_first=round(float(np.abs(res[0][1] - res[1][1]).max()), 4))
+    print("catchup", out, flush=True)
+    return out
+
+
+def trace_summary(tr):
+    """per verified row count: passes, predicted vs real tokens per pass, seconds per pass and tokens/s"""
+    out = {}
+    for B in sorted({r[0] for r in tr}):
+        rs = [r for r in tr if r[0] == B]
+        pt, ps, rt, rsec = (sum(r[i] for r in rs) for i in (1, 2, 3, 4))
+        out[B] = dict(passes=len(rs), pred_tok=round(pt / len(rs), 3), real_tok=round(rt / len(rs), 3),
+                      pred_s=round(ps / len(rs), 4), real_s=round(rsec / len(rs), 4),
+                      pred_tok_s=round(pt / ps, 2), real_tok_s=round(rt / rsec, 2))
+    return out
 pre = []
 if a.prefix_tokens:
     pre = R.tok.encode(open(a.prefix_book).read(), add_special_tokens=False).ids[:a.prefix_tokens]
@@ -96,6 +147,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
         continue
     ids = pre + list(ids)
     snap = R.prefill(ids, keep_last=a.keep_last)
+    catchup = catchup_check(snap) if a.head_skip else None
     R.start(snap)
     R.tiers.reset_stats()
     KIT.clear()                                          # covers the plain and the speculative run
@@ -110,6 +162,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     split_p = {k: round(1000 * v / (len(plain) - 1), 1) for k, v in R.timing.items()}
     st_p = {k: round(v / (len(plain) - 1), 2) for k, v in R.tiers.stats.items()}
     S.vsum = {}
+    S.trace, S.skipped = [], 0
     S.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (S.k + 1))
     if S.shared is not None:
         S.shared.reset_ustats()
@@ -131,7 +184,8 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                host=R.host_breakdown(), text=R.tok.decode(spec)[:160], drafts_hist=S.stats["hist"],
                experts=S.union_stats(), verify_s_by_rows={B: round(t, 4) for B, t in sorted(S.vt.items())},
                verify_passes_by_rows=dict(sorted(S.vn.items())),
-               other_units_active=sorted(KIT),
+               other_units_active=sorted(KIT), head_skipped=S.skipped, catchup=catchup, trace_by_rows=trace_summary(S.trace),
+               trace=S.trace,
                vram=dict(prefill_transient_mib=R.prefill_transient >> 20, margin_mib=R._margin() >> 20,
                          prefill_start_free_mib=getattr(R, "prefill_free0", 0) >> 20,
                          expert_slots=R.tiers.n_slots if R.tiers.slots else 0,

@@ -91,9 +91,55 @@ def test_auto_prefix_selection():
                     ({1: 0.1, 2: 1.0, 3: 2.0, 4: 3.0, 5: 4.0}, 0)):       # rows very expensive: no draft
         S = spec.Speculator.__new__(spec.Speculator)
         S.k, S.auto, S.select, S.head = 4, True, "prefix", Head()
-        S.vt, S.stats = dict(V), dict(draft_s=0.0)
+        S.vt, S.stats = dict(V), dict(draft_s=0.0, passes=0)
+        S.head_skip, S.plain0, S.probe, S._hq, S._v1_at = False, True, 64, [], 0
         S.pol = DepthPolicy(4, S._vcost)
         S.pol.begin(100)
         S.pol.dstep = 0.001
         d = S._draft(np.zeros((1, 4), np.float32), [1], np.asarray([99]))
         assert len(d) == want, (V, d)
+
+
+def test_auto_pricing_prior_probe_and_head_skip():
+    """V(1) prior scaled down from the fewest rows measured; plain probe when V(1) is unmeasured; head skipped
+    (rows queued) when the 0-draft pass wins under the mean acceptance, caught up in one batched head pass after"""
+    import numpy as np
+    import torch
+    from hgrt.moe import spec
+    from hgrt.spec_policy import DepthPolicy
+
+    class Head:
+        n = 0
+        calls = []
+
+        def forward(self, h, toks, pos, main_hidden=True):
+            self.calls.append(len(toks))
+            lg = np.zeros((1, 8), np.float32)
+            lg[0, 3] = 10.0
+            return lg, np.zeros((1, 4), np.float32)
+
+    def mk(V, passes):
+        S = spec.Speculator.__new__(spec.Speculator)
+        S.k, S.auto, S.select, S.head = 4, True, "prefix", Head()
+        S.vt, S.stats = dict(V), dict(draft_s=0.0, passes=passes)
+        S.head_skip, S.head_look, S.skipped = False, 16, 0
+        S.plain0, S.probe, S._hq, S._v1_at = True, 64, [], 0
+        S.pol = DepthPolicy(4, S._vcost)
+        S.pol.begin(100)
+        S.pol.dstep = 0.001
+        return S
+
+    S = mk({2: 0.26}, 0)
+    assert abs(S._vcost(1, 0) - 0.2) < 1e-9 and abs(S._vcost(3, 0) - 0.32) < 1e-9
+    S = mk({2: 0.2, 3: 0.21, 4: 0.22, 5: 0.23}, 8)          # drafting wins, but V(1) unmeasured after 8 passes
+    assert S._draft(np.zeros((1, 4), np.float32), [1], np.asarray([99])) == []
+    S = mk({1: 0.1, 2: 0.2, 3: 0.21, 4: 0.22, 5: 0.23}, 8)  # measured now: drafts
+    assert len(S._draft(np.zeros((1, 4), np.float32), [1], np.asarray([99]))) == 4
+    S = mk({1: 0.1, 2: 1.0, 3: 2.0, 4: 3.0, 5: 4.0}, 9)     # plain wins: head skipped, rows queued
+    S.head_skip = True
+    S.head.calls = []
+    assert S._draft(torch.zeros(1, 4), [1], np.asarray([99])) == [] and S.head.calls == []
+    assert S._draft(torch.zeros(1, 4), [2], np.asarray([100])) == [] and S.skipped == 2
+    S.stats["passes"] = 16                                  # a look pass: one batched catch-up of all 3 rows
+    S._draft(torch.zeros(1, 4), [3], np.asarray([101]))
+    assert S.head.calls[0] == 3 and S._hq == []

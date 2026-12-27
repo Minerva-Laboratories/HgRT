@@ -373,6 +373,8 @@ class Speculator:
         self.plain0 = plain0           # a pass with no draft runs the plain decode step (R.step: one row, the runner's
                                        # own graphs) instead of a 1-row verification; V(1) is then its measured time
         self._plain = False
+        self._v1_at = 0
+        self._pred = None
         self.auto = k == "auto"
         self.k = kmax if self.auto else int(k)
         self.shared = None                                       # one Verifier for every row count (k + 1 rows max)
@@ -381,6 +383,19 @@ class Speculator:
         self.vt = {}                                             # M -> measured seconds per verification (EMA)
         self.vn = {}                                             # M -> passes seen (the first is not measured)
         self.vsum = {}                                           # M -> [seconds, passes] (raw, for reports)
+        self.price = "pass"            # "pass": V(M) = a pass's whole time outside drafting (verify, rollback, hidden
+                                       # copy, bookkeeping: up to 50 ms more than the verify call at 32K, 2026-12-27);
+                                       # "verify": the verify call only (before 2026-12-27)
+        self.probe = 64                # auto: run a plain (0-draft) pass when V(1) is unmeasured after 8 passes or older
+                                       # than this many passes, so the 0-draft option is priced from its own time
+        self.trace = []                # auto: per pass [rows, predicted tokens, predicted s, real tokens, real s]
+        self.head_skip = False         # auto + plain0: skip the head on a pass whose 0-draft option wins under the mean
+                                       # acceptance (the head's ~7 ms); its rows wait and are caught up in one batched
+                                       # head pass when drafting resumes.  Every head_look-th pass runs the head anyway
+        self.head_look = 16
+        self._hq = []                  # rows the head has not seen yet: (hidden (n, H), tokens, positions)
+        self.skipped = 0
+        self._pend = None
         self.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (self.k + 1))
         if self.auto:
             from ..spec_policy import DepthPolicy
@@ -389,8 +404,12 @@ class Speculator:
     def _vcost(self, M, T):
         if M in self.vt:
             return self.vt[M]
-        base = self.vt.get(1) or next(iter(self.vt.values()), 0.1)
-        return base * (1 + 0.3 * (M - 1))                        # prior until measured: extra rows add ~30 % each
+        if not self.vt:
+            return 0.1 * (1 + 0.3 * (M - 1))
+        m0 = min(self.vt)                                        # prior until measured: extra rows add ~30 % each,
+        return self.vt[m0] * (1 + 0.3 * (M - 1)) / (1 + 0.3 * (m0 - 1))   # scaled from the fewest rows measured
+                                                                 # (2026-12-27: V(1) was priced as V(2) when only 2
+                                                                 # rows had been measured, and auto never ran plain)
 
     def _verifier(self, B):
         if self.shared is None:
@@ -421,6 +440,20 @@ class Speculator:
         """head rows for the verified positions (their K/V stay), then chained steps (rolled back after): k drafts, or
         with k="auto" as many as the policy keeps (Mercurius _draft_auto)"""
         t0 = time.perf_counter()
+        if self.head_skip and self.auto and self.plain0 and self.select == "prefix" and self.stats["passes"] >= 8 \
+                and self.stats["passes"] % self.head_look and 1 in self.vt and self._plain_wins():
+            self._hq.append((h_rows, list(nxt), np.asarray(pos)))
+            self.skipped += 1
+            self._probs, self._nd = [], 0
+            self._pred = (1.0, self._vcost(1, self.pol.T))
+            self._td = time.perf_counter() - t0
+            return []
+        if self._hq:                                             # catch the head's K/V up in one batched pass
+            self._hq.append((h_rows, list(nxt), np.asarray(pos)))
+            h_rows = torch.cat([h for h, _, _ in self._hq])
+            nxt = [t for _, n_, _ in self._hq for t in n_]
+            pos = np.concatenate([q for _, _, q in self._hq])
+            self._hq = []
         lg, z = self.head.forward(h_rows, nxt, pos)
         n0 = self.head.n
         p = int(pos[-1])
@@ -460,7 +493,11 @@ class Speculator:
                 rate = (1.0 + sum(Ss[:n])) / (td + self._vcost(n + 1, T))
                 if rate > best:
                     best, j = rate, n
+            if self.plain0 and j and self.probe and self.stats["passes"] >= 8 and (
+                    1 not in self.vt or self.stats["passes"] - self._v1_at >= self.probe):
+                j, best = 0, 1.0 / (td + self._vcost(1, T))          # probe: price the 0-draft option from its own time
             drafts, probs = drafts[:j], probs[:j]
+            self._pred = (1.0 + sum(Ss[:j]), td + self._vcost(j + 1, T))
             self._nd = nd
         else:
             pol, S, nd = self.pol, 1.0, 1
@@ -492,8 +529,16 @@ class Speculator:
             drafts = drafts[:room - 1]
             self._probs = self._probs[:len(drafts)]
         B = len(drafts) + 1
-        self._plain = self.plain0 and B == 1
         t = time.perf_counter()
+        if self._pend is not None:                               # the previous pass: verify start .. now, less drafting
+            pB, pt, ptok, pred = self._pend
+            full = t - pt - self._td
+            if self.price == "pass":
+                self._update_v(pB, full)
+            if pred is not None:
+                self.trace.append([pB, round(pred[0], 3), round(pred[1], 4), ptok, round(full + self._td_prev, 4)])
+            self._pend = None
+        self._plain = self.plain0 and B == 1
         if self._plain:                                          # same caches and recurrent buffers as the verifier
             lg = self.R.step(x, pos)[None]
         else:
@@ -505,11 +550,30 @@ class Speculator:
         acc = self.vsum.setdefault(B, [0.0, 0])
         acc[0] += dt
         acc[1] += 1
-        if self.vn[B] > 1:                                       # the first pass of a row count is a warm-up (first
-            self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt   # call: allocations, graph capture);
-                                                                 # it once priced 2 rows at 4x and auto never drafted
+        if self.price != "pass":
+            self._update_v(B, dt)
         self._tv = dt
+        self._vstart, self._vB = t, B
         return lg, drafts
+
+    def _plain_wins(self):
+        """the 0-draft pass beats every depth under the mean acceptance and the measured costs"""
+        pol, T = self.pol, self.pol.T
+        plain = 1.0 / self._vcost(1, T)
+        S, tok = 1.0, 1.0
+        for k in range(1, self.k + 1):
+            S *= pol.mean(k - 1)
+            tok += S
+            if tok / (self._vcost(k + 1, T) + k * (pol.dstep or 0.0)) > plain:
+                return False
+        return True
+
+    def _update_v(self, B, dt):
+        if B == 1 and self.plain0:
+            self._v1_at = self.stats["passes"]                   # the plain step: no capture, no warm-up to skip
+        elif self.vn[B] <= 1:                                    # the first pass of a row count is a warm-up (first
+            return                                               # call: allocations, graph capture); it once priced
+        self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt   # 2 rows at 4x and auto never drafted
 
     def settle(self, drafts, m):
         """bookkeeping after a pass that kept m of the drafts"""
@@ -517,6 +581,8 @@ class Speculator:
         self.stats["drafted"] += len(drafts)
         self.stats["accepted"] += m
         self.stats["hist"][len(drafts)] += 1
+        self._pend = (self._vB, self._vstart, m + 1, self._pred if self.auto else None)
+        self._td_prev = self._td
         if self.auto:
             self.pol.end(len(drafts), m, self._probs, self._td + self._tv, self._td, self._nd)
 
@@ -540,6 +606,8 @@ class Speculator:
         if x in stops:
             return out
         R.timing = dict(gpu_s=0.0, expert_s=0.0)
+        self._pend = None
+        self._hq = []
         if self.auto:
             self.pol.rate = None
             self.pol.begin(T)
