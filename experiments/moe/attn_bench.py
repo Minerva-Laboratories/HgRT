@@ -8,8 +8,12 @@ import argparse
 import json
 import time
 
+import os
+
 import torch
 
+os.environ.setdefault("FOVEAKV_HEAD_DIM", "256")          # the MoE's attention shape, before the codec loads
+os.environ.setdefault("FOVEAKV_GQA_GROUP", "8")
 from hgrt.caches import make_cache
 from hgrt.deps import foveakv_gpu
 from hgrt.generic.adapters import Dense16, Store

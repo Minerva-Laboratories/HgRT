@@ -46,16 +46,24 @@ if not a.no_gate:
         ref = r["tokens"]
         T, B = snap["T"], S.k + 1
         got = [int(snap["last_logits"].argmax())]
+        gap = [None]                                     # per row: logit of the reference token minus the row's max
         i = 0
         while i + B <= len(ref) - 1:
             b = min(B, 128 - (T + i) % 128)              # a pass never crosses a block boundary (Speculator.verify)
             lg = S._verifier(b).run(ref[i:i + b], T + i)
             S.ver.keep(b - 1)
             got += [int(t) for t in lg.argmax(-1)]
+            lgn = np.asarray(lg, dtype=np.float32)
+            for r_ in range(b):
+                nx = ref[i + r_ + 1] if i + r_ + 1 < len(ref) else None
+                gap.append(None if nx is None else round(float(lgn[r_, nx] - lgn[r_].max()), 4))
             i += b
         n = min(len(got), len(ref))
         agree = sum(x == y for x, y in zip(got[:n], ref[:n]))
         res["gate"].append(dict(prompt=j, agree=agree, of=n, first_diff=next((q for q in range(n) if got[q] != ref[q]), None)))
+        fd = res["gate"][-1]["first_diff"]
+        if fd is not None and fd < len(gap):
+            res["gate"][-1]["ref_minus_max_logit_at_diff"] = gap[fd]   # near 0: a near-tie; large: a bug
         print("gate", res["gate"][-1], flush=True)
 
 chat = R.tok.encode("<|im_start|>user\nWrite a Python function that merges two sorted lists, with a short docstring "

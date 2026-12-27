@@ -316,6 +316,7 @@ class Speculator:
         self.ver = None
         self.pol = None
         self.vt = {}                                             # M -> measured seconds per verification (EMA)
+        self.vn = {}                                             # M -> passes seen (the first is not measured)
         self.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (self.k + 1))
         if self.auto:
             from ..spec_policy import DepthPolicy
@@ -397,7 +398,10 @@ class Speculator:
         lg = v.run([x] + drafts, pos)
         dt = time.perf_counter() - t
         self.stats["verify_s"] += dt
-        self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt
+        self.vn[B] = self.vn.get(B, 0) + 1
+        if self.vn[B] > 1:                                       # the first pass of a row count is a warm-up (first
+            self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt   # call: allocations, graph capture);
+                                                                 # it once priced 2 rows at 4x and auto never drafted
         self._tv = dt
         return lg, drafts
 
