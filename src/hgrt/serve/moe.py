@@ -143,7 +143,7 @@ class MoeBackend(Backend):
     template_preserves_thinking = True
 
     def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True, mtp=None,
-                 mtp_k=2, constrain=True):
+                 mtp_k="auto", constrain=True):
         from transformers import AutoTokenizer
         self.log, self.slots, self.name, self.k = log, 1, name, 0
         self.preserve_thinking = preserve_thinking
@@ -444,7 +444,7 @@ def main(argv=None):
     ap.add_argument("--kv-mem", action="store_true", help="memory mode: KV code planes in pinned host memory")
     ap.add_argument("--mem-cache", type=float, default=1.5, help="memory mode: VRAM page cache = this x the kept pages")
     ap.add_argument("--mtp", default=None, help="MTP head directory (experiments/moe/mtp_convert.py): speculative decoding")
-    ap.add_argument("--mtp-k", default="2", help="drafted tokens per main pass (default 2: 2026-12-27 gate, k=2 7.30 vs auto 7.03 tok/s), or auto (spec_policy.DepthPolicy)")
+    ap.add_argument("--mtp-k", default="auto", help="drafted tokens per main pass, or auto (default: Speculator select=prefix; 2026-12-27 gate: ties k=2 at short context 10.28 vs 10.02 / 7.78 vs 8.24 tok/s, beats it at 32K 6.69 vs 6.35 / 5.55 vs 3.79)")
     ap.add_argument("--no-constrain", action="store_true",
                     help="tool requests: no schema-constrained decoding of tool calls (constrain.py)")
     ap.add_argument("--yarn", type=float, default=0.0, help="static YaRN factor (model card: 2 for ~524K, 4 for ~1M)")

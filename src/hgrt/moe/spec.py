@@ -341,7 +341,7 @@ class Speculator:
     verification cost V(M) per row count M, which here is measured online (it is dominated by the union of the rows'
     experts and their residency, not by a fixed graph replay as on Mercurius)."""
 
-    def __init__(self, R, head, k=2, kmax=4, select="prefix"):
+    def __init__(self, R, head, k="auto", kmax=4, select="prefix"):
         """select (k="auto"): "prefix" drafts while one more draft can pay for its own draft step (S * c >= rate *
         draft step), then verifies the prefix with the best expected tokens per second, (1 + sum of predicted
         acceptances) / (draft time + V(rows)), over all lengths; "greedy" = the Mercurius controller's per-draft
