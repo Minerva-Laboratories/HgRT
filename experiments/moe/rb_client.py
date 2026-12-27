@@ -13,6 +13,7 @@ import glob
 import json
 import random
 import time
+import threading
 import urllib.request
 
 ap = argparse.ArgumentParser()
@@ -102,6 +103,23 @@ def rss():
     return round(int(st["VmRSS"].split()[0]) / 1e6, 2)
 
 
+def memavail():
+    for l in open("/proc/meminfo"):
+        if l.startswith("MemAvailable"):
+            return round(int(l.split()[1]) / 1e6, 2)
+
+
+MIN = [None]                                       # lowest MemAvailable (GB) since the last request row, 1 s samples
+
+
+def _mem_watch():
+    while True:
+        m = memavail()
+        MIN[0] = m if MIN[0] is None else min(MIN[0], m)
+        time.sleep(1)
+
+
+threading.Thread(target=_mem_watch, daemon=True).start()
 pos = 4 * a.sys
 for conv in range(a.conversations):
     msgs = [{"role": "system", "content": SYSTEM},
@@ -127,9 +145,11 @@ for conv in range(a.conversations):
                    cached=u.get("prompt_tokens_details", {}).get("cached_tokens"), prefill_s=x.get("prefill_s"),
                    prefilled=x.get("prefilled_tokens"), rollbacks=x.get("rollbacks"), decode_tok_s=x.get("decode_tok_s"),
                    finish=out["choices"][0]["finish_reason"], tool_ok=ok, tool=why, rss_GB=rss(),
+                   memavail_GB=memavail(), memavail_min_GB=MIN[0],
                    arg_chars=max((len(c["function"]["arguments"]) for c in m.get("tool_calls") or []), default=0),
                    constraint_fallbacks=x.get("constraint_fallbacks"), long_arg_turn=long_turn,
                    cpu_C=int(open(k10 + "/temp1_input").read()) / 1000)
+        MIN[0] = None                              # the next row's minimum covers its own request only
         print(json.dumps(row), flush=True)
         with open(a.out, "a") as f:
             f.write(json.dumps(row) + "\n")
