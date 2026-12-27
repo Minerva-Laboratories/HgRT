@@ -81,7 +81,7 @@ def test_base_is_the_exact_part_lse():
     c = _cache(len(K), exact_read=0)
     c.prefill(K, V)
     qs = (q * c.scale).view(H, G, D)
-    kx = torch.cat([K[:BLK], K[c.n_comp:]])
+    kx = torch.cat([K[:BLK], K[c._raw0():]])
     want = torch.logsumexp(torch.einsum("hgd,thd->hgt", qs, kx), -1)
     assert torch.allclose(c._base_eager(qs), want, atol=1e-4)
 
@@ -90,10 +90,11 @@ def test_all_candidates_open_equals_attention_over_4bit_pages_and_exact_parts():
     K, V, q = _kv(9 * BLK + 60)
     c = _cache(len(K), rho=1.0, exact_read=0)
     c.prefill(K, V)
-    assert c.n_comp == 8 * BLK and c._npg() == 8 and c.n_open() == 7
+    r0 = c._raw0()
+    assert r0 == 8 * BLK and c._npg() == 8 and c.n_open() == 7
     Kd, Vd = c.dequant()
-    Kx = torch.cat([K[:BLK], Kd[BLK:], K[c.n_comp:]])                     # page 0 and the tail exact
-    Vx = torch.cat([V[:BLK], Vd[BLK:], V[c.n_comp:]])
+    Kx = torch.cat([K[:BLK], Kd[BLK:r0], K[r0:]])                          # page 0 and the tail exact
+    Vx = torch.cat([V[:BLK], Vd[BLK:r0], V[r0:]])
     qh = (q * c.scale).view(H, G, D)
     ref = torch.cat([torch.softmax(qh[h] @ Kx[:, h].T, -1) @ Vx[:, h] for h in range(H)])
     assert torch.allclose(c.attend(q), ref, atol=1e-5)
@@ -129,7 +130,7 @@ def test_cluster_window_is_a_permutation():
     K, V, _ = _kv(T, seed=3)
     c = _cache(2 * W + 300, cluster_win=W, exact_read=0)
     c.prefill(K, V)                                     # n_comp = 1408: window 0 complete, window 1 has 3 pages
-    assert c.n_comp == 1408 and not c.clustered and 0 in c.win             # waits for the metric
+    assert c._raw0() == 1408 and not c.clustered and 0 in c.win             # waits for the metric
     qm = torch.eye(D).expand(H, D, D) + 0.1 * torch.randn(H, D, D)
     c.after_prefill(qm @ qm.transpose(1, 2))
     assert c.clustered == {0, 1} and c.cl_end == W and 0 not in c.win and 1 in c.win   # 1: the prefill's part only
@@ -146,9 +147,13 @@ def test_cluster_window_is_a_permutation():
     # the codes are the permuted tokens' codes: dequant == a fresh encode of the permuted keys (same gain grid)
     from hgrt.glance_stack import fg
     d = _cache(T, cluster_win=0, exact_read=0)
-    d.glo, d.ghi, d.glut, d.mu_glob = c.glo, c.ghi, c.glut, c.mu_glob
+    for at in ("glo", "ghi", "glut", "mu_glob"):                                       # v1: the prefill's gain grid
+        if hasattr(c, at):
+            setattr(d, at, getattr(c, at))
     fg.GainShape._encode(d, 0, c.n_comp, Kp, Vp)
-    d.n = d.n_comp = c.n_comp
+    d.n, d.n_comp = c.n, c.n_comp
+    if hasattr(c, "raw0"):
+        d.raw0 = c.raw0
     for x, y in zip(c.dequant(), d.dequant()):
         assert torch.equal(x, y)
     assert c.rollback_ok(W) and not c.rollback_ok(500) and not c.rollback_ok(1100)
