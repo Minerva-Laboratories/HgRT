@@ -341,7 +341,7 @@ class Speculator:
     verification cost V(M) per row count M, which here is measured online (it is dominated by the union of the rows'
     experts and their residency, not by a fixed graph replay as on Mercurius)."""
 
-    def __init__(self, R, head, k="auto", kmax=4, select="prefix"):
+    def __init__(self, R, head, k="auto", kmax=4, select="prefix", plain0=True):
         """select (k="auto"): "prefix" drafts while one more draft can pay for its own draft step (S * c >= rate *
         draft step), then verifies the prefix with the best expected tokens per second, (1 + sum of predicted
         acceptances) / (draft time + V(rows)), over all lengths; "greedy" = the Mercurius controller's per-draft
@@ -349,6 +349,9 @@ class Speculator:
         row (2026-12-27: 57 of 76 passes verified no draft at 0.88 acceptance)."""
         self.R, self.head = R, head
         self.select = select
+        self.plain0 = plain0           # a pass with no draft runs the plain decode step (R.step: one row, the runner's
+                                       # own graphs) instead of a 1-row verification; V(1) is then its measured time
+        self._plain = False
         self.auto = k == "auto"
         self.k = kmax if self.auto else int(k)
         self.shared = None                                       # one Verifier for every row count (k + 1 rows max)
@@ -402,7 +405,9 @@ class Speculator:
         p = int(pos[-1])
         d, pr = _top1(lg[-1])
         drafts, probs = [], []
-        if not self.auto:
+        if not self.auto and self.k == 0:
+            pass                                                 # k=0: every pass is the plain step (hand-off test)
+        elif not self.auto:
             drafts.append(d)
             for s in range(1, self.k):
                 lg, z = self.head.forward(z[-1:], [drafts[-1]], [p + s], main_hidden=False)
@@ -466,9 +471,13 @@ class Speculator:
             drafts = drafts[:room - 1]
             self._probs = self._probs[:len(drafts)]
         B = len(drafts) + 1
-        v = self._verifier(B)
+        self._plain = self.plain0 and B == 1
         t = time.perf_counter()
-        lg = v.run([x] + drafts, pos)
+        if self._plain:                                          # same caches and recurrent buffers as the verifier
+            lg = self.R.step(x, pos)[None]
+        else:
+            v = self._verifier(B)
+            lg = v.run([x] + drafts, pos)
         dt = time.perf_counter() - t
         self.stats["verify_s"] += dt
         self.vn[B] = self.vn.get(B, 0) + 1
@@ -521,7 +530,8 @@ class Speculator:
             m = 0
             while m < len(drafts) and drafts[m] == a[m]:
                 m += 1
-            self.ver.keep(m)
+            if not self._plain:
+                self.ver.keep(m)
             self.settle(drafts, m)
             new = drafts[:m] + [int(a[m])]
             stop = False
@@ -532,7 +542,10 @@ class Speculator:
                     break
             if stop:
                 break
-            hraw = torch.from_numpy(self.ver.np["hraw"][:m + 1].copy()).to(DEV)
+            if self._plain:                                      # the step's hidden before the final norm
+                hraw = self.R.b["h"].reshape(1, -1).float().clone()
+            else:
+                hraw = torch.from_numpy(self.ver.np["hraw"][:m + 1].copy()).to(DEV)
             if self.auto:
                 self.pol.begin(pos + m + 1)
             drafts = self._draft(hraw, drafts[:m] + [int(a[m])], np.arange(pos, pos + m + 1))
