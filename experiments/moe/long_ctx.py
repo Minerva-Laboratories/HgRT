@@ -36,8 +36,18 @@ ap.add_argument("--tag", default="")
 a = ap.parse_args()
 L = [int(x) for x in a.lengths.split(",")]
 ctx = a.ctx or max(L) + 2048
-STR = ("cpu_kernel", "host_policy", "prefill_experts")
-kw = {k: (v if k in STR else float(v) if "." in v else int(v)) for k, v in (s.split("=") for s in a.set)}
+STR = ("cpu_kernel", "host_policy", "prefill_experts", "page_read", "glance_heads")
+
+
+def _val(k, v):
+    if k in STR:
+        return v
+    if v in ("True", "False"):
+        return v == "True"
+    return float(v) if "." in v else int(v)
+
+
+kw = {k: _val(k, v) for k, v in (s.split("=") for s in a.set)}
 os.makedirs(a.outdir, exist_ok=True)
 out_json = os.path.join(a.outdir, f"long_ctx{a.tag}.json")
 
