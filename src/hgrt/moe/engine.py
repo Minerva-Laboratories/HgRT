@@ -75,6 +75,8 @@ class MoeConfig:
     pf_read: str = "dense"           # compressed prefill attention: "dense" = every coded page (O(T^2)); "glance" = each
                                      # (row, KV head) reads only its kept pages by the decode read's rule
                                      # (kvstore.attend_chunk_glance; chunk-start rule). Option until the GPU gate.
+    gpu_rows: int = 2048             # rows per ggml expert call in the GPU prefill (ggml's matmul scratch is not reserved;
+                                     # a span of 8K rows in one call ran out of VRAM next to an exact store, 2026-12-27)
     prefill_span: int = 0            # > 0: prefill layer-major over spans of up to this many tokens (whole prefill_chunk
                                      # chunks): attention / GDN still run chunk by chunk, each layer's routed experts run
                                      # once for the span, so the experts are streamed once per span instead of once per
@@ -207,6 +209,7 @@ class MoeRunner(Runner):
                            host_decay=self.mc.host_decay, cancel_prefetch=self.mc.cancel_prefetch,
                            demand_first=self.mc.demand_first,
                            cpu_kernel=self.mc.cpu_kernel)
+        self.tiers.gpu_rows = self.mc.gpu_rows
         self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
         self.stream_dtype = torch.float32 if self.mc.stream_fp32 else torch.bfloat16
         self._graphs = self._graphs_ga = None

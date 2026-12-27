@@ -39,6 +39,9 @@ systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p N
   -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -E PATH=/home/alex/venvs/gen/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin "$@"
 rc=$?
+if [ -e ~/.cache/mresearch.hold ] && (( $(stat -c %Y ~/.cache/mresearch.hold) >= t0 )); then
+  echo "ENDED BY THE GOVERNOR: $(cat ~/.cache/mresearch.hold)"; rc=98            # a stopped unit reports success
+fi
 echo "rc=$rc wall=$(( $(date +%s) - t0 ))s"; tail -n ${TAIL:-40} "$OUT/$name.log"; (( rc )) && tail -30 "$OUT/$name.err"
 cat "$OUT/$name.watch/verdict.log" 2>/dev/null
 echo "kernel GPU error lines: $(journalctl -k --since "@$t0" --no-pager | grep -ciE 'Xid|NVRM|fallen' || true)"

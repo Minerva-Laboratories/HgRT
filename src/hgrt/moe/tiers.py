@@ -23,6 +23,7 @@ class Tiers:
         self.table, self.reader = table, reader
         self.work = ThreadPoolExecutor(cpu_threads)         # "ggml" kernel: one expert per task
         self.loader = PrioPool(pack_threads)                # read + repack off the decode thread; demand first
+        self.gpu_rows = 0                                   # rows per ggml call in chunk_gpu (0 = all); the engine sets it
         self.cancel_prefetch = cancel_prefetch              # unused prefetches still queued are cancelled (no read)
         self.demand_first = demand_first                    # prefetches queued after the layer's demand reads, at
                                                             # priority 1 (False: before them, same priority, as before)
@@ -416,14 +417,36 @@ class Tiers:
 
         res = {}                                                    # expert -> its weighted rows
 
+        cap = self.gpu_rows or nt
+
         def run(slots, holder, es):
+            """one ggml call per at most gpu_rows rows (ggml's matmul scratch grows with the rows of a call and is
+            not reserved: a prefill span of 8K+ rows ran out of VRAM, 2026-12-27); an expert's rows may be split
+            across calls (each row is computed alone, so the split does not change it)"""
             t = time.perf_counter()
-            out = self.batch.run(holder, slots, [tok[e][0] for e in es])
-            a = 0
+            pieces, call, n = [], [], 0                             # (slot, expert, rows) per call
+            for s_, e in zip(slots, es):
+                r = tok[e][0]
+                for a in range(0, len(r), cap):
+                    part = r[a: a + cap]
+                    if n and n + len(part) > cap:
+                        pieces.append(call)
+                        call, n = [], 0
+                    call.append((s_, e, part))
+                    n += len(part)
+            if call:
+                pieces.append(call)
+            got = {e: [] for e in es}
+            for call in pieces:
+                out = self.batch.run(holder, [c[0] for c in call], [c[2] for c in call])
+                a = 0
+                for _, e, part in call:
+                    got[e].append(out[a: a + len(part)])
+                    a += len(part)
             for e in es:
                 t_i, k_i = tok[e]
-                res[e] = out[a: a + len(t_i)] * p[t_i, k_i][:, None]
-                a += len(t_i)
+                o = got[e][0] if len(got[e]) == 1 else np.concatenate(got[e])
+                res[e] = o * p[t_i, k_i][:, None]
             self.stats["gpu_wait_s"] += time.perf_counter() - t
 
         def total():
