@@ -71,14 +71,16 @@ for T in CTX:
     for nm in SCHEMES:
         c = make(nm, HKV, T + 256)
         c.prefill(K, V)
+        if hasattr(c, "after_prefill"):                           # glance: clustered windows (no queries here: identity metric)
+            c.after_prefill(None)
         row = dict(T=T, Hkv=HKV, key=nm, scheme=c.name, read_bits=c.read_bits())
-        if nm.startswith("stack"):
+        if nm.startswith(("stack", "glance")):
             # correctness: scores, selection, output vs the PyTorch reference
             sc_ref = c.page_scores(q)
             o_ref = c.attend_ref(q).float()
             sel_ref = c.last_sel
             o_k = c.attend_kernel(q).float()
-            npg = c.n_comp // BLK
+            npg = c._npg() if hasattr(c, "_npg") else c.n_comp // BLK
             sc_k = c._scores[:, :npg]
             fin = torch.isfinite(sc_ref)
             row["score_rel_diff"] = float((sc_k[fin] - sc_ref[fin]).norm() / sc_ref[fin].norm())
@@ -97,7 +99,7 @@ for T in CTX:
         row["ms_graph_per_call"] = None if g8 is None else g8 / 8
         out.append(row)
         extra = (f"  scores {row['score_rel_diff']:.1e} sel J {row['sel_jaccard']:.3f} out {row['out_rel_diff_vs_ref']:.1e}"
-                 if nm.startswith("stack") else "")
+                 if nm.startswith(("stack", "glance")) else "")
         gtxt = "  n/a " if g8 is None else f"{g8 / 8 * 1e3:7.1f}"
         print(f"T={T:8d} Hkv={HKV} {c.name:28s} eager {row['ms_eager'] * 1e3:8.1f} us  graph/call {gtxt} us"
               f"  bits/step {row['read_bits']:.2f}{extra}", flush=True)
