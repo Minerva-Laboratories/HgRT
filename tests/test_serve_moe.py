@@ -24,7 +24,7 @@ class Fake:
         self.mc = SimpleNamespace(prefill_chunk=chunk)
         self.calls = []
 
-    def prefill(self, ids, past=None, fill_vram=True):
+    def prefill(self, ids, past=None, fill_vram=True, keep_last=0):
         self.calls.append(((past["T"] if past else 0), len(ids), fill_vram))
         h = float(past["lin"].layers[0].recurrent_states[0]) if past else 0.0
         for t in ids:
@@ -111,3 +111,22 @@ def test_system_prefix_pinned():
     new = sysp + [B, 99, 98]                              # a fresh conversation, same system prompt
     assert np.array_equal(s.feed(new), want(new))
     assert f.calls[-1][0] == 8 or f.calls[-2][0] == 8      # prefilled from the pinned state, not from 0
+
+
+def test_spec_accept_is_exact_sampling():
+    """greedy draft + accept with P(d), else resample without d: the token is distributed as P"""
+    be = MoeBackend.__new__(MoeBackend)
+    p = dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0,
+             repetition_last_n=64)
+    lg = np.log(np.asarray([0.5, 0.3, 0.2], np.float32))
+    g = torch.Generator().manual_seed(0)
+    n = 20000
+    counts = np.zeros(3)
+    for _ in range(n):
+        ok, t = be._accept(lg, p, [], g, 1)
+        counts[t] += 1
+    assert np.abs(counts / n - [0.5, 0.3, 0.2]).max() < 0.015
+    ok, t = be._accept(lg, dict(p, temperature=0.0), [], g, 0)
+    assert ok and t == 0
+    ok, t = be._accept(lg, dict(p, temperature=0.0), [], g, 2)
+    assert not ok and t == 0

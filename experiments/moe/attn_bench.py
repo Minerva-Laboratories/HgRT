@@ -19,7 +19,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--lengths", default="32768,102400,262144,524288")
 ap.add_argument("--reps", type=int, default=30)
-ap.add_argument("--arms", default="stack20,dyn5,dyn5-graph,bf16")
+ap.add_argument("--arms", default="stack20,stack20-off,dyn5,dyn5-graph,bf16")
 a = ap.parse_args()
 Hkv, D, G, LAYERS = 2, 256, 8, 10
 res = {}

@@ -57,6 +57,7 @@ class MoeConfig:
     sparsepage: bool = True          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
     foveakv: bool = True             # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
     keep: float = 0.2
+    kv_offload: bool = False         # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
     exact_read: int = 1024           # attention is read exactly while the context is at most this long
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
@@ -67,7 +68,7 @@ class MoeConfig:
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
         rho = int(round(self.keep * 100))
         if self.sparsepage and self.foveakv:
-            return f"stack{rho}"
+            return f"stack{rho}" + ("-off" if self.kv_offload else "")
         if self.sparsepage:
             return f"sparsepage{rho}"
         return "dyn5" if self.foveakv else "bf16"

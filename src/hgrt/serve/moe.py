@@ -15,6 +15,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 
+import numpy as np
 import torch
 
 from ..moe.engine import MoeConfig, MoeRunner
@@ -38,6 +39,8 @@ class MoeSession:
         self.r, self.boundary_id = runner, boundary_id
         self.reset()
         self.stats = {"prefilled": 0, "reused": 0, "rollbacks": 0}
+        self.keep_last = 0                    # hidden states of the last positions kept for the MTP head (spec)
+        self.last_snap = None
 
     def reset(self):
         self.tokens, self.states = [], {}
@@ -55,7 +58,9 @@ class MoeSession:
 
     def _extend(self, toks, fill_vram=True):
         n = len(self.tokens)
-        snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n, kv=self.kv) if n else None, fill_vram=fill_vram)
+        snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n, kv=self.kv) if n else None, fill_vram=fill_vram,
+                              keep_last=self.keep_last)
+        self.last_snap = snap
         self.kv = None
         self.tokens += toks
         self.lin = snap["lin"]
@@ -127,7 +132,8 @@ def _stop_hold(text, stops):
 class MoeBackend(Backend):
     template_preserves_thinking = True
 
-    def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True):
+    def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True, mtp=None,
+                 mtp_k=3):
         from transformers import AutoTokenizer
         self.log, self.slots, self.name, self.k = log, 1, name, 0
         self.preserve_thinking = preserve_thinking
@@ -146,6 +152,12 @@ class MoeBackend(Backend):
                              top_k=g.get("top_k", 20), min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0,
                              repetition_last_n=64)
         self.session = MoeSession(self.runner, self.tok.convert_tokens_to_ids(IM_START))
+        self.spec = None
+        if mtp:                                          # speculative decoding with the MTP head
+            from ..moe.mtp import MTPHead
+            from ..moe.spec import Speculator
+            self.spec = Speculator(self.runner, MTPHead(self.runner, mtp, cpu_threads=mc.cpu_threads), mtp_k)
+            self.session.keep_last = 1024
         print(f"loaded in {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
 
     def render(self, body):
@@ -183,6 +195,93 @@ class MoeBackend(Backend):
         return sample(lg, p["temperature"], p["top_p"], p["top_k"], p["min_p"], pres,
                       torch.tensor(sorted(set(seen)), dtype=torch.long) if pres and seen else None, generator)
 
+    def _dist(self, logits, p, seen):
+        """the sampling distribution pick() draws from: (token ids, probabilities), or (argmax, None) at temperature 0"""
+        lg = torch.from_numpy(logits).float()
+        r, last = p["repetition_penalty"], p["repetition_last_n"]
+        if r != 1.0 and seen:
+            lg = lg.clone()
+            ids = torch.tensor(sorted(set(seen[-last:] if last > 0 else seen)))
+            v = lg[ids]
+            lg[ids] = torch.where(v > 0, v / r, v * r)
+        if p["presence_penalty"] and seen:
+            lg = lg.clone()
+            lg[torch.tensor(sorted(set(seen)))] -= p["presence_penalty"]
+        if p["temperature"] <= 0:
+            return int(torch.argmax(lg)), None
+        k = p["top_k"]
+        vals, idx = torch.topk(lg, min(k, lg.numel())) if k and k > 0 else torch.sort(lg, descending=True)
+        q = torch.softmax(vals / p["temperature"], -1)
+        if p["min_p"] and p["min_p"] > 0:
+            q = q * (q >= p["min_p"] * q[0])
+        if p["top_p"] and p["top_p"] < 1:
+            c = torch.cumsum(q, -1)
+            q = q * ((c - q) < p["top_p"] * c[-1])
+        return idx, q / q.sum()
+
+    def _accept(self, logits, p, seen, gen, d):
+        """speculative sampling with a one-token draft d: accepted with probability P(d); otherwise a token from P with
+        d removed (renormalised).  The output is distributed as P exactly (greedy: accepted iff d is the argmax)."""
+        idx, q = self._dist(logits, p, seen)
+        if q is None:
+            return idx == d, idx
+        hit = (idx == d).nonzero()
+        pd = float(q[hit[0, 0]]) if len(hit) else 0.0
+        if pd > 0 and float(torch.rand(1, generator=gen)) < pd:
+            return True, d
+        if len(hit):
+            q = q.clone()
+            q[hit[0, 0]] = 0
+        if float(q.sum()) <= 0:
+            return False, int(idx[0])
+        return False, int(idx[torch.multinomial(q / q.sum(), 1, generator=gen)])
+
+    def _plain(self, logits, p, gen, banned, out):
+        while True:
+            t = self.pick(logits, p, out, gen, banned if not out else ())
+            yield t
+            logits = self.session.step(t)
+
+    def _spec(self, logits, p, gen, banned, out):
+        """speculative decoding: the MTP head drafts k tokens, one main pass checks them; tokens one at a time"""
+        S, ses = self.spec, self.session
+        x = self.pick(logits, p, out, gen, banned)
+        yield x
+        snap, T = ses.last_snap, len(ses.tokens)
+        S._ensure()
+        S.prime(dict(snap, T=T))
+        t = time.perf_counter()
+        drafts = S._draft(snap["hidden_last"][-1:], [x], np.asarray([T - 1]))
+        S.stats["draft_s"] += time.perf_counter() - t
+        pos = T
+        while True:
+            t = time.perf_counter()
+            lg = S.ver.run([x] + drafts, pos)
+            S.stats["verify_s"] += time.perf_counter() - t
+            new, m = [], 0
+            for j in range(S.k + 1):
+                seen = out + new
+                if j == S.k:
+                    new.append(self.pick(lg[j], p, seen, gen, ()))
+                    break
+                ok, tok = self._accept(lg[j], p, seen, gen, drafts[j])
+                new.append(tok)
+                if not ok:
+                    break
+                m += 1
+            S.ver.keep(m)
+            ses.tokens += [x] + drafts[:m]
+            S.stats["passes"] += 1
+            S.stats["drafted"] += S.k
+            S.stats["accepted"] += m
+            for tok in new:
+                yield tok
+            hraw = torch.from_numpy(S.ver.np["hraw"][:m + 1].copy()).to("cuda")
+            t = time.perf_counter()
+            drafts = S._draft(hraw, drafts[:m] + [new[-1]], np.arange(pos, pos + m + 1))
+            S.stats["draft_s"] += time.perf_counter() - t
+            x, pos = new[-1], pos + m + 1
+
     def run(self, ids, p, max_new, seed=None, on_text=None, banned=()):
         max_new = min(max_new, self.engine.Tmax - len(ids) - 1)
         if max_new <= 0:
@@ -198,8 +297,8 @@ class MoeBackend(Backend):
                 t1 = time.time()
                 self.runner.timing = dict(gpu_s=0.0, expert_s=0.0)
                 out, off, text, sent, finish = [], [0, 0], "", 0, "length"
-                while True:
-                    t = self.pick(logits, p, out, gen, banned if not out else ())
+                toks = (self._spec if self.spec is not None else self._plain)(logits, p, gen, banned, out)
+                for t in toks:
                     if t in self.stop_ids:
                         finish = "stop"
                         break
@@ -223,7 +322,7 @@ class MoeBackend(Backend):
                             sent = end
                     if cut >= 0 or len(out) >= max_new:
                         break
-                    logits = self.session.step(t)
+                toks.close()
             except (BrokenPipeError, ConnectionError, KeyboardInterrupt, ContextFull):
                 raise
             except Exception:
@@ -301,6 +400,8 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=None, help="--chat")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
+    ap.add_argument("--mtp", default=None, help="MTP head directory (experiments/moe/mtp_convert.py): speculative decoding")
+    ap.add_argument("--mtp-k", type=int, default=3, help="drafted tokens per main pass")
     ap.add_argument("--yarn", type=float, default=0.0, help="static YaRN factor (model card: 2 for ~524K, 4 for ~1M)")
     ap.add_argument("--preset", choices=["rainbench"], default=None,
                     help="rainbench: next to the Rain World runs (host memory about 6 GB in all, CPU threads 2, "
@@ -314,7 +415,8 @@ def main(argv=None):
     mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
-    be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking)
+    be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
+                    mtp_k=a.mtp_k)
     if a.chat:
         return chat(be, a.max_new, not a.no_think, {} if a.temperature is None else {"temperature": a.temperature})
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))

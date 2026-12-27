@@ -20,6 +20,8 @@ import torch
 from hgrt.moe import kvstore
 from hgrt.moe.engine import MoeConfig, MoeRunner
 
+BLKB = 128 * 256 // 4 * 2                        # one page's residual (lo) planes, keys + values, one KV head
+
 ap = argparse.ArgumentParser()
 ap.add_argument("model")
 ap.add_argument("book")
@@ -149,6 +151,36 @@ for T in [int(x) for x in a.only.split(",")] if a.only else L:
                nvme_MB_tok=round((d1 - d0) / steps / 1e6, 1), vram_slots=R.tiers.n_slots, host_slots=R.mc.host_slots,
                mem=mem(), text=R.tok.decode(out)[:200])
     row["host"] = R.host_breakdown()
+    if R.ga:                                                     # SparsePage selections, step to step (64 more steps)
+        sels = {i: [] for i in R.comp}
+        tok, pos = out[-1], T + len(out) - 1
+        for _ in range(64):
+            lg = R.step(tok, pos)
+            tok, pos = int(lg.argmax()), pos + 1
+            for i, c in R.comp.items():
+                m = c.n_open()
+                sels[i].append([set(c._sel[h, :m].tolist()) for h in range(c.Hkv)])
+        npg = R.comp[R.attn_ids[0]]._npg()
+        ov = [len(a[h] & b[h]) / max(len(b[h]), 1) for i in sels for a, b in zip(sels[i], sels[i][1:]) for h in range(2)]
+        cache = {}
+        for frac in (0.25, 0.3, 0.4, 0.5):                       # LRU page cache of frac x pages per head: misses/step
+            S = int(frac * npg)
+            miss = 0
+            for i in sels:
+                for h in range(2):
+                    lru = {}
+                    for t, st in enumerate(sels[i]):
+                        for pg in st[h]:
+                            if pg not in lru:
+                                if t > 0:
+                                    miss += 1
+                                if len(lru) >= S:
+                                    del lru[min(lru, key=lru.get)]
+                            lru[pg] = t
+            cache[frac] = round(miss / 63, 1)
+        row["sparsepage"] = dict(pages=npg, opened=R.comp[R.attn_ids[0]].n_open(),
+                                 overlap_prev=round(float(np.mean(ov)), 3), lru_miss_pages_per_tok=cache,
+                                 lo_plane_KB_per_page_head=round(BLKB / 1024, 1))
     row["graph_attend"] = R.ga
     # the same 16 first steps with eager reads (timed alone, synchronised) for comparison
     ga0 = R.mc.graph_attend

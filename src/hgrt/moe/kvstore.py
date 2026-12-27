@@ -39,7 +39,7 @@ def decode(c, name, a, b):
     """tokens [a, b) (multiples of 128) of the codes at 4 bits, fp32 (Hkv, b - a, D) in the cache's rotated domain"""
     Hkv = c.Hkv
     hi = getattr(c, name + "hi")[:, a:b]
-    lo = getattr(c, name + "lo")[:, a:b]
+    lo = getattr(c, name + "lo")[:, a:b].to(hi.device, non_blocking=True)    # offload: pinned host -> GPU
     sh = torch.arange(0, 8, 2, device=hi.device, dtype=torch.uint8)
     codes = ((((hi[..., None] >> sh) & 3) << 2) | ((lo[..., None] >> sh) & 3)).view(Hkv, b - a, -1)
     lev = (c.k16 if name == "k" else c.v16).to(hi.device)

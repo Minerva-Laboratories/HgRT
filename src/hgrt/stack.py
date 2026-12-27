@@ -32,8 +32,10 @@ V2 = getattr(fg, "CODEC", "v1") == "v2"
 
 
 class StackCache(fg.GainShape):
-    def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG):
-        super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True)
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG, offload=False):
+        # offload: the residual (lo) planes in pinned host memory, read by the pass kernel over PCIe (FoveaKV's own
+        # offload: about half the code bytes leave the GPU; the coarse planes, gains, means and summaries stay)
+        super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True, offload=offload)
         assert G in (4, 8), "stack: GQA group 4 or 8 (SparsePage scores 4 query heads per call)"
         self.rho, self.cov, self.bound, self.sig = rho, cov, bound, sig
         npg = self.cap // BLK
@@ -315,10 +317,13 @@ class StackCache(fg.GainShape):
 
 
 def make_stack(name, Hkv, Tmax, device="cuda"):
-    """stack<rho%>[-mean|-bound|-cov], e.g. stack10 (covariance + bound), stack20, stack10-bound (bound only)."""
+    """stack<rho%>[-mean|-bound|-cov][-off], e.g. stack10 (covariance + bound), stack20, stack10-bound (bound only),
+    stack20-off (residual planes in pinned host memory)."""
+    off = name.endswith("-off")
+    name = name[:-4] if off else name
     base, _, var = name.partition("-")
     rho = int(base[5:]) / 100
     cov, bound = {"": (True, True), "mean": (False, False), "bound": (False, True), "cov": (True, False)}[var]
-    c = StackCache(Hkv, Tmax, device, rho=rho, cov=cov, bound=bound)
+    c = StackCache(Hkv, Tmax, device, rho=rho, cov=cov, bound=bound, offload=off)
     c.use_kernel = os.environ.get("HGRT_STACK_KERNEL", "1") == "1"
     return c
