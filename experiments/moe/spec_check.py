@@ -126,6 +126,9 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                experts=S.union_stats(), verify_s_by_rows={B: round(t, 4) for B, t in sorted(S.vt.items())},
                verify_passes_by_rows=dict(sorted(S.vn.items())),
                other_units_active=sorted(KIT),
+               vram=dict(prefill_transient_mib=R.prefill_transient >> 20, margin_mib=R._margin() >> 20,
+                         expert_slots=R.tiers.n_slots if R.tiers.slots else 0,
+                         free_mib=torch.cuda.mem_get_info()[0] >> 20),
                verify_real_mean_s_by_rows={B: [round(x[0] / x[1], 4), x[1]] for B, x in sorted(S.vsum.items())})
     res["gen"].append(row)
     print("gen", json.dumps(row), flush=True)
