@@ -25,6 +25,9 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 from hgrt.moe.engine import MoeConfig, MoeRunner          # noqa: E402
+from hgrt.deps import foveakv_gpu                         # noqa: E402
+
+fg = foveakv_gpu()
 
 FACTS = [("blue lantern", "48213"), ("iron orchard", "70954"), ("quiet harbor", "36180"), ("amber compass", "91527"),
          ("hollow bridge", "25469")]
@@ -39,9 +42,10 @@ ap.add_argument("--rho", type=float, default=0.2)
 ap.add_argument("--prefill-chunk", type=int, default=2048)
 ap.add_argument("--host-slots", type=int, default=44)
 ap.add_argument("--cpu-threads", type=int, default=2)
+ap.add_argument("--vram-margin", type=int, default=1600, help="MiB kept free for the diagnostic hook (engine default 700)")
 a = ap.parse_args()
 mc = MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads, prefill_chunk=a.prefill_chunk,
-               graph_attend=False)
+               graph_attend=False, vram_margin_mib=a.vram_margin)
 mc.sparsepage, mc.foveakv, mc.keep = True, True, a.rho
 mc.page_read = "stack"                       # the diagnosis is of the older read (the final one is GlanceStack)
 R = MoeRunner(a.model, mc)
@@ -67,6 +71,25 @@ print(f"prefill {prefill_s:.1f} s (chunk {a.prefill_chunk}), timing {R.timing}",
 paper_cache = {}
 
 
+def dequant_keys(c, chunk=4096):
+    """the stored keys (n_comp, Hkv, D) fp32 in the original domain: GainShape.dequant's key half (gs mode), in token chunks
+    (dequant() builds K and V at once with int64 codes: ~1 GB transient at 32K, which OOMed next to the expert slots)"""
+    n, out = c.n_comp, []
+    gl = c.glut["k"].view(-1, c.glut_stride or fg.GAIN_NLEV)
+    hh = torch.arange(c.Hkv, device=c.dev)[:, None] if c.glut_stride else 0
+    for a0 in range(0, n, chunk):
+        a1 = min(n, a0 + chunk)
+        unpack = lambda p: torch.stack([(p >> (2 * i)) & 3 for i in range(4)], -1).view(c.Hkv, a1 - a0, -1).long()
+        ch = unpack(c.khi[:, a0:a1].to(c.dev))
+        cl = unpack(c.klo[:, a0:a1].to(c.dev)) if c.residual else torch.zeros_like(ch)
+        lev = c.k16[(ch << 2) | cl] if c.bits == 4 else c.k4[ch]
+        g = gl[hh, c.kg8[:, a0:a1].to(c.dev).long()][..., None]
+        mu = c.kmu.float().repeat_interleave(BLK, 1)[:, a0:a1] if c.block_mean else c.kmu.float()
+        out.append(((g * lev + mu) @ c.R).transpose(0, 1))
+        del ch, cl, lev, g
+    return torch.cat(out)
+
+
 def paper_summaries(i, c, K):
     """rank-8 + isotropic summaries of the stored keys per page (Hkv, npg, ...), cached per layer"""
     if i in paper_cache:
@@ -75,16 +98,21 @@ def paper_summaries(i, c, K):
     x = K[:npg * BLK].view(npg, BLK, c.Hkv, -1).permute(2, 0, 1, 3)    # (Hkv, npg, BLK, D)
     mu = x.mean(2)
     xc = x - mu[:, :, None]
-    cov = xc.transpose(-1, -2) @ xc / BLK                             # (Hkv, npg, D, D)
-    lam, V = torch.linalg.eigh(cov)
-    lam8, U8 = lam[..., -8:], V[..., -8:]                             # top 8
     D = x.shape[-1]
-    res = ((lam.sum(-1) - lam8.sum(-1)) / (D - 8)).clamp_min(0)
+    lam8, U8, res = [], [], []
+    for p0 in range(0, npg, 32):                                      # (Hkv, 32, D, D) covariances at a time
+        xs = xc[:, p0:p0 + 32]
+        lam, V = torch.linalg.eigh(xs.transpose(-1, -2) @ xs / BLK)
+        lam8.append(lam[..., -8:]); U8.append(V[..., -8:])            # top 8
+        res.append(((lam.sum(-1) - lam[..., -8:].sum(-1)) / (D - 8)).clamp_min(0))
+        del lam, V
+    lam8, U8, res = torch.cat(lam8, 1), torch.cat(U8, 1), torch.cat(res, 1)
     paper_cache[i] = (mu, lam8, U8, res)
     return paper_cache[i]
 
 
 rec = None
+checked = []
 attend = R._attend
 
 
@@ -96,7 +124,15 @@ def hook(i, cache):
         G = q.shape[0] // Hkv
         npg, m = c._npg(), c.n_open()
         sc = c.page_scores(q)[:, :npg]                                # (Hkv, npg), page 0 = -inf (exact)
-        K, _ = c.dequant()                                            # (n_comp, Hkv, D) original domain
+        K = dequant_keys(c)                                           # (n_comp, Hkv, D) original domain
+        if not checked:                                               # once: equal to the codec's own dequant (first 4096)
+            n0, c.n_comp = c.n_comp, 4096
+            ref = c.dequant()[0]
+            c.n_comp = n0
+            err = float((ref - K[:4096]).abs().max())
+            print(f"dequant_keys vs dequant (4096 tokens): max abs diff {err:.2e}", flush=True)
+            assert err < 1e-4, err
+            checked.append(1)
         K = K.float()
         kt, _ = c._tail_v2()
         qs = q.view(Hkv, G, D) * D ** -0.5
