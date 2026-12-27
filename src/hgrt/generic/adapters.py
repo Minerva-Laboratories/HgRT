@@ -91,7 +91,8 @@ class Store:
         x = q[:, pos % 4 == 0].float()
         Hkv = self.k.shape[0]
         x = x.reshape(Hkv, -1, x.shape[-1])        # query heads h G .. h G + G - 1 pooled per KV head
-        a = x.transpose(1, 2) @ x
+        with torch.autocast(x.device.type, enabled=False):     # fp32 sums: the prefill runs under bf16 autocast
+            a = x.transpose(1, 2) @ x
         self.qq = a if self.qq is None else self.qq + a
         self.nq += x.shape[1]
 

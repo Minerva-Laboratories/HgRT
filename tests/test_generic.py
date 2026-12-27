@@ -46,3 +46,17 @@ def test_graph_equals_eager(read):
     a = generate(R, read, snap, max_new=24, stops=stop_ids(R))
     b = generate(R, read, snap, max_new=24, stops=stop_ids(R), graph=True)
     assert a == b
+
+
+def test_store_query_metric_fp32_under_autocast():
+    """the exact prefill runs under bf16 autocast; the glance metric's q q^T sums stay fp32 (every 4th position)"""
+    from hgrt.generic.adapters import Store
+    st = Store.__new__(Store)
+    st.k, st.qq, st.nq = torch.empty(2, 8, 256), None, 0
+    q = torch.randn(8, 64, 256)
+    pos = torch.arange(3, 67)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        st.observe_q(q, pos)
+    x = q[:, pos % 4 == 0].reshape(2, -1, 256)
+    want = x.transpose(1, 2) @ x
+    assert st.qq.dtype == torch.float32 and st.nq == 4 * 16 and torch.allclose(st.qm() * st.nq, want, rtol=1e-5, atol=1e-4)
