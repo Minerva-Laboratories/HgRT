@@ -8,7 +8,7 @@ positions pos .. pos + k; eager reads below exact_read).  Greedy acceptance: the
 kept, plus the main token after them, so the output is the main model's greedy sequence (up to the batched kernels'
 rounding, checked teacher-forced by the gate).
 
-    S = Speculator(runner, mtp_head, k=3)
+    S = Speculator(runner, mtp_head, k=2)
     out = S.generate(snap, 128)          # snap from runner.prefill(ids, keep_last=W) (hidden of the last W positions)
 """
 import time
@@ -341,7 +341,7 @@ class Speculator:
     verification cost V(M) per row count M, which here is measured online (it is dominated by the union of the rows'
     experts and their residency, not by a fixed graph replay as on Mercurius)."""
 
-    def __init__(self, R, head, k=3, kmax=4):
+    def __init__(self, R, head, k=2, kmax=4):
         self.R, self.head = R, head
         self.auto = k == "auto"
         self.k = kmax if self.auto else int(k)
