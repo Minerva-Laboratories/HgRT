@@ -394,6 +394,10 @@ class Speculator:
                                        # acceptance (the head's ~7 ms); its rows wait and are caught up in one batched
                                        # head pass when drafting resumes.  Every head_look-th pass runs the head anyway
         self.head_look = 16
+        self.precapture = True         # capture every row count's verifier graphs at generate start (auto: 2 .. kmax + 1)
+                                       # instead of on a row count's first pass mid-decode (2026-12-27: those passes cost
+                                       # 0.5-1.1 s at 32K and were priced as ordinary passes).  Trade: the graph pool
+                                       # holds every row count from the start (VRAM slots shrink if it does not fit)
         self._hq = []                  # rows the head has not seen yet: (hidden (n, H), tokens, positions)
         self.skipped = 0
         self._pend = None
@@ -605,6 +609,12 @@ class Speculator:
                   f"{torch.cuda.memory_allocated() >> 20} reserved {torch.cuda.memory_reserved() >> 20}, slots "
                   f"{R.tiers.n_slots if R.tiers.slots else 0}", file=sys.stderr, flush=True)
         self.prime(snap)
+        if self.precapture and self.k:
+            Bs = range(2, self.k + 2) if self.auto else [self.k + 1]
+            for B in Bs:
+                v = self._verifier(B)
+                if (R.ga, B) not in v.graphs:
+                    v.graphs[R.ga, B] = v._capture_fit(R.ga)
         T = snap["T"]
         x = int(snap["last_logits"].argmax())
         out = [x]

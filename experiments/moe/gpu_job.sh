@@ -27,7 +27,7 @@ while :; do
 done
 rm -f "$OUT/$name.watch/verdict.log" "$OUT/$name.watch/stalled"
 /home/alex/venvs/gen/bin/python "$ROOT/experiments/moe/lockguard.py" "$OUT/build/*" "$ROOT/third_party/foveakv_v2/gpu/build/*" \
-  "/media/alex/EXT_DISK/moe_opt/cache/torch_extensions/*" "$HOME/.cache/hgrt/*" || { rm -f "$LOCK"; echo "STALE BUILD LOCK: stopping"; exit 3; }
+  "/media/alex/EXT_DISK/moe_opt/cache/torch_extensions/*" || { rm -f "$LOCK"; echo "STALE BUILD LOCK: stopping"; exit 3; }
 setsid "$W" "$OUT/$name.watch" 0 $UNIT > "$OUT/$name.watch/watch.out" 2>&1 & WP=$!
 cleanup() { systemctl --user stop $UNIT 2>/dev/null || true; kill -- -$WP 2>/dev/null || true; kill ${CU:-} ${SW:-} 2>/dev/null || true; rm -f "$LOCK"; }
 trap cleanup EXIT

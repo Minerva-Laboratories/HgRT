@@ -36,6 +36,7 @@ ap.add_argument("--prefix-book", default=None, help="long-context arm: this many
 ap.add_argument("--prefix-tokens", type=int, default=0)
 ap.add_argument("--price", default="pass", help='auto: V(M) from the whole pass ("pass") or the verify call ("verify")')
 ap.add_argument("--probe", type=int, default=64, help="auto: plain-pass probe interval (0 = off)")
+ap.add_argument("--no-precapture", action="store_true", help="capture each row count's graphs on its first pass")
 ap.add_argument("--head-skip", action="store_true", help="auto: skip the head on passes the 0-draft option wins")
 ap.add_argument("--prompts", default=None, help="comma list of prompt indices (default all, plus the chat prompt)")
 a = ap.parse_args()
@@ -45,7 +46,7 @@ kw = {k: (v if k in STR else (v == "True") if v in ("True", "False") else float(
 R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192 + a.prefix_tokens, host_slots=a.host_slots), **kw)))
 H = MTPHead(R, a.mtp, cpu_threads=2)
 S = Speculator(R, H, a.k if a.k == "auto" else int(a.k), kmax=a.kmax, select=a.select)
-S.price, S.probe, S.head_skip = a.price, a.probe, a.head_skip
+S.price, S.probe, S.head_skip, S.precapture = a.price, a.probe, a.head_skip, not a.no_precapture
 
 
 def catchup_check(snap, ms=(1, 2, 4, 8), depth=4):
