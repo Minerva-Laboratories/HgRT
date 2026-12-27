@@ -23,6 +23,8 @@ ap.add_argument("--until", type=int, default=150000)
 ap.add_argument("--sys", type=int, default=32000, help="system prompt tokens (approx.)")
 ap.add_argument("--conversations", type=int, default=1)
 ap.add_argument("--max-tokens", type=int, default=1024)
+ap.add_argument("--first-obs-chars", type=int, default=6000, help="first observation size (a short soak starts near --until)")
+ap.add_argument("--max-turns", type=int, default=0, help="stop after this many turns (0: at --until)")
 ap.add_argument("--server-pid", type=int, default=0)
 ap.add_argument("--temperature", type=float, default=0.6)
 ap.add_argument("--long-arg-turn", type=int, default=1,
@@ -103,8 +105,8 @@ def rss():
 pos = 4 * a.sys
 for conv in range(a.conversations):
     msgs = [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": "New cycle. You wake in a shelter. Observation:\n" + book[pos: pos + 6000]}]
-    pos += 6000
+            {"role": "user", "content": "New cycle. You wake in a shelter. Observation:\n" + book[pos: pos + a.first_obs_chars]}]
+    pos += a.first_obs_chars
     turn = 0
     while True:
         long_turn = turn == a.long_arg_turn
@@ -142,5 +144,5 @@ for conv in range(a.conversations):
             msgs.append({"role": "user", "content": "Observation:\n" + book[pos: pos + 8000]})
             pos += 8000
         turn += 1
-        if u["prompt_tokens"] + u["completion_tokens"] >= a.until:
+        if u["prompt_tokens"] + u["completion_tokens"] >= a.until or (a.max_turns and turn >= a.max_turns):
             break

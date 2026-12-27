@@ -15,6 +15,7 @@ ap.add_argument("model")
 ap.add_argument("book")
 ap.add_argument("out")
 ap.add_argument("--until", type=int, default=150000)
+ap.add_argument("--client", default="", help="extra rb_client flags, one string (e.g. \"--first-obs-chars 400000 --max-turns 15\")")
 ap.add_argument("--conversations", type=int, default=1)
 ap.add_argument("--port", type=int, default=8093)
 ap.add_argument("server", nargs=argparse.REMAINDER, help="after --: extra server flags")
@@ -37,7 +38,7 @@ try:
             time.sleep(5)
     print(f"server up in {time.time() - t0:.0f} s", flush=True)
     rc = subprocess.call([sys.executable, os.path.join(here, "rb_client.py"), url, a.book, a.out, "--until", str(a.until),
-                          "--conversations", str(a.conversations), "--server-pid", str(srv.pid)])
+                          "--conversations", str(a.conversations), "--server-pid", str(srv.pid)] + a.client.split())
     print("client rc", rc, flush=True)
 finally:
     srv.terminate()
