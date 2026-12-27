@@ -41,8 +41,11 @@ class MoeConfig:
     gpu_group: int = 32              # prefill on the GPU: experts streamed and run together (about 2 MB each)
     vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
     vram_refresh: bool = True        # re-pick the VRAM set from each prompt's routes (False: fixed by the first)
-    prefill_drop_vram: bool = True   # automatic slots: drop the VRAM expert slots before a prefill of 256+ tokens or one
-                                     # that will cluster (the slots are re-picked after it anyway).  2026-12-27: with 23
+    prefill_drop_vram: bool = True   # automatic slots: drop the VRAM expert slots before a prefill longer than one chunk
+                                     # (prefill_chunk / prefill_span) or one that will cluster (the slots are re-picked
+                                     # after it anyway); a shorter append keeps them and _reserve drops only the slots
+                                     # the measured transient needs.  (256+ before 2026-12-27: every RainBench append
+                                     # re-uploaded all slots, 291 tokens took 13.6 s at 100K.)  2026-12-27: with 23
                                      # slots resident a second 32K prefill lost 640 MiB outside PyTorch (about 4 MiB
                                      # per layer) and ran out of VRAM in the clustering encode; the first (no slots) fit.
                                      # Trade: the re-pick uploads the slots again (up to ~1.8 GB of experts per prompt)
@@ -224,6 +227,9 @@ class MoeRunner(Runner):
         self.stores = None
         self.timing = {}
         self.decode_reserve_mib = 320    # decode buffers + graph pools until measured (start() measures them)
+        self.append_transient = 0        # bytes: the same for appends of at most one chunk without clustering (RainBench
+                                         # turns); they keep their VRAM slots, so their margin is this one
+        self._short = False
         self.prefill_transient = 0       # bytes: the largest PyTorch transient a prefill allocated beyond what it started
                                          # with (measured; bounded in T: chunks, attention slices, the clustering window;
                                          # allocated, not reserved: with expandable segments the reserved peak missed it)
@@ -304,7 +310,7 @@ class MoeRunner(Runner):
         """VRAM made free before a prefill: mc.vram_margin_mib, or the largest prefill transient measured so far if
         that is larger (2026-12-27: a second 32K prefill ran out of VRAM in the clustering encode).  The slots are
         sized for decode with mc.vram_margin_mib after the prefill (they are re-picked then anyway)."""
-        return max(self.mc.vram_margin_mib << 20, self.prefill_transient)
+        return max(self.mc.vram_margin_mib << 20, self.append_transient if self._short else self.prefill_transient)
 
     def _shrink_vram(self):
         """drop expert slots until mc.vram_margin_mib is free (automatic slots only)"""
@@ -376,9 +382,9 @@ class MoeRunner(Runner):
         mm = self.m.model
         cap = -(-self.mc.ctx // 128) * 128
         assert T < cap, (T, cap)
-        if self.mc.prefill_drop_vram and self.mc.vram_slots < 0 and self.tiers.slots and (
-                len(ids) >= 256 or any(getattr(c, "cluster_win", 0) and T - c.cl_start >= c.cluster_win
-                                       for c in (self.comp or {}).values())):
+        clus = any(getattr(c, "cluster_win", 0) and T - c.cl_start >= c.cluster_win for c in (self.comp or {}).values())
+        self._short = p0 > 0 and len(ids) <= max(self.mc.prefill_chunk, self.mc.prefill_span) and not clus
+        if self.mc.prefill_drop_vram and self.mc.vram_slots < 0 and self.tiers.slots and not self._short:
             self.tiers.drop_vram()                   # re-picked after the prefill (fill_vram: slots is None)
         self._reserve()
         ex = self.mc.exact_read if self.comp is not None else cap
@@ -471,7 +477,12 @@ class MoeRunner(Runner):
             if hasattr(c, "end_prefill"):
                 c.end_prefill()                          # glance: cluster the retired remainder of this prompt
         torch.cuda.synchronize()
-        self.prefill_transient = max(self.prefill_transient, torch.cuda.max_memory_allocated() - r0)
+        tr = torch.cuda.max_memory_allocated() - r0
+        if self._short:
+            self.append_transient = max(self.append_transient, tr)
+        else:
+            self.prefill_transient = max(self.prefill_transient, tr)
+        self._short = False
         last = self.logits_np(hid[-1][-1:])[0]
         snap = dict(lin=lin, T=T, last_logits=last, kv=self.kv_state())
         if collect:
