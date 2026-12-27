@@ -129,6 +129,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                vram=dict(prefill_transient_mib=R.prefill_transient >> 20, margin_mib=R._margin() >> 20,
                          prefill_start_free_mib=getattr(R, "prefill_free0", 0) >> 20,
                          expert_slots=R.tiers.n_slots if R.tiers.slots else 0,
+                         capture_slots_dropped=getattr(S.shared, "slots_dropped", 0),
                          free_mib=torch.cuda.mem_get_info()[0] >> 20),
                verify_real_mean_s_by_rows={B: [round(x[0] / x[1], 4), x[1]] for B, x in sorted(S.vsum.items())})
     res["gen"].append(row)

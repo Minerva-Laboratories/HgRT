@@ -11,6 +11,7 @@ rounding, checked teacher-forced by the gate).
     S = Speculator(runner, mtp_head, k=2)
     out = S.generate(snap, 128)          # snap from runner.prefill(ids, keep_last=W) (hidden of the last W positions)
 """
+import sys
 import time
 
 import numpy as np
@@ -202,30 +203,50 @@ class Verifier:
         segs.append((last, None, None))
         return segs
 
+    def _capture_fit(self, ga):
+        """capture; if VRAM runs out (the slots were sized before this row count's graphs existed: 2026-12-27, a
+        32K auto run ran out in capture_end), drop 2 automatic VRAM expert slots per layer and retry"""
+        R = self.R
+        while True:
+            try:
+                return self._capture(ga)
+            except (torch.OutOfMemoryError, torch.AcceleratorError) as e:
+                if "out of memory" not in str(e) or R.mc.vram_slots >= 0 or not R.tiers.slots:
+                    raise
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                n = max(0, R.tiers.n_slots - 2)
+                self.slots_dropped = getattr(self, "slots_dropped", 0) + R.tiers.n_slots - n
+                print(f"verifier capture B={self.B}: out of VRAM, expert slots {R.tiers.n_slots} -> {n}",
+                      file=sys.stderr, flush=True)
+                R.tiers.set_vram(R.counts, n)
+
     def _capture(self, ga):
         from .. import cuda_sched
         segs = self._segments(ga)
         R = self.R
         saved = [t.clone() for t in self._live()]
-        st = torch.cuda.Stream()
-        st.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(st):
-            for _ in range(2):
-                for fn, _, _ in segs:
-                    fn()
-        torch.cuda.current_stream().wait_stream(st)
-        if self.pool is None:
-            self.pool = torch.cuda.graph_pool_handle()
-        pool = self.pool
         graphs = []
-        with cuda_sched.no_gc_capture():
-            for fn, att, moe in segs:
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=pool):
-                    fn()
-                graphs.append((g.replay, att, moe))
-        for t, s in zip(self._live(), saved):
-            t.copy_(s)
+        try:
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                for _ in range(2):
+                    for fn, _, _ in segs:
+                        fn()
+            torch.cuda.current_stream().wait_stream(st)
+            if self.pool is None:
+                self.pool = torch.cuda.graph_pool_handle()
+            pool = self.pool
+            with cuda_sched.no_gc_capture():
+                for fn, att, moe in segs:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=pool):
+                        fn()
+                    graphs.append((g.replay, att, moe))
+        finally:
+            for t, s in zip(self._live(), saved):
+                t.copy_(s)
         return graphs
 
     def _live(self):
@@ -276,7 +297,7 @@ class Verifier:
             self._saved = {i: (kvstore.state(c), R.kv[i].n) for i, c in (R.comp or {}).items()} or \
                 {i: (None, R.kv[i].n) for i in R.attn_ids}
         if (ga, B) not in self.graphs:
-            self.graphs[ga, B] = self._capture(ga)
+            self.graphs[ga, B] = self._capture_fit(ga)
         stream = torch.cuda.current_stream()
         tm = R.timing
         t = time.perf_counter()
