@@ -11,6 +11,7 @@ rounding, checked teacher-forced by the gate).
     S = Speculator(runner, mtp_head, k=2)
     out = S.generate(snap, 128)          # snap from runner.prefill(ids, keep_last=W) (hidden of the last W positions)
 """
+import os
 import sys
 import time
 
@@ -599,6 +600,10 @@ class Speculator:
     def generate(self, snap, max_new=64, stops=()):
         R = self.R
         R.start(snap)
+        if os.environ.get("HGRT_VRAM_TRACE") == "1":
+            print(f"VRAM spec start: free {torch.cuda.mem_get_info()[0] >> 20} MiB, torch alloc "
+                  f"{torch.cuda.memory_allocated() >> 20} reserved {torch.cuda.memory_reserved() >> 20}, slots "
+                  f"{R.tiers.n_slots if R.tiers.slots else 0}", file=sys.stderr, flush=True)
         self.prime(snap)
         T = snap["T"]
         x = int(snap["last_logits"].argmax())
