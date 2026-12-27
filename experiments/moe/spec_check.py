@@ -1,0 +1,88 @@
+"""Speculative decoding (MTP drafts, batched verification) on the real model.
+
+    spec_check.py REF.json MODEL_DIR MTP_DIR OUT.json [--k 3] [--n 128] [--host-slots 56] [--set name=value ...]
+
+1. gate, teacher-forced through the verification pass: llama.cpp's 64 greedy tokens are fed as the rows (all kept);
+   the argmax of every row must equal llama.cpp's next token (64/64 on each prompt is the standard of the plain path);
+2. free greedy generation, plain decode vs speculative, same prompt: identical tokens?, tok/s, acceptance, time split.
+"""
+import argparse
+import json
+import time
+
+import numpy as np
+import torch
+
+from hgrt.moe.engine import MoeConfig, MoeRunner
+from hgrt.moe.mtp import MTPHead
+from hgrt.moe.spec import Speculator
+
+ap = argparse.ArgumentParser()
+ap.add_argument("ref")
+ap.add_argument("model")
+ap.add_argument("mtp")
+ap.add_argument("out")
+ap.add_argument("--k", type=int, default=3)
+ap.add_argument("--n", type=int, default=128)
+ap.add_argument("--host-slots", type=int, default=56)
+ap.add_argument("--keep-last", type=int, default=1024)
+ap.add_argument("--no-gate", action="store_true")
+ap.add_argument("--set", nargs="*", default=[])
+a = ap.parse_args()
+STR = ("cpu_kernel", "host_policy", "prefill_experts")
+kw = {k: (v if k in STR else int(v)) for k, v in (s.split("=") for s in a.set)}
+R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192, host_slots=a.host_slots), **kw)))
+H = MTPHead(R, a.mtp, cpu_threads=2)
+S = Speculator(R, H, a.k)
+runs = json.load(open(a.ref))["runs"]
+res = dict(k=a.k, gate=[], gen=[])
+
+if not a.no_gate:
+    for j, r in enumerate(runs):
+        snap = R.prefill(r["ids"], keep_last=a.keep_last)
+        R.start(snap)
+        S._ensure()
+        ref = r["tokens"]
+        T, B = snap["T"], a.k + 1
+        got = [int(snap["last_logits"].argmax())]
+        i = 0
+        while i + B <= len(ref) - 1:
+            lg = S.ver.run(ref[i:i + B], T + i)
+            S.ver.keep(B - 1)
+            got += [int(t) for t in lg.argmax(-1)]
+            i += B
+        n = min(len(got), len(ref))
+        agree = sum(x == y for x, y in zip(got[:n], ref[:n]))
+        res["gate"].append(dict(prompt=j, agree=agree, of=n, first_diff=next((q for q in range(n) if got[q] != ref[q]), None)))
+        print("gate", res["gate"][-1], flush=True)
+
+chat = R.tok.encode("<|im_start|>user\nWrite a Python function that merges two sorted lists, with a short docstring "
+                    "and two doctests.<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False).ids
+for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
+    snap = R.prefill(ids, keep_last=a.keep_last)
+    R.start(snap)
+    R.tiers.reset_stats()
+    t = time.time()
+    plain = R.generate(snap, a.n)
+    tp = time.time() - t
+    split_p = {k: round(1000 * v / (len(plain) - 1), 1) for k, v in R.timing.items()}
+    st_p = {k: round(v / (len(plain) - 1), 2) for k, v in R.tiers.stats.items()}
+    S.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0)
+    R.tiers.reset_stats()
+    t = time.time()
+    spec = S.generate(snap, a.n)
+    ts = time.time() - t
+    n = len(spec) - 1
+    same = next((q for q in range(min(len(plain), len(spec))) if plain[q] != spec[q]), min(len(plain), len(spec)))
+    row = dict(prompt=j, n_prompt=len(ids), plain_tok_s=round((len(plain) - 1) / tp, 2), spec_tok_s=round(n / ts, 2),
+               same_prefix=same, of=len(plain), tokens_per_pass=round(n / max(S.stats["passes"], 1), 2),
+               accept_rate=round(S.stats["accepted"] / max(S.stats["drafted"], 1), 3),
+               ms_per_pass=dict(draft=round(1000 * S.stats["draft_s"] / max(S.stats["passes"], 1), 1),
+                                verify=round(1000 * S.stats["verify_s"] / max(S.stats["passes"], 1), 1),
+                                **{k: round(1000 * v / max(S.stats["passes"], 1), 1) for k, v in R.timing.items()}),
+               plain_ms_per_tok=split_p, plain_tiers=st_p,
+               spec_tiers_per_pass={k: round(v / max(S.stats["passes"], 1), 2) for k, v in R.tiers.stats.items()},
+               text=R.tok.decode(spec)[:160])
+    res["gen"].append(row)
+    print("gen", json.dumps(row), flush=True)
+    json.dump(res, open(a.out, "w"))

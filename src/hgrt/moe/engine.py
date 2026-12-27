@@ -58,6 +58,8 @@ class MoeConfig:
     foveakv: bool = True             # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
     keep: float = 0.2
     exact_read: int = 1024           # attention is read exactly while the context is at most this long
+    graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
+                                     # counts, one graph per segment between expert hand-offs); False: eager reads
 
     def kv_read(self):
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
@@ -172,7 +174,8 @@ class MoeRunner(Runner):
                            cpu_kernel=self.mc.cpu_kernel)
         self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
         self.stream_dtype = torch.float32 if self.mc.stream_fp32 else torch.bfloat16
-        self._graphs = None
+        self._graphs = self._graphs_ga = None
+        self.ga = False
         self.comp = None
         self.stores = None
         self.timing = {}
@@ -207,6 +210,7 @@ class MoeRunner(Runner):
         the 16-bit store holds the first exact_read positions."""
         name = self.mc.kv_read()
         self.comp = None
+        self._graphs_ga = None                        # its graphs read the caches being replaced
         if name != "bf16" and cap > self.mc.exact_read:
             self.comp = {i: make_cache(name, self.Hkv, cap) for i in self.attn_ids}
             cap = -(-self.mc.exact_read // 128) * 128
@@ -275,11 +279,12 @@ class MoeRunner(Runner):
 
     # ---- prefill --------------------------------------------------------------------------------------------
     @torch.no_grad()
-    def prefill(self, ids, collect=False, fill_vram=True, past=None):
+    def prefill(self, ids, collect=False, fill_vram=True, past=None, keep_last=0):
         """ids (list of ints) -> snapshot.  past = {"lin", "T"[, "kv"]}: the recurrent state after the first T
         positions, whose K/V the caches still hold (kv: a saved kv_state() to restore, after a rollback); ids continue
         from there (None: from position 0).  collect: keep every position's
-        hidden state.  fill_vram: re-pick the VRAM expert set from the routes afterwards (True: by the refresh rule;
+        hidden state.  keep_last: snap["hidden_last"] / snap["ids_last"] = the last keep_last positions' hidden states
+        (before the final norm) and tokens (of this call's ids), for the MTP head.  fill_vram: re-pick the VRAM expert set from the routes afterwards (True: by the refresh rule;
         "force": always; False: never)."""
         ids = np.asarray(ids, np.int64)
         p0 = past["T"] if past else 0
@@ -337,11 +342,17 @@ class MoeRunner(Runner):
                 t2 = time.perf_counter()
                 tm["gpu_s"] += t1 - t0
                 tm["expert_s"] += t2 - t1
-            hid.append(h[0] if collect else h[0, -1:])
+            hid.append(h[0] if collect or keep_last else h[0, -1:])
+            if keep_last and not collect:                # only the last keep_last rows are kept
+                tail = torch.cat(hid)[-keep_last:]
+                hid = [tail]
         last = self.logits_np(hid[-1][-1:])[0]
         snap = dict(lin=lin, T=T, last_logits=last, kv=self.kv_state())
         if collect:
             snap["hidden"] = torch.cat(hid)
+        if keep_last:
+            snap["hidden_last"] = torch.cat(hid)[-keep_last:]
+            snap["ids_last"] = [int(t) for t in ids[-keep_last:]]
         if fill_vram == "force" or (fill_vram and (self.tiers.slots is None or
                                                    (self.mc.vram_refresh and (not p0 or len(ids) >= 256)))):
             torch.cuda.synchronize()
@@ -406,8 +417,8 @@ class MoeRunner(Runner):
             xn = nx.post_attention_layernorm(b["h"].float()).reshape(-1, self.H)
             b["hnext"][d].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, self.topk, dim=-1)[1][0], non_blocking=True)
 
-    def _segments(self):
-        """[(fn, layer whose attention read follows, layer whose experts follow)]"""
+    def _segments(self, ga=False):
+        """[(fn, layer whose attention read follows, layer whose experts follow)]; ga: compressed reads in the graphs"""
         R, b, mm = self, self.b, self.m.model
         segs = []
         for i, layer in enumerate(mm.layers):
@@ -444,8 +455,19 @@ class MoeRunner(Runner):
                         y = layer.self_attn.o_proj(o)
                     b["h"].add_(y.to(b["h"].dtype))
                     R._moe_front(i)
-                segs.append((head, i, None))
-                segs.append((tail, None, i))
+
+                def fused(head=head, tail=tail, i=i):
+                    """the compressed read inside the graph (cache.graph_attend)"""
+                    head()
+                    o = R.comp[i].graph_attend(b["q"][i][0, :, 0], b["k"][i][0, :, 0][None], b["v"][i][0, :, 0][None],
+                                               b["pos"].view(1))
+                    b["o"][i].copy_(o.reshape(1, 1, -1))
+                    tail()
+                if ga:
+                    segs.append((fused, None, i))
+                else:
+                    segs.append((head, i, None))
+                    segs.append((tail, None, i))
             else:
                 segs.append((head, None, i))
 
@@ -455,34 +477,44 @@ class MoeRunner(Runner):
         segs.append((last, None, None))
         return segs
 
+    def _append_kv(self, i, cache, k, v):
+        """eager path: k, v (1, Hkv, D) into the exact store (while short) and the compressed cache"""
+        if self.comp is None:
+            cache.append(k, v)
+            return
+        c = self.comp[i]
+        if c.n < self.mc.exact_read:
+            cache.append(k, v)
+        c.append(k.float(), v.float())
+
+    def _attend_qkv(self, i, cache, q, k, v, out):
+        """eager path: append k, v, read with q (Hq, D) fp32 -> out (Hq * D,)"""
+        self._append_kv(i, cache, k, v)
+        if self.comp is None or self.comp[i].n <= self.mc.exact_read:
+            o = cache.attend(q)
+        else:
+            o = self.comp[i].attend(q)
+        out.copy_(o.reshape(-1))
+
     def _attend(self, i, cache):
         b = self.b
         k, v = b["k"][i][0][:, 0][None], b["v"][i][0][:, 0][None]
-        q = b["q"][i][0, :, 0].float()
-        if self.comp is None:
-            cache.append(k, v)
-            o = cache.attend(q)
-        else:
-            c, ex = self.comp[i], self.mc.exact_read
-            if c.n < ex:
-                cache.append(k, v)
-            c.append(k.float(), v.float())
-            o = cache.attend(q) if c.n <= ex else c.attend(q)
-        b["o"][i].copy_(o.reshape(1, 1, -1))
+        self._attend_qkv(i, cache, b["q"][i][0, :, 0].float(), k, v, b["o"][i].view(-1))
 
-    def _capture(self):
+    def _capture(self, segs=None):
+        segs = segs or self.segs
         st = torch.cuda.Stream()
         st.wait_stream(torch.cuda.current_stream())
         saved = {i: (l.conv_states[0].clone(), l.recurrent_states[0].clone()) for i, l in self.lin.layers.items()}
         with torch.cuda.stream(st):
             for _ in range(2):
-                for fn, _, _ in self.segs:
+                for fn, _, _ in segs:
                     fn()
         torch.cuda.current_stream().wait_stream(st)
         pool = torch.cuda.graph_pool_handle()
         graphs = []
         with cuda_sched.no_gc_capture():
-            for fn, att, moe in self.segs:
+            for fn, att, moe in segs:
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=pool):
                     fn()
@@ -508,8 +540,19 @@ class MoeRunner(Runner):
             for i, c in self.comp.items():
                 kvstore.load(c, snap["kv"][i])
         self.b["yh"].zero_()
+        self.b["pos"].fill_(snap["T"])
         if first:
             self._graphs = self._capture()
+        self.ga = bool(self.mc.graph and self.mc.graph_attend and self.comp and snap["T"] > self.mc.exact_read
+                       and all(hasattr(c, "graph_attend") for c in self.comp.values()))
+        if self.ga:
+            for c in self.comp.values():
+                if not hasattr(c, "npg_dev"):
+                    c.graph_setup()
+                else:
+                    c._sync_dev()
+            if self._graphs_ga is None:
+                self._graphs_ga = self._capture(self._segments(ga=True))
             torch.cuda.synchronize()
             self.decode_reserve_mib = max(0, f0 - torch.cuda.mem_get_info()[0]) >> 20
 
@@ -522,7 +565,10 @@ class MoeRunner(Runner):
         stream = torch.cuda.current_stream()
         tm = self.timing
         t = time.perf_counter()
-        for fn, att, moe in (self._graphs if self.mc.graph else self.segs):
+        if self.ga:
+            for c in self.comp.values():
+                c.pre_step()
+        for fn, att, moe in (self._graphs_ga if self.ga else self._graphs if self.mc.graph else self.segs):
             fn()
             if att is not None:
                 self._attend(att, self.kv[att])

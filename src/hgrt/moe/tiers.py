@@ -259,6 +259,83 @@ class Tiers:
             y[0] += self._gy
         self._sweep(layer)
 
+    # ---- a few rows (speculative verification) ----------------------------------------------------------------
+    def prefetch_n(self, layer, ids, cap):
+        n, self.n_prefetch = self.n_prefetch, cap
+        try:
+            self.prefetch(layer, ids)
+        finally:
+            self.n_prefetch = n
+
+    def _rows_one(self, layer, rec, x, rows, pw):
+        out = np.zeros((len(rows), x.shape[1]), np.float32)
+        cpu.expert(rec, self.types[layer], np.ascontiguousarray(x[rows]), np.arange(len(rows), dtype=np.int32), pw, out)
+        return out
+
+    def rows(self, layer, x, ids, p, y):
+        """x (B, d) fp32, ids / p (B, k) -> y (B, d): every expert once for the rows that route to it; VRAM experts in
+        one batched ggml call (on a worker, while the CPU computes the others), the rest on the CPU, misses computed as
+        their reads land.  Summed in expert order."""
+        used = sorted(set(int(e) for e in ids.reshape(-1)))
+        tok = {e: np.nonzero(ids == e) for e in used}
+        v = self.vram[layer]
+        on = [e for e in used if e in v]
+        res, recs = {}, {}
+        gjob = None
+        if on:
+            if not hasattr(self, "batch"):
+                self.batch = gpu.Batch(self.slots[layer])
+            self.batch.set_x(x)
+
+            def g():
+                out = self.batch.run(self.slots[layer], [v[e] for e in on], [tok[e][0] for e in on])
+                a = 0
+                for e in on:
+                    t_i, k_i = tok[e]
+                    res[e] = out[a: a + len(t_i)] * p[t_i, k_i][:, None]
+                    a += len(t_i)
+            gjob = self.work.submit(g)
+            self.stats["vram"] += sum(len(tok[e][0]) for e in on)
+        jobs, pend = {}, {}
+        for e in used:
+            if e in v:
+                continue
+            t_i, k_i = tok[e]
+            r = self.data.get((layer, e))
+            if r is not None:
+                self.stats["host"] += len(t_i)
+                recs[e] = r
+                jobs[e] = self.work.submit(self._rows_one, layer, r, x, t_i, p[t_i, k_i])
+                continue
+            self.stats["miss"] += 1
+            self.stats["host"] += len(t_i) - 1
+            f = self.flight[layer].pop(e, None)
+            if f is None:
+                f = self._submit(layer, e)
+            else:
+                self.stats["used_prefetch"] += 1
+            pend[f] = e
+        t = time.perf_counter()
+        for f in as_completed(pend):
+            e = pend[f]
+            recs[e] = f.result()
+            t_i, k_i = tok[e]
+            jobs[e] = self.work.submit(self._rows_one, layer, recs[e], x, t_i, p[t_i, k_i])
+        t1 = time.perf_counter()
+        for e, j in jobs.items():
+            res[e] = j.result()
+        if gjob is not None:
+            t2 = time.perf_counter()
+            gjob.result()
+            self.stats["gpu_wait_s"] += time.perf_counter() - t2
+        y[:] = 0
+        for e in used:
+            y[tok[e][0]] += res[e]
+        self.stats["read_wait_s"] += t1 - t
+        self.stats["cpu_s"] += time.perf_counter() - t1
+        self._place(layer, recs)
+        self._sweep(layer)
+
     # ---- a chunk of tokens (prefill) ------------------------------------------------------------------------
     def chunk(self, layer, x, ids, p, batch=16):
         """x (nt, d) fp32, ids/p (nt, k) -> y (nt, d).  All experts on the CPU kernel, `batch` experts a call."""

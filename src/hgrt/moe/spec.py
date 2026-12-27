@@ -1,0 +1,371 @@
+"""Speculative decoding for the MoE engine: the MTP head drafts k tokens, one main pass verifies all k + 1 rows.
+
+The main pass over B = k + 1 rows is the decode step with B rows: CUDA graphs per segment between expert hand-offs,
+the routed experts of all rows together (the union per layer: VRAM experts in one batched ggml call, the rest on the
+CPU, misses read once), Gated DeltaNet run row by row inside the graph keeping each row's state (the state after the
+accepted rows is copied back after the pass), compressed attention reads per row inside the graph (graph_attend at
+positions pos .. pos + k; eager reads below exact_read).  Greedy acceptance: the drafts equal to the main argmax are
+kept, plus the main token after them, so the output is the main model's greedy sequence (up to the batched kernels'
+rounding, checked teacher-forced by the gate).
+
+    S = Speculator(runner, mtp_head, k=3)
+    out = S.generate(snap, 128)          # snap from runner.prefill(ids, keep_last=W) (hidden of the last W positions)
+"""
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import kvstore
+
+DEV = "cuda"
+
+
+def gdn_rows(m, y, conv, rec, conv_out, rec_out):
+    """Gated DeltaNet over B rows from (conv, rec) without changing them; y (1, B, H) -> (1, B, H); conv_out[j], rec_out[j]
+    <- the states after row j.  Same arithmetic as the module's one-token path, row after row."""
+    B = y.shape[1]
+    K = conv.shape[-1]
+    qkv = m.in_proj_qkv(y).transpose(1, 2)                                   # (1, C, B)
+    z = m.in_proj_z(y).reshape(1, B, -1, m.head_v_dim)
+    b = m.in_proj_b(y)
+    a = m.in_proj_a(y)
+    full = torch.cat([conv, qkv.to(conv.dtype)], -1)                         # (1, C, K + B)
+    for j in range(B):
+        conv_out[j].copy_(full[:, :, j + 1:j + 1 + K])
+    w = m.conv1d.weight.squeeze(1)
+    out = F.conv1d(full.to(w.dtype), w.unsqueeze(1), m.conv1d.bias, padding=0, groups=full.shape[1])[:, :, -B:]
+    out = F.silu(out).to(qkv.dtype).transpose(1, 2)
+    q, k, v = torch.split(out, [m.key_dim, m.key_dim, m.value_dim], dim=-1)
+    q = q.reshape(1, B, -1, m.head_k_dim)
+    k = k.reshape(1, B, -1, m.head_k_dim)
+    v = v.reshape(1, B, -1, m.head_v_dim)
+    beta = b.sigmoid()
+    g = -m.A_log.float().exp() * F.softplus(a.float() + m.dt_bias)
+    r = m.num_v_heads // m.num_k_heads
+    if r > 1:
+        q, k = q.repeat_interleave(r, dim=2), k.repeat_interleave(r, dim=2)
+    q, k, v, beta, g = [x.transpose(1, 2).float() for x in (q, k, v, beta, g)]   # (1, heads, B, ...)
+    q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6)
+    k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+    q = q / (q.shape[-1] ** 0.5)
+    s = rec.float()
+    o = torch.empty_like(v)
+    for j in range(B):
+        s = s * g[:, :, j].exp()[..., None, None]
+        kv = (s * k[:, :, j].unsqueeze(-1)).sum(-2)
+        d = (v[:, :, j] - kv) * beta[:, :, j].unsqueeze(-1)
+        s = s + k[:, :, j].unsqueeze(-1) * d.unsqueeze(-2)
+        o[:, :, j] = (s * q[:, :, j].unsqueeze(-1)).sum(-2)
+        rec_out[j].copy_(s)
+    o = o.transpose(1, 2).contiguous().to(y.dtype).reshape(-1, m.head_v_dim)
+    o = m.norm(o, z.reshape(-1, m.head_v_dim)).reshape(1, B, -1)
+    return m.out_proj(o)
+
+
+class Verifier:
+    """The main model's decode step over B rows (positions pos .. pos + B - 1)."""
+
+    def __init__(self, R, B):
+        self.R, self.B = R, B
+        H, hd = R.H, R.hd
+        pin = lambda *s, dtype=torch.float32: torch.zeros(*s, dtype=dtype, pin_memory=True)
+        hb = R.stream_dtype
+        b = dict(emb=pin(B, H), pos=torch.zeros(B, dtype=torch.long, device=DEV),
+                 h=torch.zeros(1, B, H, dtype=hb, device=DEV), sh=torch.zeros(B, H, device=DEV),
+                 ye=torch.zeros(B, H, device=DEV), hx=pin(B, H), hids=pin(B, R.topk, dtype=torch.long),
+                 hp=pin(B, R.topk), hnext=pin(B, R.topk, dtype=torch.long), yh=pin(B, H), hf=pin(B, H), hraw=pin(B, H),
+                 q={}, k={}, v={}, gate={}, o={})
+        for i in R.attn_ids:
+            b["q"][i] = torch.zeros(1, R.Hkv * R.G, B, hd, dtype=torch.bfloat16, device=DEV)
+            b["k"][i] = torch.zeros(1, R.Hkv, B, hd, dtype=torch.bfloat16, device=DEV)
+            b["v"][i] = torch.zeros_like(b["k"][i])
+            b["gate"][i] = torch.zeros(1, B, R.Hkv * R.G * hd, dtype=torch.bfloat16, device=DEV)
+            b["o"][i] = torch.zeros_like(b["gate"][i])
+        self.b = b
+        self.conv_out, self.rec_out = {}, {}
+        for i, l in R.lin.layers.items():
+            self.conv_out[i] = torch.zeros(B, *l.conv_states[0].shape, dtype=l.conv_states[0].dtype, device=DEV)
+            self.rec_out[i] = torch.zeros(B, *l.recurrent_states[0].shape, dtype=torch.float32, device=DEV)
+        self.sel = torch.zeros(1, dtype=torch.long, device=DEV)            # accepted row, for commit
+        self.np = {k: b[k].numpy() for k in ("hx", "hids", "hp", "hnext", "yh", "hf", "hraw")}
+        self.graphs = {}                                                    # ga -> graphs
+        self.commit_graph = None
+
+    # ---- segments ------------------------------------------------------------------------------------------
+    def _front(self, i):
+        R, b, lay = self.R, self.b, self.R.m.model.layers[i]
+        x, ids, p, sh = R._front(lay, b["h"])
+        b["sh"].copy_(sh)
+        b["hx"].copy_(x, non_blocking=True)
+        b["hids"].copy_(ids, non_blocking=True)
+        b["hp"].copy_(p, non_blocking=True)
+        if R.mc.prefetch and i + 1 < R.n_layers:
+            nx = R.m.model.layers[i + 1]
+            xn = nx.post_attention_layernorm(b["h"].float()).reshape(-1, R.H)
+            b["hnext"].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, R.topk, dim=-1)[1], non_blocking=True)
+
+    def _combine(self):
+        b = self.b
+        b["ye"].copy_(b["yh"], non_blocking=True)
+        b["h"].add_((b["ye"] + b["sh"])[None].to(b["h"].dtype))
+
+    def _segments(self, ga):
+        R, b, mm, B = self.R, self.b, self.R.m.model, self.B
+        segs = []
+        for i, layer in enumerate(mm.layers):
+            att = i in R.attn_ids
+
+            def head(i=i, layer=layer, att=att):
+                if i == 0:
+                    b["h"].copy_(b["emb"][None], non_blocking=True)
+                else:
+                    self._combine()
+                with R._ac():
+                    cos, sin = mm.rotary_emb(b["h"].to(torch.bfloat16), b["pos"][None, None].expand(3, 1, B))
+                    y = layer.input_layernorm(b["h"])
+                    if att:
+                        a = layer.self_attn
+                        q, gate = torch.chunk(a.q_proj(y).view(1, B, -1, 2 * R.hd), 2, dim=-1)
+                        q = a.q_norm(q).transpose(1, 2)
+                        k = a.k_norm(a.k_proj(y).view(1, B, -1, R.hd)).transpose(1, 2)
+                        v = a.v_proj(y).view(1, B, -1, R.hd).transpose(1, 2)
+                        q, k = R.rope(q, k, cos, sin)
+                        b["q"][i].copy_(q), b["k"][i].copy_(k), b["v"][i].copy_(v)
+                        b["gate"][i].copy_(gate.reshape(1, B, -1))
+                        return
+                    l = R.lin.layers[i]
+                    y = gdn_rows(layer.linear_attn, y, l.conv_states[0], l.recurrent_states[0], self.conv_out[i],
+                                 self.rec_out[i])
+                b["h"].add_(y.to(b["h"].dtype))
+                self._front(i)
+
+            def tail(i=i, layer=layer):
+                with R._ac():
+                    o = b["o"][i] * torch.sigmoid(b["gate"][i])
+                    y = layer.self_attn.o_proj(o)
+                b["h"].add_(y.to(b["h"].dtype))
+                self._front(i)
+
+            if att and ga:
+                def fused(head=head, tail=tail, i=i):
+                    head()
+                    c = R.comp[i]
+                    for j in range(B):
+                        o = c.graph_attend(b["q"][i][0, :, j], b["k"][i][0, :, j][None], b["v"][i][0, :, j][None],
+                                           b["pos"][j:j + 1])
+                        b["o"][i][0, j].copy_(o.reshape(-1))
+                    tail()
+                segs.append((fused, None, i))
+            elif att:
+                segs.append((head, i, None))
+                segs.append((tail, None, i))
+            else:
+                segs.append((head, None, i))
+
+        def last():
+            self._combine()
+            b["hraw"].copy_(b["h"][0].float(), non_blocking=True)
+            b["hf"].copy_(mm.norm(b["h"][0].float()).float(), non_blocking=True)
+        segs.append((last, None, None))
+        return segs
+
+    def _capture(self, ga):
+        from .. import cuda_sched
+        segs = self._segments(ga)
+        R = self.R
+        saved = [t.clone() for t in self._live()]
+        st = torch.cuda.Stream()
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            for _ in range(2):
+                for fn, _, _ in segs:
+                    fn()
+        torch.cuda.current_stream().wait_stream(st)
+        pool = torch.cuda.graph_pool_handle()
+        graphs = []
+        with cuda_sched.no_gc_capture():
+            for fn, att, moe in segs:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    fn()
+                graphs.append((g.replay, att, moe))
+        for t, s in zip(self._live(), saved):
+            t.copy_(s)
+        return graphs
+
+    def _live(self):
+        return [t for l in self.R.lin.layers.values() for t in (l.conv_states[0], l.recurrent_states[0])]
+
+    def _commit_fn(self):
+        for i, l in self.R.lin.layers.items():
+            l.conv_states[0].copy_(self.conv_out[i].index_select(0, self.sel)[0])
+            l.recurrent_states[0].copy_(self.rec_out[i].index_select(0, self.sel)[0].to(l.recurrent_states[0].dtype))
+
+    def commit(self, j):
+        """the Gated DeltaNet states <- those after row j"""
+        self.sel.fill_(j)
+        if self.commit_graph is None:
+            self._commit_fn()                                   # warm-up, then capture
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                self._commit_fn()
+            self.commit_graph = g
+        self.commit_graph.replay()
+
+    # ---- the pass ------------------------------------------------------------------------------------------
+    def _attend_rows(self, i):
+        """eager reads (context at most exact_read): append and read row by row, as decode does"""
+        R, b = self.R, self.b
+        for j in range(self.B):
+            k = b["k"][i][0][:, j][None]
+            v = b["v"][i][0][:, j][None]
+            q = b["q"][i][0, :, j].float()
+            R._attend_qkv(i, R.kv[i], q, k, v, b["o"][i][0, j])
+
+    @torch.no_grad()
+    def run(self, toks, pos):
+        """rows toks (B ints) at positions pos .. -> logits (B, V) fp32 numpy; hidden before the final norm in
+        self.np["hraw"].  Caches hold all B rows afterwards: rollback() keeps the accepted ones."""
+        R, b, tiers, B = self.R, self.b, self.R.tiers, self.B
+        assert len(toks) == B
+        R.emb(np.asarray(toks, np.int64), b["emb"].numpy())
+        b["pos"].copy_(torch.arange(pos, pos + B))
+        ga = R.ga
+        self.pos0 = pos
+        self._saved = None
+        if ga:
+            for c in R.comp.values():
+                for _ in range(B):
+                    c.pre_step()
+        else:
+            self._saved = {i: (kvstore.state(c), R.kv[i].n) for i, c in (R.comp or {}).items()} or \
+                {i: (None, R.kv[i].n) for i in R.attn_ids}
+        if ga not in self.graphs:
+            self.graphs[ga] = self._capture(ga)
+        stream = torch.cuda.current_stream()
+        tm = R.timing
+        t = time.perf_counter()
+        for fn, att, moe in self.graphs[ga]:
+            fn()
+            if att is not None:
+                self._attend_rows(att)
+            elif moe is not None:
+                stream.synchronize()
+                t1 = time.perf_counter()
+                tm["gpu_s"] += t1 - t
+                for r in range(B):
+                    np.add.at(R.counts[moe], self.np["hids"][r], 1)
+                if R.mc.prefetch and moe + 1 < R.n_layers:
+                    nxt = list(dict.fromkeys(int(e) for e in self.np["hnext"][:, :R.mc.prefetch].T.reshape(-1)))
+                    tiers.prefetch_n(moe + 1, nxt, 2 * R.mc.prefetch)
+                tiers.rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"])
+                t = time.perf_counter()
+                tm["expert_s"] += t - t1
+        stream.synchronize()
+        t1 = time.perf_counter()
+        lg = R.lm(self.np["hf"])
+        tm["gpu_s"] += t1 - t
+        tm["lm_s"] = tm.get("lm_s", 0.0) + time.perf_counter() - t1
+        return lg
+
+    def keep(self, m):
+        """keep rows 0 .. m (m + 1 rows) of the last run: caches and recurrent states as after those rows only"""
+        R, B = self.R, self.B
+        self.commit(m)
+        n = self.pos0 + m + 1
+        if R.ga:
+            for c in R.comp.values():
+                c.n = n                                          # rows past n are rewritten by the next appends
+            return
+        for i, (st, n_kv) in self._saved.items():               # eager reads: restore, then append the kept rows
+            R.kv[i].n = n_kv
+            if st is not None:
+                kvstore.load(R.comp[i], st)
+            b = self.b
+            for j in range(m + 1):
+                k = b["k"][i][0][:, j][None]
+                v = b["v"][i][0][:, j][None]
+                R._append_kv(i, R.kv[i], k, v)
+
+
+class Speculator:
+    def __init__(self, R, head, k=3):
+        self.R, self.head, self.k = R, head, k
+        self.ver = None
+        self.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0)
+
+    def _ensure(self):
+        if self.ver is None or self.ver.B != self.k + 1:
+            self.ver = Verifier(self.R, self.k + 1)
+
+    def prime(self, snap):
+        """the head's K/V over the prompt's last positions (snap["hidden_last"]: (W, H) before the final norm,
+        positions T - W .. T - 1; the head row of position t takes token t + 1, so rows T - W .. T - 2)"""
+        h = snap["hidden_last"]
+        T, W = snap["T"], len(h)
+        ids = snap["ids_last"]                                   # tokens T - W .. T - 1
+        self.head.reset(T - W)
+        for a in range(0, W - 1, 512):
+            e = min(a + 512, W - 1)
+            self.head.forward(h[a:e], ids[a + 1:e + 1], np.arange(T - W + a, T - W + e))
+
+    def _draft(self, h_rows, nxt, pos):
+        """head rows for the verified positions (their K/V stay), then k - 1 chained steps (rolled back after)"""
+        lg, z = self.head.forward(h_rows, nxt, pos)
+        d = [int(lg[-1].argmax())]
+        n0 = self.head.n
+        p = int(pos[-1])
+        for s in range(1, self.k):
+            lg, z = self.head.forward(z[-1:], [d[-1]], [p + s], main_hidden=False)
+            d.append(int(lg[0].argmax()))
+        self.head.n = n0
+        return d
+
+    @torch.no_grad()
+    def generate(self, snap, max_new=64, stops=()):
+        R = self.R
+        R.start(snap)
+        self._ensure()
+        self.prime(snap)
+        T = snap["T"]
+        x = int(snap["last_logits"].argmax())
+        out = [x]
+        if x in stops:
+            return out
+        R.timing = dict(gpu_s=0.0, expert_s=0.0)
+        hl = snap["hidden_last"][-1:]
+        t = time.perf_counter()
+        drafts = self._draft(hl, [x], np.asarray([T - 1]))
+        self.stats["draft_s"] += time.perf_counter() - t
+        pos = T
+        while len(out) < max_new:
+            t = time.perf_counter()
+            lg = self.ver.run([x] + drafts, pos)
+            self.stats["verify_s"] += time.perf_counter() - t
+            a = lg.argmax(-1)
+            m = 0
+            while m < self.k and drafts[m] == a[m]:
+                m += 1
+            self.ver.keep(m)
+            new = drafts[:m] + [int(a[m])]
+            self.stats["passes"] += 1
+            self.stats["drafted"] += self.k
+            self.stats["accepted"] += m
+            stop = False
+            for tok in new:
+                out.append(tok)
+                if tok in stops or len(out) >= max_new:
+                    stop = True
+                    break
+            if stop:
+                break
+            hraw = torch.from_numpy(self.ver.np["hraw"][:m + 1].copy()).to(DEV)
+            toks = ([x] + drafts)[1:m + 1] + [int(a[m])]
+            t = time.perf_counter()
+            drafts = self._draft(hraw, toks, np.arange(pos, pos + m + 1))
+            self.stats["draft_s"] += time.perf_counter() - t
+            x = int(a[m])
+            pos += m + 1
+        return out[:max_new]
