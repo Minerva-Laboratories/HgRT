@@ -8,6 +8,8 @@
 """
 import argparse
 import json
+import subprocess
+import threading
 import time
 
 import numpy as np
@@ -44,6 +46,18 @@ pre = []
 if a.prefix_tokens:
     pre = R.tok.encode(open(a.prefix_book).read(), add_special_tokens=False).ids[:a.prefix_tokens]
 runs = json.load(open(a.ref))["runs"]
+KIT = set()                                              # kit-* (RainBench clip) units seen active, per prompt
+
+
+def _kit_watch():
+    while True:
+        o = subprocess.run(["systemctl", "--user", "list-units", "kit-*", "rainbench-*", "film9-*", "--state=active",
+                            "--no-legend", "--plain"], capture_output=True, text=True).stdout
+        KIT.update(l.split()[0] for l in o.splitlines() if l.strip())
+        time.sleep(2)
+
+
+threading.Thread(target=_kit_watch, daemon=True).start()
 res = dict(k=a.k, select=a.select, prefix_tokens=a.prefix_tokens, host_slots=a.host_slots, gate=[], gen=[])
 
 if not a.no_gate:
@@ -84,6 +98,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     snap = R.prefill(ids, keep_last=a.keep_last)
     R.start(snap)
     R.tiers.reset_stats()
+    KIT.clear()                                          # covers the plain and the speculative run
     t = time.time()
     plain = R.generate(snap, a.n)
     tp = time.time() - t
@@ -110,6 +125,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                host=R.host_breakdown(), text=R.tok.decode(spec)[:160], drafts_hist=S.stats["hist"],
                experts=S.union_stats(), verify_s_by_rows={B: round(t, 4) for B, t in sorted(S.vt.items())},
                verify_passes_by_rows=dict(sorted(S.vn.items())),
+               other_units_active=sorted(KIT),
                verify_real_mean_s_by_rows={B: [round(x[0] / x[1], 4), x[1]] for B, x in sorted(S.vsum.items())})
     res["gen"].append(row)
     print("gen", json.dumps(row), flush=True)
