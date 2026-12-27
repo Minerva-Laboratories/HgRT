@@ -70,6 +70,11 @@ class MoeConfig:
     pf_read: str = "dense"           # compressed prefill attention: "dense" = every coded page (O(T^2)); "glance" = each
                                      # (row, KV head) reads only its kept pages by the decode read's rule
                                      # (kvstore.attend_chunk_glance; chunk-start rule). Option until the GPU gate.
+    prefill_span: int = 0            # > 0: prefill layer-major over spans of up to this many tokens (whole prefill_chunk
+                                     # chunks): attention / GDN still run chunk by chunk, each layer's routed experts run
+                                     # once for the span, so the experts are streamed once per span instead of once per
+                                     # chunk (NVMe / PCIe bytes / span-over-chunk). Costs the span's residual stream and
+                                     # shared-expert output on the GPU (2 x span x H x 4 B). 0 = chunk-major (before).
     pf_rows: int = 128               # glance prefill: rows per block (one decoded page union per block and KV head)
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
@@ -262,7 +267,7 @@ class MoeRunner(Runner):
                 if self.stores is None:
                     self._alloc_kv(cap)
                 if self.mc.prefill_experts == "gpu":
-                    self.tiers.prepare_gpu(self.mc.gpu_group, self.mc.prefill_chunk)
+                    self.tiers.prepare_gpu(self.mc.gpu_group, max(self.mc.prefill_chunk, self.mc.prefill_span))
                 break
             except torch.OutOfMemoryError:
                 if attempt or not self.tiers.slots:
@@ -368,38 +373,55 @@ class MoeRunner(Runner):
             if p0 + cuts[-1] < ex < p0 + e:
                 e = ex - p0
             cuts.append(e)
+        spans, cur, ntok = [], [], 0                 # spans of chunks whose experts run together (prefill_span)
         for a, e in zip(cuts, cuts[1:]):
-            part = ids[a:e]
-            n = len(part)
-            h = self._embed(part)[None]
-            pos = torch.arange(p0 + a, p0 + a + n, device=DEV)[None]
-            with torch.autocast(DEV, dtype=torch.bfloat16):
-                cos, sin = mm.rotary_emb(h, pos[None].expand(3, *pos.shape))
+            if cur and (not self.mc.prefill_span or ntok + e - a > self.mc.prefill_span):
+                spans.append(cur)
+                cur, ntok = [], 0
+            cur.append((a, e))
+            ntok += e - a
+        spans.append(cur)
+        for span in spans:
+            hs, rope = [], []
+            for a, e in span:
+                hs.append(self._embed(ids[a:e])[None])
+                pos = torch.arange(p0 + a, p0 + e, device=DEV)[None]
+                with torch.autocast(DEV, dtype=torch.bfloat16):
+                    rope.append(mm.rotary_emb(hs[-1], pos[None].expand(3, *pos.shape)))
             for i, layer in enumerate(mm.layers):
                 t0 = time.perf_counter()
-                with torch.autocast(DEV, dtype=torch.bfloat16):
-                    y = layer.input_layernorm(h)
-                    if i in self.stores:
-                        y = self._attn_chunk(layer.self_attn, y, cos, sin, i, p0 + a)
-                    else:
-                        y = layer.linear_attn(y, cache_params=lin)
-                h = h + y.to(self.stream_dtype)
-                x, ei, p, sh = self._front(layer, h)
-                x, ei, p = x.cpu().numpy(), ei.cpu().numpy(), p.cpu().numpy()
+                xs, eis, ps, shs = [], [], [], []
+                for j, (a, e) in enumerate(span):        # token mixer chunk by chunk (attention / GDN as before)
+                    with torch.autocast(DEV, dtype=torch.bfloat16):
+                        y = layer.input_layernorm(hs[j])
+                        if i in self.stores:
+                            y = self._attn_chunk(layer.self_attn, y, *rope[j], i, p0 + a)
+                        else:
+                            y = layer.linear_attn(y, cache_params=lin)
+                    hs[j] = hs[j] + y.to(self.stream_dtype)
+                    x, ei, p, sh = self._front(layer, hs[j])
+                    xs.append(x.cpu().numpy()), eis.append(ei.cpu().numpy()), ps.append(p.cpu().numpy())
+                    shs.append(sh)
+                x, ei, p = (z[0] if len(z) == 1 else np.concatenate(z) for z in (xs, eis, ps))
                 t1 = time.perf_counter()
                 np.add.at(self.counts[i], ei.reshape(-1), 1)
-                if self.mc.prefill_experts == "gpu":
+                if self.mc.prefill_experts == "gpu":     # the routed experts once for the whole span
                     ye = self.tiers.chunk_gpu(i, x, ei, p, self.mc.gpu_group)
                 else:
                     ye = self.tiers.chunk(i, x, ei, p)
-                h = h + (torch.from_numpy(ye).to(DEV) + sh)[None].to(self.stream_dtype)
+                ye = torch.from_numpy(ye).to(DEV)
+                o = 0
+                for j, (a, e) in enumerate(span):
+                    hs[j] = hs[j] + (ye[o:o + e - a] + shs[j])[None].to(self.stream_dtype)
+                    o += e - a
                 t2 = time.perf_counter()
                 tm["gpu_s"] += t1 - t0
                 tm["expert_s"] += t2 - t1
-            hid.append(h[0] if collect or keep_last else h[0, -1:])
-            if keep_last and not collect:                # only the last keep_last rows are kept
-                tail = torch.cat(hid)[-keep_last:]
-                hid = [tail]
+            for h in hs:
+                hid.append(h[0] if collect or keep_last else h[0, -1:])
+                if keep_last and not collect:            # only the last keep_last rows are kept
+                    tail = torch.cat(hid)[-keep_last:]
+                    hid = [tail]
         for c in (self.comp or {}).values():
             if hasattr(c, "end_prefill"):
                 c.end_prefill()                          # glance: cluster the retired remainder of this prompt

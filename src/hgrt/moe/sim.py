@@ -9,26 +9,35 @@ from .policy import Slots
 
 
 def simulate(ids, expert_mb, vram_slots, host_slots, vram_policy="static", host_policy="heat",
-             pred=None, prefetch=0, warmup=64):
+             pred=None, prefetch=0, warmup=64, wasted="host", rows=1):
+    """wasted: a prefetched read no token used "host" = enters the host pool (as a demand read does), "drop" = freed
+    (the runtime before feat/moe-opt: Tiers._sweep frees it).  host_slots / vram_slots: an int or one per layer.
+    rows: tokens verified together (speculative verification: B consecutive tokens' experts as one union per layer;
+    an expert counts once per pass).  Also returned: PCIe MB per token of VRAM admissions (policies other than
+    static / hot upload every expert they admit)."""
     L, S, T, k = ids.shape
+    hs_l = list(host_slots) if np.ndim(host_slots) else [host_slots] * L
+    vs_l = list(vram_slots) if np.ndim(vram_slots) else [vram_slots] * L
+    n_up = n_tok = 0
     n_vram = n_host = n_miss = n_total = 0
     mb_demand = mb_wasted = 0.0
     covered = 0
     for s in range(S):
         # "hot": the VRAM set is the most routed experts of the warmup tokens (chosen online), then fixed
-        vram = [Slots(vram_slots, "static" if vram_policy == "hot" else vram_policy) for _ in range(L)]
+        vram = [Slots(vs_l[l], "static" if vram_policy == "hot" else vram_policy) for l in range(L)]
         seen = [dict() for _ in range(L)]
-        host = [Slots(host_slots, host_policy) for _ in range(L)]
-        for t in range(T):
+        host = [Slots(hs_l[l], host_policy) for l in range(L)]
+        for t in range(0, T - rows + 1, rows):
             count = t >= warmup
-            if vram_policy == "hot" and t == warmup:
+            n_tok += rows if count else 0
+            if vram_policy == "hot" and warmup <= t < warmup + rows:
                 for l in range(L):
-                    vram[l] = Slots(vram_slots, "static")
-                    for e in sorted(seen[l], key=seen[l].get, reverse=True)[:vram_slots]:
+                    vram[l] = Slots(vs_l[l], "static")
+                    for e in sorted(seen[l], key=seen[l].get, reverse=True)[:vs_l[l]]:
                         vram[l].insert(e)
                         host[l].uses.pop(e, None)
             for l in range(L):
-                need = [int(e) for e in ids[l, s, t]]
+                need = list(dict.fromkeys(int(e) for e in ids[l, s, t:t + rows].reshape(-1)))
                 need_set = set(need)
                 if t < warmup:
                     for e in need:
@@ -37,7 +46,7 @@ def simulate(ids, expert_mb, vram_slots, host_slots, vram_policy="static", host_
                 v.tick(), h.tick()
                 fetched = set()
                 if pred is not None and prefetch and l > 0:
-                    fetched = {int(e) for e in pred[l, s, t, :prefetch] if e not in v and e not in h}
+                    fetched = {int(e) for e in pred[l, s, t:t + rows, :prefetch].reshape(-1) if e not in v and e not in h}
                     if count:
                         mb_wasted += len(fetched - need_set) * expert_mb
                 for e in need:
@@ -54,15 +63,18 @@ def simulate(ids, expert_mb, vram_slots, host_slots, vram_policy="static", host_
                     if e in v:
                         v.touch(e)
                     elif v.insert(e, need_set)[0]:
+                        n_up += count and vram_policy not in ("static", "hot")
                         continue
                     elif e in h:
                         h.touch(e)
                     else:
                         h.insert(e, need_set)
-                for e in fetched - need_set:                    # a wasted read still lands in the host pool
-                    h.insert(e, need_set)
-    tok = S * (T - warmup)
+                if wasted == "host":
+                    for e in fetched - need_set:                # a wasted read still lands in the host pool
+                        h.insert(e, need_set)
+    tok = n_tok
     return dict(vram_hit=n_vram / n_total, host_hit=n_host / n_total, nvme_miss=n_miss / n_total,
                 nvme_demand_mb_tok=mb_demand / tok, nvme_wasted_mb_tok=mb_wasted / tok,
                 prefetch_covers=covered / max(1, n_miss),
-                gpu_miss_experts_tok=(n_total - n_vram) / tok)
+                gpu_miss_experts_tok=(n_total - n_vram) / tok, pcie_upload_mb_tok=n_up * expert_mb / tok,
+                uses_tok=n_total / tok)
