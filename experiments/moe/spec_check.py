@@ -100,7 +100,12 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     R.tiers.reset_stats()
     KIT.clear()                                          # covers the plain and the speculative run
     t = time.time()
-    plain = R.generate(snap, a.n)
+    class Gaps(list):                                    # plain's top-1 minus top-2 logit per token (not the logits)
+        def append(self, lg):
+            v = np.partition(np.asarray(lg, np.float32).ravel(), -2)[-2:]
+            super().append(round(float(v[1] - v[0]), 4))
+    gaps = Gaps()
+    plain = R.generate(snap, a.n, logits=gaps)
     tp = time.time() - t
     split_p = {k: round(1000 * v / (len(plain) - 1), 1) for k, v in R.timing.items()}
     st_p = {k: round(v / (len(plain) - 1), 2) for k, v in R.tiers.stats.items()}
@@ -115,7 +120,8 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     n = len(spec) - 1
     same = next((q for q in range(min(len(plain), len(spec))) if plain[q] != spec[q]), min(len(plain), len(spec)))
     row = dict(prompt=j, n_prompt=len(ids), plain_tok_s=round((len(plain) - 1) / tp, 2), spec_tok_s=round(n / ts, 2),
-               same_prefix=same, of=len(plain), tokens_per_pass=round(n / max(S.stats["passes"], 1), 2),
+               same_prefix=same, of=len(plain), plain_top2_gap_at_split=gaps[same] if same < len(gaps) else None,
+               plain_top2_gap_min=min(gaps) if gaps else None, tokens_per_pass=round(n / max(S.stats["passes"], 1), 2),
                accept_rate=round(S.stats["accepted"] / max(S.stats["drafted"], 1), 3),
                ms_per_pass=dict(draft=round(1000 * S.stats["draft_s"] / max(S.stats["passes"], 1), 1),
                                 verify=round(1000 * S.stats["verify_s"] / max(S.stats["passes"], 1), 1),
