@@ -20,9 +20,10 @@ import os
 
 import torch
 
-from .deps import foveakv_gpu
+from .deps import foveakv_gpu, sparsepage_path
 
 fg = foveakv_gpu()
+sparsepage_path()                                       # the submodule when the package is not installed
 from sparsepage import summarize                       # noqa: E402
 from sparsepage.ext import ext as sparsepage_ext            # noqa: E402
 
