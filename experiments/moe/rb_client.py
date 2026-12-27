@@ -25,6 +25,9 @@ ap.add_argument("--conversations", type=int, default=1)
 ap.add_argument("--max-tokens", type=int, default=1024)
 ap.add_argument("--server-pid", type=int, default=0)
 ap.add_argument("--temperature", type=float, default=0.6)
+ap.add_argument("--long-arg-turn", type=int, default=1,
+                help="at this turn, ask for one long play program (RainBench's longest argument is 11.8K chars)")
+ap.add_argument("--no-constrain", action="store_true", help="send x_constrain=false (server's tool constraint off)")
 a = ap.parse_args()
 book = open(a.book).read()
 rng = random.Random(0)
@@ -104,8 +107,15 @@ for conv in range(a.conversations):
     pos += 6000
     turn = 0
     while True:
+        long_turn = turn == a.long_arg_turn
+        if long_turn:
+            msgs.append({"role": "user", "content": "Now call play with one complete, long program: about 300 lines "
+                         "(12000 characters) of Python with helper functions, string literals with quotes and "
+                         "backslashes, comments and a main loop. Fill in plan and risk too."})
         body = dict(model="local", messages=msgs, tools=TOOLS, tool_choice="auto", parallel_tool_calls=False,
-                    stream=False, max_tokens=a.max_tokens, temperature=a.temperature, seed=turn)
+                    stream=False, max_tokens=8192 if long_turn else a.max_tokens, temperature=a.temperature, seed=turn)
+        if a.no_constrain:
+            body["x_constrain"] = False
         out, wall = post(body)
         m = out["choices"][0]["message"]
         u = out["usage"]
@@ -115,6 +125,8 @@ for conv in range(a.conversations):
                    cached=u.get("prompt_tokens_details", {}).get("cached_tokens"), prefill_s=x.get("prefill_s"),
                    prefilled=x.get("prefilled_tokens"), rollbacks=x.get("rollbacks"), decode_tok_s=x.get("decode_tok_s"),
                    finish=out["choices"][0]["finish_reason"], tool_ok=ok, tool=why, rss_GB=rss(),
+                   arg_chars=max((len(c["function"]["arguments"]) for c in m.get("tool_calls") or []), default=0),
+                   constraint_fallbacks=x.get("constraint_fallbacks"), long_arg_turn=long_turn,
                    cpu_C=int(open(k10 + "/temp1_input").read()) / 1000)
         print(json.dumps(row), flush=True)
         with open(a.out, "a") as f:

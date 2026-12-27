@@ -133,7 +133,7 @@ class MoeBackend(Backend):
     template_preserves_thinking = True
 
     def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True, mtp=None,
-                 mtp_k=3):
+                 mtp_k=3, constrain=True):
         from transformers import AutoTokenizer
         self.log, self.slots, self.name, self.k = log, 1, name, 0
         self.preserve_thinking = preserve_thinking
@@ -152,6 +152,9 @@ class MoeBackend(Backend):
                              top_k=g.get("top_k", 20), min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0,
                              repetition_last_n=64)
         self.session = MoeSession(self.runner, self.tok.convert_tokens_to_ids(IM_START))
+        self.constrain = constrain
+        self.tool_call_id = self.tok.convert_tokens_to_ids("<tool_call>")
+        self._pieces = {}
         self.spec = None
         if mtp:                                          # speculative decoding with the MTP head
             from ..moe.mtp import MTPHead
@@ -178,6 +181,10 @@ class MoeBackend(Backend):
         stop = body.get("stop") or []
         p["stop"] = [s for s in ([stop] if isinstance(stop, str) else stop) if s]
         p["stop_after"] = ["</tool_call>"] if body.get("tools") and body.get("parallel_tool_calls") is False else []
+        # schema-constrained tool calls (default on with tools; x_constrain=false in the body or --no-constrain: off)
+        con = body.get("x_constrain")
+        if body.get("tools") and (self.constrain if con is None else bool(con)):
+            p["tools"], p["thinking"] = body["tools"], thinking
         return p
 
     def pick(self, logits, p, seen, generator, banned):
@@ -194,6 +201,12 @@ class MoeBackend(Backend):
         pres = p["presence_penalty"]
         return sample(lg, p["temperature"], p["top_p"], p["top_k"], p["min_p"], pres,
                       torch.tensor(sorted(set(seen)), dtype=torch.long) if pres and seen else None, generator)
+
+    def _piece(self, t):
+        s = self._pieces.get(t)
+        if s is None:
+            s = self._pieces[t] = self.tok.decode([t])
+        return s
 
     def _dist(self, logits, p, seen):
         """the sampling distribution pick() draws from: (token ids, probabilities), or (argmax, None) at temperature 0"""
@@ -236,8 +249,20 @@ class MoeBackend(Backend):
             return False, int(idx[0])
         return False, int(idx[torch.multinomial(q / q.sum(), 1, generator=gen)])
 
+    def _constrain(self, logits, p, toks):
+        """tool-call structure / schema mask (constrain.py) once a <tool_call> has opened after the reasoning"""
+        tc = p.get("_tc")
+        if tc is None or self.tool_call_id not in toks:
+            return logits
+        text = self.tok.decode(toks)
+        if p.get("thinking") and "</think>" not in text:
+            return logits
+        lg = np.array(logits, np.float32, copy=True)
+        return lg if tc.mask(lg, text) else logits
+
     def _plain(self, logits, p, gen, banned, out):
         while True:
+            logits = self._constrain(logits, p, out)
             t = self.pick(logits, p, out, gen, banned if not out else ())
             yield t
             logits = self.session.step(t)
@@ -245,7 +270,7 @@ class MoeBackend(Backend):
     def _spec(self, logits, p, gen, banned, out):
         """speculative decoding: the MTP head drafts k tokens, one main pass checks them; tokens one at a time"""
         S, ses = self.spec, self.session
-        x = self.pick(logits, p, out, gen, banned)
+        x = self.pick(self._constrain(logits, p, out), p, out, gen, banned)
         yield x
         snap, T = ses.last_snap, len(ses.tokens)
         S._ensure()
@@ -261,10 +286,11 @@ class MoeBackend(Backend):
             new, m = [], 0
             for j in range(S.k + 1):
                 seen = out + new
+                row = self._constrain(lg[j], p, seen)
                 if j == S.k:
-                    new.append(self.pick(lg[j], p, seen, gen, ()))
+                    new.append(self.pick(row, p, seen, gen, ()))
                     break
-                ok, tok = self._accept(lg[j], p, seen, gen, drafts[j])
+                ok, tok = self._accept(row, p, seen, gen, drafts[j])
                 new.append(tok)
                 if not ok:
                     break
@@ -289,6 +315,9 @@ class MoeBackend(Backend):
         gen = torch.Generator()
         gen.manual_seed(int(seed) if seed is not None else int(time.time_ns() % (1 << 62)))
         stops = p["stop"]
+        if p.get("tools"):
+            from .constrain import ToolConstraint
+            p = dict(p, _tc=ToolConstraint(p["tools"], self._piece))
         with self.lock:
             st0 = dict(self.session.stats)
             t0 = time.time()
@@ -335,7 +364,10 @@ class MoeBackend(Backend):
         info = {"prompt_tokens": len(ids), "completion_tokens": len(out), "prefill_s": round(t1 - t0, 3),
                 "decode_s": round(t2 - t1, 3), "decode_tok_s": round((len(out) - 1) / max(t2 - t1, 1e-9), 1),
                 "reused_tokens": st["reused"], "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"],
-                "context": len(self.session.tokens), "sampling": p}
+                "context": len(self.session.tokens),
+                "sampling": {k: v for k, v in p.items() if k not in ("_tc", "tools")}}
+        if p.get("_tc") is not None:
+            info["constraint_fallbacks"] = p["_tc"].issues
         if stops or p.get("stop_after"):
             info["text"] = text
         return out, finish, info
@@ -402,6 +434,8 @@ def main(argv=None):
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
     ap.add_argument("--mtp", default=None, help="MTP head directory (experiments/moe/mtp_convert.py): speculative decoding")
     ap.add_argument("--mtp-k", type=int, default=3, help="drafted tokens per main pass")
+    ap.add_argument("--no-constrain", action="store_true",
+                    help="tool requests: no schema-constrained decoding of tool calls (constrain.py)")
     ap.add_argument("--yarn", type=float, default=0.0, help="static YaRN factor (model card: 2 for ~524K, 4 for ~1M)")
     ap.add_argument("--preset", choices=["rainbench"], default=None,
                     help="rainbench: next to the Rain World runs (host memory about 6 GB in all, CPU threads 2, "
@@ -416,7 +450,7 @@ def main(argv=None):
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
-                    mtp_k=a.mtp_k)
+                    mtp_k=a.mtp_k, constrain=not a.no_constrain)
     if a.chat:
         return chat(be, a.max_new, not a.no_think, {} if a.temperature is None else {"temperature": a.temperature})
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
