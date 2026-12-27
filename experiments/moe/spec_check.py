@@ -78,8 +78,8 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     split_p = {k: round(1000 * v / (len(plain) - 1), 1) for k, v in R.timing.items()}
     st_p = {k: round(v / (len(plain) - 1), 2) for k, v in R.tiers.stats.items()}
     S.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (S.k + 1))
-    for v in S.vers.values():
-        v.ustat = dict(union=0, single=0, events=0)
+    if S.shared is not None:
+        S.shared.reset_ustats()
     R.tiers.reset_stats()
     t = time.time()
     spec = S.generate(snap, a.n)

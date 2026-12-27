@@ -65,10 +65,14 @@ def gdn_rows(m, y, conv, rec, conv_out, rec_out):
 
 
 class Verifier:
-    """The main model's decode step over B rows (positions pos .. pos + B - 1)."""
+    """The main model's decode step over B rows (positions pos .. pos + B - 1), for every B <= Bmax: the buffers are
+    allocated once for Bmax rows and a pass over B rows uses their first B rows (views); the captured graphs of all row
+    counts share one memory pool (every segment's temporaries are dead at its end: state lives in the buffers and the
+    caches). Before: one Verifier per row count, each with its own buffers, recurrent-state rows and graph pool, which
+    ran out of VRAM under k="auto" (rows 1..5)."""
 
     def __init__(self, R, B):
-        self.R, self.B = R, B
+        self.R, self.Bmax = R, B
         H, hd = R.H, R.hd
         pin = lambda *s, dtype=torch.float32: torch.zeros(*s, dtype=dtype, pin_memory=True)
         hb = R.stream_dtype
@@ -83,16 +87,42 @@ class Verifier:
             b["v"][i] = torch.zeros_like(b["k"][i])
             b["gate"][i] = torch.zeros(1, B, R.Hkv * R.G * hd, dtype=torch.bfloat16, device=DEV)
             b["o"][i] = torch.zeros_like(b["gate"][i])
-        self.b = b
+        self.full = b
         self.conv_out, self.rec_out = {}, {}
         for i, l in R.lin.layers.items():
             self.conv_out[i] = torch.zeros(B, *l.conv_states[0].shape, dtype=l.conv_states[0].dtype, device=DEV)
             self.rec_out[i] = torch.zeros(B, *l.recurrent_states[0].shape, dtype=torch.float32, device=DEV)
+        self.co_full, self.ro_full = self.conv_out, self.rec_out
         self.sel = torch.zeros(1, dtype=torch.long, device=DEV)            # accepted row, for commit
-        self.np = {k: b[k].numpy() for k in ("hx", "hids", "hp", "hnext", "yh", "hf", "hraw")}
-        self.ustat = dict(union=0, single=0, events=0)
-        self.graphs = {}                                                    # ga -> graphs
+        self.ustats = {}                                                    # B -> expert union counters
+        self.graphs = {}                                                    # (ga, B) -> graphs
+        self.pool = None                                                    # one graph pool for every row count
         self.commit_graph = None
+        self.rows(B)
+
+    ROWDIM = dict(emb=0, pos=0, h=1, sh=0, ye=0, hx=0, hids=0, hp=0, hnext=0, yh=0, hf=0, hraw=0, q=2, k=2, v=2, gate=1,
+                  o=1)
+
+    def rows(self, B):
+        """use the first B rows of the buffers for the next passes (B <= Bmax) -> self"""
+        assert 1 <= B <= self.Bmax, (B, self.Bmax)
+        self.B = B
+        cut = lambda t, d: t.narrow(d, 0, B)
+        self.b = {k: ({i: cut(t, self.ROWDIM[k]) for i, t in v.items()} if isinstance(v, dict) else cut(v, self.ROWDIM[k]))
+                  for k, v in self.full.items()}
+        self.conv_out = {i: t[:B] for i, t in self.co_full.items()}
+        self.rec_out = {i: t[:B] for i, t in self.ro_full.items()}
+        self.np = {k: self.b[k].numpy() for k in ("hx", "hids", "hp", "hnext", "yh", "hf", "hraw")}
+        self.ustats.setdefault(B, dict(union=0, single=0, events=0))
+        return self
+
+    @property
+    def ustat(self):
+        return self.ustats[self.B]
+
+    def reset_ustats(self):
+        for u in self.ustats.values():
+            u.update(union=0, single=0, events=0)
 
     # ---- segments ------------------------------------------------------------------------------------------
     def _front(self, i):
@@ -184,7 +214,9 @@ class Verifier:
                 for fn, _, _ in segs:
                     fn()
         torch.cuda.current_stream().wait_stream(st)
-        pool = torch.cuda.graph_pool_handle()
+        if self.pool is None:
+            self.pool = torch.cuda.graph_pool_handle()
+        pool = self.pool
         graphs = []
         with cuda_sched.no_gc_capture():
             for fn, att, moe in segs:
@@ -201,8 +233,8 @@ class Verifier:
 
     def _commit_fn(self):
         for i, l in self.R.lin.layers.items():
-            l.conv_states[0].copy_(self.conv_out[i].index_select(0, self.sel)[0])
-            l.recurrent_states[0].copy_(self.rec_out[i].index_select(0, self.sel)[0].to(l.recurrent_states[0].dtype))
+            l.conv_states[0].copy_(self.co_full[i].index_select(0, self.sel)[0])      # full buffers: one commit graph
+            l.recurrent_states[0].copy_(self.ro_full[i].index_select(0, self.sel)[0].to(l.recurrent_states[0].dtype))
 
     def commit(self, j):
         """the Gated DeltaNet states <- those after row j"""
@@ -243,12 +275,12 @@ class Verifier:
         else:
             self._saved = {i: (kvstore.state(c), R.kv[i].n) for i, c in (R.comp or {}).items()} or \
                 {i: (None, R.kv[i].n) for i in R.attn_ids}
-        if ga not in self.graphs:
-            self.graphs[ga] = self._capture(ga)
+        if (ga, B) not in self.graphs:
+            self.graphs[ga, B] = self._capture(ga)
         stream = torch.cuda.current_stream()
         tm = R.timing
         t = time.perf_counter()
-        for fn, att, moe in self.graphs[ga]:
+        for fn, att, moe in self.graphs[ga, B]:
             fn()
             if att is not None:
                 self._attend_rows(att)
@@ -312,7 +344,7 @@ class Speculator:
         self.R, self.head = R, head
         self.auto = k == "auto"
         self.k = kmax if self.auto else int(k)
-        self.vers = {}
+        self.shared = None                                       # one Verifier for every row count (k + 1 rows max)
         self.ver = None
         self.pol = None
         self.vt = {}                                             # M -> measured seconds per verification (EMA)
@@ -329,11 +361,15 @@ class Speculator:
         return base * (1 + 0.3 * (M - 1))                        # prior until measured: extra rows add ~30 % each
 
     def _verifier(self, B):
-        v = self.vers.get(B)
-        if v is None:
-            v = self.vers[B] = Verifier(self.R, B)
-        self.ver = v
-        return v
+        if self.shared is None:
+            self.shared = Verifier(self.R, self.k + 1)
+        self.ver = self.shared.rows(B)
+        return self.ver
+
+    @property
+    def vers(self):
+        """row counts used so far -> the shared verifier (compatibility view)"""
+        return {} if self.shared is None else {B: self.shared for B in self.shared.ustats}
 
     def _ensure(self):
         self._verifier(self.k + 1)
@@ -416,10 +452,11 @@ class Speculator:
 
     def union_stats(self):
         u = dict(union=0, single=0, events=0)
-        for v in self.vers.values():
+        us = self.shared.ustats if self.shared is not None else {}
+        for x in us.values():
             for k in u:
-                u[k] += v.ustat[k]
-        by = {B: round(v.ustat["union"] / max(v.ustat["events"], 1), 1) for B, v in sorted(self.vers.items())}
+                u[k] += x[k]
+        by = {B: round(x["union"] / max(x["events"], 1), 1) for B, x in sorted(us.items())}
         return dict(u, experts_per_layer_by_rows=by)
 
     @torch.no_grad()
