@@ -34,7 +34,7 @@ t0=$(date +%s)
 systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p Nice=19 -p IOSchedulingClass=idle \
   -p MemorySwapMax=0 -p MemoryMax=${MEM:-8G} -p CPUQuota=${CPUQ:-600%} -p RuntimeMaxSec=${RT:-1200} -p WorkingDirectory="$ROOT" \
   -p StandardOutput=file:"$OUT/$name.log" -p StandardError=file:"$OUT/$name.err" \
-  -E PYTHONPATH="$ROOT/src" -E HGRT_CUDA_SYNC=blocking -E OMP_NUM_THREADS=1 -E MKL_NUM_THREADS=1 -E PYTHONUNBUFFERED=1 \
+  -E PYTHONPATH="$ROOT/src${XPATH:+:$XPATH}" -E HGRT_CUDA_SYNC=blocking -E OMP_NUM_THREADS=1 -E MKL_NUM_THREADS=1 -E PYTHONUNBUFFERED=1 \
   -E PYTHONDONTWRITEBYTECODE=1 -E HGRT_BUILD_DIR="$OUT/build" -E MAX_JOBS=6 -E CC=/usr/bin/gcc -E CXX=/usr/bin/g++ -E TOKENIZERS_PARALLELISM=false \
   -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -E PATH=/home/alex/venvs/gen/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin "$@"
