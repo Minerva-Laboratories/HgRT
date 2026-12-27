@@ -27,8 +27,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 from hgrt.moe.engine import MoeConfig, MoeRunner          # noqa: E402
 from hgrt.deps import foveakv_gpu                         # noqa: E402
 
-fg = foveakv_gpu()
-
 FACTS = [("blue lantern", "48213"), ("iron orchard", "70954"), ("quiet harbor", "36180"), ("amber compass", "91527"),
          ("hollow bridge", "25469")]
 BLK = 128
@@ -75,7 +73,7 @@ def dequant_keys(c, chunk=4096):
     """the stored keys (n_comp, Hkv, D) fp32 in the original domain: GainShape.dequant's key half (gs mode), in token chunks
     (dequant() builds K and V at once with int64 codes: ~1 GB transient at 32K, which OOMed next to the expert slots)"""
     n, out = c.n_comp, []
-    gl = c.glut["k"].view(-1, c.glut_stride or fg.GAIN_NLEV)
+    gl = c.glut["k"].view(-1, c.glut_stride or foveakv_gpu().GAIN_NLEV)   # (not at import: MoeRunner sets G = 8 first)
     hh = torch.arange(c.Hkv, device=c.dev)[:, None] if c.glut_stride else 0
     for a0 in range(0, n, chunk):
         a1 = min(n, a0 + chunk)
