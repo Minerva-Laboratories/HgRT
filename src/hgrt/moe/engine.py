@@ -58,6 +58,8 @@ class MoeConfig:
     foveakv: bool = True             # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
     keep: float = 0.2
     exact_read: int = 1024           # attention is read exactly while the context is at most this long
+    yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
+                                     # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
 
@@ -149,6 +151,11 @@ class MoeRunner(Runner):
         self.g = GGUF(path)
         cfg = AutoConfig.from_pretrained(d).text_config
         cfg.dtype = torch.bfloat16
+        if self.mc.yarn:                                   # the model card's YaRN settings
+            orig = cfg.max_position_embeddings
+            cfg.rope_parameters = dict(cfg.rope_parameters, rope_type="yarn", factor=float(self.mc.yarn),
+                                       original_max_position_embeddings=orig)
+            cfg.max_position_embeddings = int(orig * self.mc.yarn)
         self.cfg = cfg
         self.tok = Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
         self.m = load_model(cfg, path)
@@ -358,6 +365,18 @@ class MoeRunner(Runner):
             torch.cuda.synchronize()
             self.tiers.set_vram(self.counts, self.n_vram_slots())
         return snap
+
+    def host_breakdown(self):
+        """host memory (GB): the expert pool, reader buffers kept for reuse, reads in flight; process RSS / anonymous"""
+        T, rd = self.tiers, self.tiers.reader
+        pool = sum(sum(x.nbytes for x in r) if isinstance(r, (list, tuple)) else 0 for r in T.data.values())
+        with rd.lock:
+            free = sum(len(b) for v in rd.free.values() for b in v)
+        st = dict(l.split(":", 1) for l in open("/proc/self/status"))
+        g = lambda k: int(st[k].split()[0]) / 1e6
+        return dict(pool_GB=round(pool / 1e9, 2), reader_free_GB=round(free / 1e9, 2),
+                    in_flight=sum(len(f) for f in T.flight) + len(T.dead), rss_GB=round(g("VmRSS"), 2),
+                    anon_GB=round(g("RssAnon"), 2), file_GB=round(g("RssFile"), 2))
 
     def n_vram_slots(self):
         """expert slots per layer: mc.vram_slots, or (automatic) what the free VRAM holds after mc.vram_margin_mib,

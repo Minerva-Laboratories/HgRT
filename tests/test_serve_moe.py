@@ -95,3 +95,19 @@ def test_pick():
     assert be.pick(lg, p, [], g, (1,)) == 2
     assert np.array_equal(lg, np.asarray([1.0, 3.0, 2.0], np.float32))       # the engine's buffer is not modified
     assert _stop_hold("abc ST", ["STOP"]) == 2 and _stop_hold("abc", ["STOP"]) == 0
+
+
+def test_system_prefix_pinned():
+    """the state at the end of the first message stays across conversations (many turns later)"""
+    f = Fake(4)
+    s = MoeSession(f, B)
+    sysp = [B, 1, 2, 3, 4, 5, 6, 7, 8, 9]                # system prompt + tools; next boundary at 10 -> pinned at 8
+    conv = sysp + [B, 20, 21]
+    assert np.array_equal(s.feed(conv), want(conv)) and s.pinned == 8
+    for t in range(12):                                   # a long conversation: many states saved and evicted
+        conv = conv + [B, 30 + t, 31, 32, 33, 34]
+        assert np.array_equal(s.feed(conv), want(conv))
+    assert 8 in s.states
+    new = sysp + [B, 99, 98]                              # a fresh conversation, same system prompt
+    assert np.array_equal(s.feed(new), want(new))
+    assert f.calls[-1][0] == 8 or f.calls[-2][0] == 8      # prefilled from the pinned state, not from 0

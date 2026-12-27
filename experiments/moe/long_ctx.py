@@ -148,15 +148,18 @@ for T in [int(x) for x in a.only.split(",")] if a.only else L:
                tiers_per_tok={k: round(v / steps, 3 if k.endswith("_s") else 2) for k, v in st.items()},
                nvme_MB_tok=round((d1 - d0) / steps / 1e6, 1), vram_slots=R.tiers.n_slots, host_slots=R.mc.host_slots,
                mem=mem(), text=R.tok.decode(out)[:200])
-    R._attend = timed                                            # attention reads alone, 16 more steps
+    row["host"] = R.host_breakdown()
+    row["graph_attend"] = R.ga
+    # the same 16 first steps with eager reads (timed alone, synchronised) for comparison
+    ga0 = R.mc.graph_attend
+    R.mc.graph_attend = False
+    R._attend = timed
     timer[0] = 0.0
-    lg, pos = None, T + len(out) - 1
-    tok = out[-1]
-    for _ in range(16):
-        lg = R.step(tok, pos)
-        tok, pos = int(lg.argmax()), pos + 1
+    t = time.time()
+    R.generate(snap, 17)
+    row["eager_reads"] = dict(tok_s=round(16 / (time.time() - t), 2), attn_ms_per_tok=round(1000 * timer[0] / 16, 2))
     R._attend = attend
-    row["attn_ms_per_tok"] = round(1000 * timer[0] / 16, 2)
+    R.mc.graph_attend = ga0
     res["decode"][T] = row
     print(f"T={T}:", json.dumps({k: v for k, v in row.items() if k != "text"}), repr(row["text"][:120]), flush=True)
     json.dump(res, open(out_json, "w"))

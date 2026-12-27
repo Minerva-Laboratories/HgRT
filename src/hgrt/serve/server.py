@@ -138,6 +138,8 @@ class Backend:
         if r["tool_calls"] and finish == "stop":
             finish = "tool_calls"
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(out), "total_tokens": len(ids) + len(out)}
+        if "reused_tokens" in info:                    # tokens of this prompt served from the cache
+            usage["prompt_tokens_details"] = {"cached_tokens": int(info["reused_tokens"])}
         info["issues"] = r["issues"]
         print(json.dumps({"t": time.strftime("%H:%M:%S"), "ep": "chat", **info, "finish": finish}), file=sys.stderr,
               flush=True)

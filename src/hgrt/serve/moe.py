@@ -22,6 +22,9 @@ from .server import Backend, ContextFull, make_handler
 from .session import sample
 
 IM_START = "<|im_start|>"
+# next to RainBench (game on the iGPU; its sandbox needs >= 3 free cores; MemAvailable must stay >= 3 GB): host
+# footprint about 6 GB, few CPU threads.  host_slots: sized from the measured process overhead (see the MoE log).
+RAINBENCH = dict(host_slots=40, cpu_threads=2, ctx=184320)
 STATES = 4                                  # saved recurrent states kept (about 31 MB of host memory each)
 
 
@@ -38,14 +41,17 @@ class MoeSession:
 
     def reset(self):
         self.tokens, self.states = [], {}
+        self.pinned = None                    # state at the end of the first message (system prompt + tools)
         self.kv = None                        # a saved K/V state to restore at the next prefill (after a rollback)
         self.lin = None                       # state after self.tokens (the decoder's buffers once decoding)
 
-    def _save(self, p):
-        """the state at p = len(self.tokens), kept in host memory"""
+    def _save(self, p, pin=False):
+        """the state at p = len(self.tokens), kept in host memory; pin: never evicted (the shared system prefix)"""
         self.states[p] = _move(self.lin.clone(), "cpu"), self.r.kv_state()
-        while len(self.states) > STATES:
-            del self.states[min(self.states)]
+        if pin:
+            self.pinned = p
+        while len(self.states) > STATES + (self.pinned in self.states):
+            del self.states[min(k for k in self.states if k != self.pinned)]
 
     def _extend(self, toks, fill_vram=True):
         n = len(self.tokens)
@@ -70,10 +76,19 @@ class MoeSession:
             if back:
                 lin, self.kv = _move(self.states[back][0].clone(), "cuda"), self.states[back][1]
             self.states = {k: v for k, v in self.states.items() if k <= back}
+            if self.pinned not in self.states:
+                self.pinned = None
             self.tokens, self.lin = self.tokens[:back], lin
             self.stats["rollbacks"] += 1
-        n = len(self.tokens)
+        n = n0 = len(self.tokens)
         self.stats["reused"] += n
+        C = getattr(self.r.mc, "prefill_chunk", 1)
+        first = next((i for i in range(1, len(prompt)) if prompt[i] == self.boundary_id), None)
+        if first is not None and first // C * C > max(n, 0) and self.pinned is None:
+            f = first // C * C                         # the system prompt and tools: shared by every conversation
+            self._extend(prompt[n:f], fill_vram=False)
+            self._save(f, pin=True)
+            n = len(self.tokens)
         b = max((i for i in range(max(n, 1), len(prompt)) if prompt[i] == self.boundary_id), default=None)
         if b is not None:                              # saved at the chunk boundary at or before it: a prefill cut
             b = b // self.r.mc.prefill_chunk * self.r.mc.prefill_chunk     # there chunks the prompt as one fed whole
@@ -84,7 +99,8 @@ class MoeSession:
                 self._extend(prompt[n:b], fill_vram=False)       # the VRAM set is picked once, from the whole prompt
             if b not in self.states:
                 self._save(b)
-        snap = self._extend(prompt[len(self.tokens):], fill_vram="force" if b is not None and b > n else True)
+        whole = len(self.tokens) > n0
+        snap = self._extend(prompt[len(self.tokens):], fill_vram="force" if whole else True)
         self._save(len(self.tokens))
         self.r.start(snap)
         self.lin = self.r.lin                          # steps update these buffers in place
@@ -111,9 +127,10 @@ def _stop_hold(text, stops):
 class MoeBackend(Backend):
     template_preserves_thinking = True
 
-    def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None):
+    def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True):
         from transformers import AutoTokenizer
         self.log, self.slots, self.name, self.k = log, 1, name, 0
+        self.preserve_thinking = preserve_thinking
         self.tok = AutoTokenizer.from_pretrained(model)
         mc = mc or MoeConfig()
         mc.ctx = ctx
@@ -131,6 +148,14 @@ class MoeBackend(Backend):
         self.session = MoeSession(self.runner, self.tok.convert_tokens_to_ids(IM_START))
         print(f"loaded in {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
 
+    def render(self, body):
+        """history rendered with every turn's reasoning kept (preserve_thinking, a variable of this template): the
+        prompt then only grows turn to turn and the cache is reused whole.  --no-preserve-thinking: the template's own
+        rule (earlier reasoning dropped, so the cache is rolled back to before the first changed turn)."""
+        kw = dict(body.get("chat_template_kwargs") or {})
+        kw.setdefault("preserve_thinking", self.preserve_thinking)
+        return super().render(dict(body, chat_template_kwargs=kw))
+
     def sampling(self, body, thinking):
         p = dict(self.defaults)
         for k, v in self.defaults.items():
@@ -140,6 +165,7 @@ class MoeBackend(Backend):
             p["repetition_penalty"] = float(body["repeat_penalty"])
         stop = body.get("stop") or []
         p["stop"] = [s for s in ([stop] if isinstance(stop, str) else stop) if s]
+        p["stop_after"] = ["</tool_call>"] if body.get("tools") and body.get("parallel_tool_calls") is False else []
         return p
 
     def pick(self, logits, p, seen, generator, banned):
@@ -184,6 +210,10 @@ class MoeBackend(Backend):
                         text += new[len(prev):]
                         off = [off[1], len(out)]
                     cut = min((i for i in (text.find(s) for s in stops) if i >= 0), default=-1)
+                    for s in p.get("stop_after", ()):              # e.g. one tool call only: kept, then stop
+                        i = text.find(s)
+                        if i >= 0 and (cut < 0 or i + len(s) < cut):
+                            cut = i + len(s)
                     if cut >= 0:
                         text, finish = text[:cut], "stop"
                     if on_text is not None:
@@ -207,7 +237,7 @@ class MoeBackend(Backend):
                 "decode_s": round(t2 - t1, 3), "decode_tok_s": round((len(out) - 1) / max(t2 - t1, 1e-9), 1),
                 "reused_tokens": st["reused"], "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"],
                 "context": len(self.session.tokens), "sampling": p}
-        if stops:
+        if stops or p.get("stop_after"):
             info["text"] = text
         return out, finish, info
 
@@ -269,10 +299,22 @@ def main(argv=None):
     ap.add_argument("--max-new", type=int, default=4096, help="--chat: longest reply")
     ap.add_argument("--no-think", action="store_true", help="--chat: thinking off")
     ap.add_argument("--temperature", type=float, default=None, help="--chat")
+    ap.add_argument("--no-preserve-thinking", action="store_true",
+                    help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
+    ap.add_argument("--yarn", type=float, default=0.0, help="static YaRN factor (model card: 2 for ~524K, 4 for ~1M)")
+    ap.add_argument("--preset", choices=["rainbench"], default=None,
+                    help="rainbench: next to the Rain World runs (host memory about 6 GB in all, CPU threads 2, "
+                         "context 180K); explicit flags still override")
     a = ap.parse_args(argv)
+    if a.preset == "rainbench":
+        given = {x.split("=")[0] for x in (argv if argv is not None else sys.argv[1:]) if x.startswith("--")}
+        for k, v in RAINBENCH.items():
+            if "--" + k.replace("_", "-") not in given:
+                setattr(a, k, v)
     mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
-    be = MoeBackend(a.model, a.name, a.ctx, mc, a.log)
+    mc.yarn = a.yarn
+    be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking)
     if a.chat:
         return chat(be, a.max_new, not a.no_think, {} if a.temperature is None else {"temperature": a.temperature})
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))

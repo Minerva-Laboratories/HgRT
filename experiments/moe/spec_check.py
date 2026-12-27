@@ -82,7 +82,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                                 **{k: round(1000 * v / max(S.stats["passes"], 1), 1) for k, v in R.timing.items()}),
                plain_ms_per_tok=split_p, plain_tiers=st_p,
                spec_tiers_per_pass={k: round(v / max(S.stats["passes"], 1), 2) for k, v in R.tiers.stats.items()},
-               text=R.tok.decode(spec)[:160])
+               host=R.host_breakdown(), text=R.tok.decode(spec)[:160])
     res["gen"].append(row)
     print("gen", json.dumps(row), flush=True)
     json.dump(res, open(a.out, "w"))
