@@ -25,7 +25,10 @@ from .session import sample
 IM_START = "<|im_start|>"
 # next to RainBench (game on the iGPU; its sandbox needs >= 3 free cores; MemAvailable must stay >= 3 GB): host
 # footprint about 6 GB, few CPU threads.  host_slots: sized from the measured process overhead (see the MoE log).
-RAINBENCH = dict(host_slots=40, cpu_threads=2, ctx=184320)
+# RainBench agent (one conversation 32K -> 150K+, ~2K appended per turn; host <= ~6 GB, CPU < 75 C, >= 3 cores free).
+# prefill_chunk 2048: an append costs ~2 expert passes (each streams ~all experts) instead of ~5 at 512.  Provisional:
+# host_slots / ctx are set from the soak's measured footprint; ctx 524288 (YaRN x2, memory mode) is the 500K target.
+RAINBENCH = dict(host_slots=40, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=4)
 STATES = 4                                  # saved recurrent states kept (about 31 MB of host memory each)
 
 
@@ -435,6 +438,11 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=None, help="--chat")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
+    ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
+    ap.add_argument("--summary-bits", type=int, default=32, help="Glance page summaries: 32 (fp32) or 4 (s4)")
+    ap.add_argument("--page-read", default="glance", help="glance (final read) | stack (older SparsePage read)")
+    ap.add_argument("--kv-mem", action="store_true", help="memory mode: KV code planes in pinned host memory")
+    ap.add_argument("--mem-cache", type=float, default=1.5, help="memory mode: VRAM page cache = this x the kept pages")
     ap.add_argument("--mtp", default=None, help="MTP head directory (experiments/moe/mtp_convert.py): speculative decoding")
     ap.add_argument("--mtp-k", default="auto", help="drafted tokens per main pass, or auto (spec_policy.DepthPolicy)")
     ap.add_argument("--no-constrain", action="store_true",
@@ -452,6 +460,8 @@ def main(argv=None):
     mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
+    mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
+    mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
                     mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain)
     if a.chat:
