@@ -1,9 +1,8 @@
 # Teacher prefill: Qwen3.6-35B-A3B up to 1M tokens (design note)
 
-Status: design + implementation on `feat/teacher-prefill`. Everything here that carries a number for the 35B model
+Status: design + implementation. Everything here that carries a number for the 35B model
 is an **estimate** (arithmetic from the config); the measured numbers are those of the tiny-model tests
-(`tests/test_teacher_*.py`, CPU). Real-model validation is a workstation step (`scripts/ws/run_teacher_ws.sh`,
-prepared, not run).
+(`tests/test_teacher_*.py`, CPU). Real-model validation (`scripts/teacher_exactness.py`, `scripts/teacher_needle.py`) has not been run yet.
 
 ## 1. Task
 
@@ -111,7 +110,7 @@ Not reusable, with the reason:
   pushed through them only as a 512-wide latent `[K | V]` with zero query halves, which doubles the key dots. The
   GQA read here follows the same structure as `pages_block.blk_k` (a row block reads the union of its rows' pages,
   decoded once per block, unselected (row, page) pairs masked) but in batched torch GEMMs. A Triton GQA block
-  kernel is the follow-up if the WS profile says the torch path is the bottleneck.
+  kernel is the follow-up if a profile on a larger GPU shows the torch path is the bottleneck.
 * SparsePage's GQA kernels (`csrc/sparsepage.cu`): decode-only, `G = 4` query heads per KV head is a static assert
   (the teacher has 8), bf16 pages only.
 * FoveaKV GPU caches (`third_party/foveakv`), `dyn`, `stack`: decode caches, 8-bit gain, 2+2 codebook.
@@ -135,7 +134,7 @@ computes), moves it to the device in one non-blocking copy per tensor and dequan
 ### Weight format (decision)
 
 There is no safetensors copy of the 35B model locally and bf16 downloads are excluded. Available:
-`/media/alex/EXT_DISK/mercurius/models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (22.1 GB).
+`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (22.1 GB).
 
 * **GGUF read directly** (`hgrt.teacher.gguf`): own reader (mmap), K-quant blocks dequantised with torch ops on
   the device, once per layer and pack. No conversion step, no second quantisation, the file the student pipeline
@@ -144,7 +143,7 @@ There is no safetensors copy of the 35B model locally and bf16 downloads are exc
   match the config).
   Checked on the laptop against the file's header (no tensor data read): 733 tensors, all consumed, 0 problems;
   types F32 360, Q8_0 250, Q4_K 80, Q5_K 37, Q6_K 3. The value-level check (a real prefill against llama-server or
-  HF outputs) is still a workstation step: the converter's transforms (norm + 1, `-exp(A_log)`, tiled GDN value
+  HF outputs) is still to be run on a larger GPU: the converter's transforms (norm + 1, `-exp(A_log)`, tiled GDN value
   heads, split expert gate / up) are undone from a reading of `conversion/qwen.py` and tested only on a tiny model
   written with the same transforms.
 * Any HF-layout checkpoint (safetensors, 4- or 8-bit release loaded by transformers) works through `HFWeights`,
@@ -195,7 +194,7 @@ sequence, 82 GFLOP per token over the ten layers; MoE + GDN + projections about 
 | 256 x 4K | < 1 min | same | same | about 8 min |
 
 Averaged over the nine equal-token octaves the attention share is that of a 227K sequence (0.22 of the 1M cost).
-Known slow spots to measure on the WS: the union factor of block reads (rows of a block selecting different
+Known slow spots to measure: the union factor of block reads (rows of a block selecting different
 pages), `topk` over the kept tokens for the refinement sets, the 256-segment expert loop at small chunks, GGUF
 K-quant dequantisation.
 
@@ -207,9 +206,9 @@ select_per layer) · `yarn` auto | factor | None · `attn_chunk` 1024 · `gdn_ch
 
 ## 9. Validation plan
 
-Tiny random models on CPU (this branch): MoE and the whole stack against HF transformers; compressed read against
+Tiny random models on CPU : MoE and the whole stack against HF transformers; compressed read against
 exact attention per budget; YaRN against HF's `rope_type = "yarn"`; stored targets against live targets through
-the trainer's reverse-KL chunk loss. Workstation (with approval): GGUF name check, exactness harness
+the trainer's reverse-KL chunk loss. Real model (not run yet): GGUF name check, exactness harness
 (`scripts/teacher_exactness.py`: KL(exact || compressed) over all tokens and LongPPL-selected tokens, top-1 /
 top-32 agreement, per budget, 32K-512K), needle runner at 1M (`scripts/teacher_needle.py`).
 
@@ -262,6 +261,6 @@ What this shows about cost, independent of scale: the compute of a Glance block 
 `keep x union factor x (1 + refinement levels)`. With incoherent rows (union 5.2 at keep 0.2) page selection saves
 nothing, and the student's two refinement levels make the coded read 2.8x the exact read. The saving exists only
 when consecutive rows select overlapping pages, or with `share_rows`. **Whether compute mode pays off for the
-teacher is therefore an open, workstation-measured question** (`union` is printed by every run). Because the
+teacher is therefore an open, open question, to be measured on a larger GPU** (`union` is printed by every run). Because the
 layer-major layout already fits the exact cache, the fallback is the exact read at the estimated 55 min per 1M
 tokens.

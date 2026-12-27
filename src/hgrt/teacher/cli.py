@@ -5,8 +5,7 @@
 --ids: a torch file holding a list of 1-D integer tensors (or lists), or a .jsonl with one {"ids": [...]} per line.
 Sequences are packed in the given order into packs of at most --pack-tokens tokens (a longer sequence is its own pack).
 Sequences already in DIR are skipped. Pause: when DIR/PAUSE exists the run stops before the next layer, saves the pack's
-state (DIR/pause_state.pt) and exits with code 3; --resume continues that pack (the convention of
-mercurius-az-ul scripts/ws/run_ws.sh)."""
+state (DIR/pause_state.pt) and exits with code 3; --resume continues that pack."""
 import argparse
 import json
 import os
