@@ -11,12 +11,14 @@ exact window and the combine are StackCache's own:
   selection   the 'sum' rule of glance_ops.cu: logZ_g = logaddexp(base_g, lse_p(est_g + ln 128)), base_g = the exact
               logits' lse over page 0 + the raw tail; psc(p) = lse_g(est_g(p) + ln 128 - logZ_g) over the KV head's
               query heads; page 0 + the top ceil(keep npg) - 1 (StackCache's select kernel on psc)
-  layout      clustered pages (GLANCE pages="clustered"; SparsePage-work clustered.py): tokens of each cluster window
-              (absolute multiples of cluster_win; page 0 excluded) are grouped per KV head into balanced clusters of 128
-              in the query metric E[q q^T]^(1/2) of the window's prefill queries (every 4th, the group's heads), then
-              re-encoded in cluster order, so each cluster is one stored page. Keys are post-RoPE: attention does not
-              depend on storage order. A window is clustered once the raw tail has left it; tokens are held (host,
-              bf16) until then. A rollback into a clustered window is refused (kvstore.load raises): re-prefill.
+  layout      clustered pages (GLANCE pages="clustered"; SparsePage-work clustered.py): retired tokens (older than the raw
+              tail; page 0 excluded) are grouped per KV head into balanced clusters of 128 in the query metric
+              E[q q^T]^(1/2) of the prefill queries (every 4th, the group's heads), segment by segment: cluster_win
+              tokens whenever that many are retired, and at the end of each prefill call the rest if >= MIN_SEG (Glance
+              clusters every page older than the window at the first decode row). A segment is re-encoded in cluster
+              order, so each cluster is one stored page; keys are post-RoPE, so attention does not depend on storage
+              order. Tokens are held (host, bf16) until clustered. Segments never straddle a pinned position (the
+              session's system-prompt boundary); a rollback strictly inside a segment is refused (kvstore.load raises).
 
 Options: heads "sum" (default) | "max" (the SparsePage paper's group rule); cluster_win 0 = contiguous pages;
 sbits 32 | 4 (s4 summaries); mem: memory mode (the paper's second runtime mode) -- every code plane in pinned host
@@ -93,13 +95,8 @@ class GlanceStack(StackCache):
             for nm in ("khi", "vhi", "klo", "vlo", "kg8", "vg8"):
                 setattr(self, nm, pin(getattr(self, nm)))
             torch.cuda.empty_cache()
-        self.win = {}                     # window index -> [k (W, Hkv, D) bf16 host, v, filled]
-        self.S = {}                       # window index -> (sum of q q^T (Hkv, D, D), count) of its prefill queries
-        self.S_all = [torch.zeros(Hkv, D, D, device=device), 0]
-        self.cl_end = 0                   # end of the last clustered window
-        self.clustered = set()            # clustered window indices (a rollback inside one is refused)
-        self.keep_contig = set()          # windows never clustered (the session's pinned system-prompt boundary)
-        self.perm = {}                    # window -> (Hkv, n) storage order (diagnostics: needle pages)
+        self.S_all = [torch.zeros(Hkv, D, D, device=device), 0]   # sum of q q^T over the prefill queries (every 4th)
+        self.reset_glance()
         self.name = f"glance rho={rho:g} {heads} rank{RK} sigma{SIG:g} s{sbits} " + (f"clustered/{cluster_win}" if cluster_win
                                                                              else "contiguous")
 
@@ -118,101 +115,114 @@ class GlanceStack(StackCache):
             self.sq[:, p0:p1] = c[..., 0::2] | (c[..., 1::2] << 4)       # channel 2j: low nibble, 2j + 1: high
             self.ss[:, p0:p1] = sc[..., 0]
         if hold and self.cluster_win:
-            W = self.cluster_win
-            for w in range(a // W, (b - 1) // W + 1):
-                s, e = max(a, w * W), min(b, (w + 1) * W)
-                if w not in self.win:
-                    self.win[w] = [torch.empty(W, self.Hkv, D, dtype=torch.bfloat16),
-                                   torch.empty(W, self.Hkv, D, dtype=torch.bfloat16), 0]
-                kw, vw, _ = self.win[w]
-                kw[s - w * W:e - w * W].copy_(kx[s - a:e - a])
-                vw[s - w * W:e - w * W].copy_(vx[s - a:e - a])
-                self.win[w][2] = max(self.win[w][2], e - w * W)
+            if b > self.cl_start:                                         # tokens not yet clustered: held (host bf16)
+                s0 = max(a, self.cl_start)
+                self.held.append((s0, kx[s0 - a:].to("cpu", torch.bfloat16), vx[s0 - a:].to("cpu", torch.bfloat16)))
             self._maybe_cluster()                                         # (not from the re-encode itself)
         elif self.mem:
             self._mem_invalidate()                                        # re-encoded pages: cached copies are stale
 
+    def reset_glance(self):
+        self.held = []                    # [(first position, k (n, Hkv, D) bf16 host, v)] from cl_start on
+        self.cl_start = BLK               # first position not yet clustered (page 0 is never a candidate)
+        self.segs = []                    # clustered segments [(s, e)]: stored in cluster order
+        self.pins = set()                 # segments never straddle these positions (rollback targets kept legal)
+        self.perm = {}                    # segment start -> (Hkv, e - s) storage order (diagnostics)
+        self.S_all[0].zero_()
+        self.S_all[1] = 0
+
     def observe_q(self, q, c0):
-        """prefill queries (Hq, T, D) post-RoPE at positions c0 ..: every 4th position's q q^T, summed over each KV
-        head's group, per cluster window (Glance's metric: the group's mean of E[q q^T] over every-4th queries)"""
+        """prefill queries (Hq, T, D) post-RoPE at positions c0 ..: every 4th position's q q^T summed over each KV
+        head's group (Glance's clustering metric: the group's mean of E[q q^T] over the prefill's every-4th queries)"""
         if not self.cluster_win:
             return
         T = q.shape[1]
-        pos = torch.arange(c0, c0 + T)
-        keep = (pos % 4 == 0).nonzero()[:, 0]
+        keep = torch.arange((-c0) % 4, T, 4, device=q.device)
         if len(keep) == 0:
             return
-        W = self.cluster_win
-        qk = q[:, keep.to(q.device)].float().view(self.Hkv, G, len(keep), D)
-        wins = (pos[keep] // W)
-        for w in wins.unique().tolist():
-            sel = (wins == w).nonzero()[:, 0].to(q.device)
-            x = qk[:, :, sel].reshape(self.Hkv, -1, D)
-            s = x.transpose(1, 2) @ x
-            cur = self.S.setdefault(w, [torch.zeros_like(s), 0])
-            cur[0] += s
-            cur[1] += x.shape[1]
-            self.S_all[0] += s
-            self.S_all[1] += x.shape[1]
+        x = q[:, keep].float().reshape(self.Hkv, -1, D)
+        self.S_all[0] += x.transpose(1, 2) @ x
+        self.S_all[1] += x.shape[1]
 
-    def _maybe_cluster(self):
+    def end_prefill(self):
+        """after a prefill call: the retired remainder is clustered too if it holds at least MIN_SEG tokens (Glance
+        clusters every page older than the window at the first decode row)"""
+        if self.cluster_win:
+            self._maybe_cluster(force=True)
+
+    MIN_SEG = 4096
+
+    def _held(self, s0, e):
+        ks, vs = [], []
+        for a, k, v in self.held:
+            lo, hi = max(a, s0), min(a + len(k), e)
+            if hi > lo:
+                ks.append(k[lo - a:hi - a]); vs.append(v[lo - a:hi - a])
+        k, v = torch.cat(ks), torch.cat(vs)
+        assert len(k) == e - s0, (s0, e, len(k))
+        return k.to(self.dev).float(), v.to(self.dev).float()
+
+    def _drop_held(self, e):
+        out = []
+        for a, k, v in self.held:
+            if a + len(k) <= e:
+                continue
+            if a < e:
+                k, v, a = k[e - a:], v[e - a:], e
+            out.append((a, k, v))
+        self.held = out
+
+    def _maybe_cluster(self, force=False):
         W = self.cluster_win
-        for w in sorted(self.win):
-            kw, vw, filled = self.win[w]
-            if filled < W or self.raw0 < (w + 1) * W:
-                continue
-            if w in self.keep_contig:
-                del self.win[w]
-                self.S.pop(w, None)
-                continue
-            r0 = max(w * W, BLK)                                          # page 0 stays (exact, never a candidate)
-            P = ((w + 1) * W - r0) // BLK
-            Sw, n = self.S.get(w, (None, 0))
-            if n < 64:
-                Sw, n = self.S_all
-            kx = kw[r0 - w * W:].to(self.dev)
-            vx = vw[r0 - w * W:].to(self.dev)
+        while True:
+            ready = min(self.raw0, self.n_comp) // BLK * BLK               # retired from the raw tail, encoded
+            avail = ready - self.cl_start
+            if avail >= W:
+                e = self.cl_start + W
+            elif force and avail >= self.MIN_SEG:
+                e = ready
+            else:
+                return
+            e = min([e] + [p for p in self.pins if self.cl_start < p < e])
+            s0 = self.cl_start
+            P = (e - s0) // BLK
             if P >= 3:
+                kx, vx = self._held(s0, e)
+                n = self.S_all[1]
                 perm = []
                 for h in range(self.Hkv):
                     if n > 0:
-                        ev, EV = torch.linalg.eigh((Sw[h] / n).double().cpu())
+                        ev, EV = torch.linalg.eigh((self.S_all[0][h] / n).double().cpu())
                         QM = (EV @ torch.diag(ev.clamp_min(0).sqrt()) @ EV.T).float().to(self.dev)
                     else:
                         QM = torch.eye(D, device=self.dev)
-                    X = kx[:, h].float() @ QM
-                    lab = gm.balanced_kmeans_lean(X, P, BLK, **gm.KMEANS) if hasattr(gm, "KMEANS") else \
-                        gm.balanced_kmeans_lean(X, P, BLK)
+                    lab = gm.balanced_kmeans_lean(kx[:, h] @ QM, P, BLK, **gm.KMEANS)
                     perm.append(torch.argsort(lab, stable=True))
-                perm = torch.stack(perm)                                  # (Hkv, n)
+                perm = torch.stack(perm)                                  # (Hkv, e - s0)
                 hidx = torch.arange(self.Hkv, device=self.dev)[None]
-                kx, vx = kx[perm.t(), hidx], vx[perm.t(), hidx]
-                self.perm[w] = (r0, perm.cpu())
-                self._encode(r0, (w + 1) * W, kx, vx, hold=False)
-                self.clustered.add(w)
-            self.cl_end = max(self.cl_end, (w + 1) * W)
-            del self.win[w]
-            self.S.pop(w, None)
+                self._encode(s0, e, kx[perm.t(), hidx], vx[perm.t(), hidx], hold=False)
+                self.perm[s0] = perm.cpu()
+                self.segs.append((s0, e))
+            self._drop_held(e)
+            self.cl_start = e
 
     def rollback_ok(self, n):
-        """can the cache be cut back to n tokens? not inside a clustered window (its tokens are stored permuted)"""
-        W = self.cluster_win
-        return not W or n % W == 0 or (n // W) not in self.clustered
+        """can the cache be cut back to n tokens? not strictly inside a clustered segment (stored permuted)"""
+        return all(not (s0 < n < e) for s0, e in self.segs)
 
     def rolled_back(self, n):
-        """after a cut to n: windows from n on are positional again once re-appended"""
+        """after a cut to n: segments past n are gone (their positions are re-appended positionally)"""
         if self.mem:
             self._mem_invalidate()
-        W = self.cluster_win
-        if W:
-            self.clustered = {w for w in self.clustered if (w + 1) * W <= n}
-            self.cl_end = max(((w + 1) * W for w in self.clustered), default=0)
-            self.perm = {w: v for w, v in self.perm.items() if w in self.clustered}
+        self.segs = [(s0, e) for s0, e in self.segs if e <= n]
+        self.perm = {s0: p for s0, p in self.perm.items() if any(s0 == a for a, _ in self.segs)}
+        if self.cl_start > n:
+            self.cl_start = max([BLK] + [e for _, e in self.segs])
+        self.held = [(a, k[:max(0, n - a)], v[:max(0, n - a)]) for a, k, v in self.held if a < n]
 
     def pin_contiguous(self, n):
-        """keep the window holding position n contiguous (a rollback to n, e.g. the shared system prompt, stays legal)"""
-        if self.cluster_win and n % self.cluster_win:
-            self.keep_contig.add(n // self.cluster_win)
+        """segments never straddle position n (a rollback to n, e.g. the shared system prompt, stays legal)"""
+        self.pins.add(n)
 
     # ---------------------------------------------------------------------------------------- memory mode
     PLANES = ("khi", "klo", "vhi", "vlo", "kg8", "vg8", "kmu", "vmu")

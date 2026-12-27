@@ -67,23 +67,33 @@ def test_sum_rule_formula():
     assert torch.allclose(sc[:, 1:].double(), want, rtol=1e-4, atol=1e-4)
 
 
-def test_cluster_window_is_a_permutation():
+def test_cluster_segments():
+    """a full window clusters as soon as it is retired; the end of a prefill clusters the retired rest (>= MIN_SEG);
+    a segment is stored as a permutation; rollbacks only at segment edges; pins cut segments"""
     torch.manual_seed(2)
     c = _cache(heads="sum", cluster_win=1024)
-    T = 1024 + 512
+    c.MIN_SEG = 256
+    T = 2048
     k = torch.randn(T, 2, 256).bfloat16().float()             # the engine's keys are bf16
     v = torch.randn(T, 2, 256).bfloat16().float()
-    q = torch.randn(16, T, 256)
-    c.observe_q(q, 0)
+    c.observe_q(torch.randn(16, T, 256), 0)
+    c.pin_contiguous(1536)
     for a in range(0, T, 128):
-        c.raw0 = max(0, a - 256)
+        c.raw0 = c.n_comp = max(0, a - 128)
         c._encode(a, a + 128, k[a:a + 128], v[a:a + 128])
-    assert 0 in c.clustered and c.cl_end == 1024 and 0 not in c.win
-    r0, perm = c.perm[0]
-    assert r0 == 128 and sorted(perm[0].tolist()) == list(range(1024 - 128))
-    mu_ref = k[128:1024, 0][perm[0]].view(-1, 128, 256).mean(1)
-    assert torch.allclose(c.smu[0, 1:8], mu_ref, atol=1e-5)
-    assert c.rollback_ok(1024) and c.rollback_ok(1100) and not c.rollback_ok(500)
+        c.n_comp = a + 128
+    assert c.segs == [(128, 1152)]
+    c.raw0 = 1920
+    c.end_prefill()
+    assert c.segs == [(128, 1152), (1152, 1536), (1536, 1920)]
+    perm = c.perm[128]
+    assert sorted(perm[0].tolist()) == list(range(1024))
+    mu_ref = k[128:1152, 0][perm[0]].view(-1, 128, 256).mean(1)
+    mu, _ = c._summ()
+    assert torch.allclose(mu[0, 1:9], mu_ref, atol=1e-5)
+    assert c.rollback_ok(1152) and c.rollback_ok(1536) and not c.rollback_ok(500) and c.rollback_ok(2000)
+    c.rolled_back(1536)
+    assert c.segs == [(128, 1152), (1152, 1536)] and c.cl_start == 1536
 
 
 def test_s4_summaries_are_glance_qsym():

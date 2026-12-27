@@ -381,6 +381,9 @@ class MoeRunner(Runner):
             if keep_last and not collect:                # only the last keep_last rows are kept
                 tail = torch.cat(hid)[-keep_last:]
                 hid = [tail]
+        for c in (self.comp or {}).values():
+            if hasattr(c, "end_prefill"):
+                c.end_prefill()                          # glance: cluster the retired remainder of this prompt
         last = self.logits_np(hid[-1][-1:])[0]
         snap = dict(lin=lin, T=T, last_logits=last, kv=self.kv_state())
         if collect:

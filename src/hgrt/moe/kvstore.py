@@ -21,9 +21,10 @@ def append_rows(c, k, v):
 
 def reset(c):
     c.n = c.n_comp = c.raw0 = 0
-    if hasattr(c, "cl_end"):                                 # glance: clustered windows / held tokens start over
-        c.cl_end, c.win, c.S, c.perm, c.clustered = 0, {}, {}, {}, set()
-        c.S_all = [torch.zeros_like(c.S_all[0]), 0]
+    if hasattr(c, "reset_glance"):                           # glance: clustered segments / held tokens start over
+        c.reset_glance()
+        if getattr(c, "mem", False):
+            c._mem_invalidate()
 
 
 def state(c):
@@ -45,10 +46,6 @@ def load(c, s):
         raise ClusteredRollback(f"rollback to {s[0]} inside a clustered window")
     if hasattr(c, "rolled_back"):
         c.rolled_back(s[0])
-    if getattr(c, "win", None):                              # held window tokens past the new length are stale
-        W = c.cluster_win
-        for w, e in list(c.win.items()):
-            e[2] = min(e[2], max(0, s[1] - w * W))
     c.n, c.n_comp, c.raw0, k, v = s
     c.kraw[:len(k)].copy_(k)
     c.vraw[:len(v)].copy_(v)
