@@ -63,6 +63,8 @@ class MoeConfig:
     glance_heads: str = "sum"        # glance: GQA group rule, "sum" of normalised masses (GLANCE) or "max"
     cluster_win: int = 16384         # glance: tokens per clustering window (0: contiguous pages)
     summary_bits: int = 32           # glance: page summaries fp32 (GLANCE default) or 4 ("s4", 8x smaller)
+    kv_mem: bool = False             # glance memory mode: code planes in pinned host memory, LRU page cache in VRAM
+    mem_cache: float = 1.5           # memory mode: cache slots per KV head = mem_cache x the kept pages
     kv_offload: bool = False         # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
     exact_read: int = 1024           # attention is read exactly while the context is at most this long
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
@@ -75,7 +77,8 @@ class MoeConfig:
         rho = int(round(self.keep * 100))
         if self.sparsepage and self.foveakv:
             if self.page_read == "glance":
-                return f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}" + ("-off" if self.kv_offload else "")
+                return f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}" + ("-off" if self.kv_offload else "") + \
+                    (f"-mem{self.mem_cache:g}" if self.kv_mem else "")
             return f"stack{rho}" + ("-off" if self.kv_offload else "")
         if self.sparsepage:
             return f"sparsepage{rho}"
@@ -232,7 +235,8 @@ class MoeRunner(Runner):
                 from .glance_stack import GlanceStack
                 mk = lambda: GlanceStack(self.Hkv, cap, rho=self.mc.keep, heads=self.mc.glance_heads,
                                          cluster_win=self.mc.cluster_win, offload=self.mc.kv_offload,
-                                         sbits=self.mc.summary_bits)
+                                         sbits=self.mc.summary_bits, mem=self.mc.kv_mem,
+                                         mem_cache=self.mc.mem_cache)
             else:
                 mk = lambda: make_cache(name, self.Hkv, cap)
             self.comp = {i: mk() for i in self.attn_ids}

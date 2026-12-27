@@ -18,7 +18,11 @@ exact window and the combine are StackCache's own:
               depend on storage order. A window is clustered once the raw tail has left it; tokens are held (host,
               bf16) until then. A rollback into a clustered window is refused (kvstore.load raises): re-prefill.
 
-Options: heads "sum" (default) | "max" (the SparsePage paper's group rule); cluster_win 0 = contiguous pages."""
+Options: heads "sum" (default) | "max" (the SparsePage paper's group rule); cluster_win 0 = contiguous pages;
+sbits 32 | 4 (s4 summaries); mem: memory mode (the paper's second runtime mode) -- every code plane in pinned host
+memory, the GPU holds the summaries, block means, page 0, the raw window and an LRU cache of mem_cache x the kept set
+per KV head; the kept pages that miss it are fetched zero-copy inside the decode graph (glance_ops page_cache =
+glance_cache_k, fetch_planes), then the unchanged pass kernel reads the slots (page ids remapped to slot ids)."""
 import math
 
 import torch
@@ -65,7 +69,8 @@ def summarize(k, rk=RK, iters=6):
 
 
 class GlanceStack(StackCache):
-    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, heads="sum", cluster_win=16384, offload=False, sbits=32):
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, heads="sum", cluster_win=16384, offload=False, sbits=32,
+                 mem=False, mem_cache=1.5):
         assert V2, "the Glance stack runs on FoveaKV codec v2"
         assert heads in ("sum", "max"), heads
         super().__init__(Hkv, Tmax, device, rho=rho, cov=True, bound=False, sig=SIG, offload=offload)
@@ -82,6 +87,12 @@ class GlanceStack(StackCache):
             self.ss = torch.zeros(Hkv, npg, RK + 1, dtype=torch.float16, device=device)
         self.lamres = torch.zeros(Hkv, npg, RK + 1, device=device)
         self.kmx = self.kmn = torch.zeros(1, 1, D, dtype=torch.float16, device=device)   # no cap: never read
+        self.mem, self.mem_cache = mem, mem_cache
+        if mem:                           # memory mode: every code plane in pinned host memory (written by _encode)
+            pin = lambda t: torch.zeros(t.shape, dtype=t.dtype).pin_memory()
+            for nm in ("khi", "vhi", "klo", "vlo", "kg8", "vg8"):
+                setattr(self, nm, pin(getattr(self, nm)))
+            torch.cuda.empty_cache()
         self.win = {}                     # window index -> [k (W, Hkv, D) bf16 host, v, filled]
         self.S = {}                       # window index -> (sum of q q^T (Hkv, D, D), count) of its prefill queries
         self.S_all = [torch.zeros(Hkv, D, D, device=device), 0]
@@ -118,6 +129,8 @@ class GlanceStack(StackCache):
                 vw[s - w * W:e - w * W].copy_(vx[s - a:e - a])
                 self.win[w][2] = max(self.win[w][2], e - w * W)
             self._maybe_cluster()                                         # (not from the re-encode itself)
+        elif self.mem:
+            self._mem_invalidate()                                        # re-encoded pages: cached copies are stale
 
     def observe_q(self, q, c0):
         """prefill queries (Hq, T, D) post-RoPE at positions c0 ..: every 4th position's q q^T, summed over each KV
@@ -188,6 +201,8 @@ class GlanceStack(StackCache):
 
     def rolled_back(self, n):
         """after a cut to n: windows from n on are positional again once re-appended"""
+        if self.mem:
+            self._mem_invalidate()
         W = self.cluster_win
         if W:
             self.clustered = {w for w in self.clustered if (w + 1) * W <= n}
@@ -198,6 +213,66 @@ class GlanceStack(StackCache):
         """keep the window holding position n contiguous (a rollback to n, e.g. the shared system prompt, stays legal)"""
         if self.cluster_win and n % self.cluster_win:
             self.keep_contig.add(n // self.cluster_win)
+
+    # ---------------------------------------------------------------------------------------- memory mode
+    PLANES = ("khi", "klo", "vhi", "vlo", "kg8", "vg8", "kmu", "vmu")
+
+    def graph_setup(self, ns_win=4):
+        super().graph_setup(ns_win)
+        if self.mem:
+            self._mem_setup()
+
+    def _mem_setup(self):
+        """per KV head: C = mem_cache x the largest kept set slots of every plane, LRU tables (glance_cache_k)"""
+        npg_cap = self.cap // BLK
+        m_max = min(npg_cap, max(1, math.ceil(self.rho * npg_cap)))
+        C = self.C = min(npg_cap, max(m_max + 1, math.ceil(self.mem_cache * m_max)))
+        dev, H = self.dev, self.Hkv
+        self.slot = {}
+        for nm in self.PLANES:
+            t = getattr(self, nm)                                         # (Hkv, cap, ...) or means (Hkv, npg, D)
+            rows = C if nm.endswith("mu") else C * BLK
+            self.slot[nm] = torch.zeros((H, rows) + tuple(t.shape[2:]), dtype=t.dtype, device=dev)
+        i32 = lambda *s_, v=0: torch.full(s_, v, dtype=torch.int32, device=dev)
+        self.page_slot, self.slot_page, self.slot_stamp = i32(H, npg_cap, v=-1), i32(H, C, v=-1), i32(H, C, v=-1)
+        self.pused, self.stepc = i32(H, npg_cap), i32(H, 1)
+        self.lru_key = torch.zeros(H, C, device=dev)
+        self.miss, self.nmiss = i32(H, 2 * npg_cap), i32(H, 1)
+        self.pcie = torch.zeros(4, dtype=torch.int64, device=dev)        # [0]: fetched page bytes (all heads)
+        self.np_dev = i32(1)
+        self.slot_sel = i32(H, m_max)
+        self.rb = []
+        for nm in self.PLANES:
+            t = self.slot[nm]
+            per = t[0].numel() // (C if nm.endswith("mu") else C) * t.element_size()   # bytes per page (one head)
+            self.rb.append(per)
+        self.rec_bytes = sum(self.rb)
+        gs = self._gs_args(1, 1, self.k16, self.v16)
+        gs.update({nm: self.slot[nm] for nm in self.PLANES})
+        self.gs_mem = gs
+
+    def _mem_invalidate(self):
+        if getattr(self, "page_slot", None) is not None:
+            self.page_slot.fill_(-1); self.slot_page.fill_(-1); self.slot_stamp.fill_(-1); self.pused.zero_()
+
+    def _mem_fetch(self, n_dev):
+        """selected pages (self._sel[:, :npsel]) -> resident slots (misses fetched zero-copy), slot ids in slot_sel"""
+        ex = gm.gext()
+        npg_cap = self.cap // BLK
+        torch.floor_divide(n_dev, BLK, out=self.np_dev) if n_dev.dtype == torch.int32 else \
+            self.np_dev.copy_(n_dev // BLK)
+        for h in range(self.Hkv):
+            ex.page_cache(self._sel[h], self.np_dev, npg_cap, self.page_slot[h], self.slot_page[h], self.slot_stamp[h],
+                          self.pused[h], self.stepc[h], self.lru_key[h], self.miss[h], self.nmiss[h], self.rec_bytes,
+                          self.pcie)
+            ex.fetch_planes([getattr(self, nm)[h] for nm in self.PLANES], [self.slot[nm][h] for nm in self.PLANES],
+                            self.rb, self.miss[h], self.nmiss[h], 64)
+        m = self.slot_sel.shape[1]
+        self.slot_sel.copy_(self.page_slot.gather(1, self._sel[:, :m].long()).clamp_min(0).int())
+
+    def mem_stats(self):
+        """fetched bytes so far (all heads): the PCIe page traffic"""
+        return int(self.pcie[0]) if self.mem and hasattr(self, "pcie") else 0
 
     # ---------------------------------------------------------------------------------------- scores
     def _psc(self, q, npg_live, base_fn):
@@ -261,8 +336,13 @@ class GlanceStack(StackCache):
 
         self._psc(q, self.npg_dev, base)
         re.select(self._scores, npg_cap, self.m_max, self._sel, self.npg_dev, float(self.rho), self.ntok_dev)
-        fg.run_pass(1, qr, self.Hkv, self.cap, 0, self.m_max * BLK, None, self.tpb_g, 0, self.p1_g, pages=self._sel,
-                    n_dev=self.ntok_dev, **self.gs_g)
+        if self.mem:
+            self._mem_fetch(self.ntok_dev)
+            fg.run_pass(1, qr, self.Hkv, self.C * BLK, 0, self.m_max * BLK, None, self.tpb_g, 0, self.p1_g,
+                        pages=self.slot_sel, n_dev=self.ntok_dev, **self.gs_mem)
+        else:
+            fg.run_pass(1, qr, self.Hkv, self.cap, 0, self.m_max * BLK, None, self.tpb_g, 0, self.p1_g, pages=self._sel,
+                        n_dev=self.ntok_dev, **self.gs_g)
         from ..kernels import ops
         ns = self.ns_win
         ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)

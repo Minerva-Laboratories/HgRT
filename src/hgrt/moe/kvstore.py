@@ -57,15 +57,16 @@ def load(c, s):
 def decode(c, name, a, b):
     """tokens [a, b) (multiples of 128) of the codes at 4 bits, fp32 (Hkv, b - a, D) in the cache's rotated domain"""
     Hkv = c.Hkv
-    hi = getattr(c, name + "hi")[:, a:b]
-    lo = getattr(c, name + "lo")[:, a:b].to(hi.device, non_blocking=True)    # offload: pinned host -> GPU
+    dev = c.kraw.device                                      # memory mode / offload: planes in pinned host memory
+    hi = getattr(c, name + "hi")[:, a:b].to(dev, non_blocking=True)
+    lo = getattr(c, name + "lo")[:, a:b].to(dev, non_blocking=True)
     sh = torch.arange(0, 8, 2, device=hi.device, dtype=torch.uint8)
     codes = ((((hi[..., None] >> sh) & 3) << 2) | ((lo[..., None] >> sh) & 3)).view(Hkv, b - a, -1)
     lev = (c.k16 if name == "k" else c.v16).to(hi.device)
     y = lev.index_select(0, codes.flatten().int()).view(codes.shape)
     gl = c.glut[name].view(-1, c.glut_stride or c.glut[name].shape[-1])
     h = torch.arange(Hkv, device=hi.device)[:, None] if c.glut_stride else 0
-    y *= gl[h, getattr(c, name + "g8")[:, a:b].long()][..., None]
+    y *= gl[h, getattr(c, name + "g8")[:, a:b].to(dev, non_blocking=True).long()][..., None]
     y += getattr(c, name + "mu")[:, a // BLK:b // BLK].float().repeat_interleave(BLK, 1)
     return y
 

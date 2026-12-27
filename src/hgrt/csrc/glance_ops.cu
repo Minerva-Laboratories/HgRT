@@ -1101,6 +1101,21 @@ __global__ void __launch_bounds__(256) glance_fetch_k(const uint8_t* hrec, uint8
   }
 }
 
+// fetch for plane-separated layouts (the MoE stack's FoveaKV pages): miss i copies page miss[2 i] of each plane j
+// (src[j] + page * rb[j], pinned host read zero-copy, or device) to slot miss[2 i + 1] (dst[j] + slot * rb[j])
+struct Planes { const uint8_t* src[8]; uint8_t* dst[8]; int rb[8]; int n; };
+__global__ void __launch_bounds__(256) fetch_planes_k(Planes P, const int* __restrict__ miss, const int* __restrict__ nmiss) {
+  const int n = nmiss[0];
+  for (int i = blockIdx.x; i < n; i += gridDim.x) {
+    const size_t sp = miss[2 * i], dp = miss[2 * i + 1];
+    for (int j = 0; j < P.n; j++) {
+      const uint4* s = reinterpret_cast<const uint4*>(P.src[j] + sp * P.rb[j]);
+      uint4* d = reinterpret_cast<uint4*>(P.dst[j] + dp * P.rb[j]);
+      for (int k = threadIdx.x; k < P.rb[j] / 16; k += blockDim.x) d[k] = s[k];
+    }
+  }
+}
+
 template <typename T> T* ptr(const torch::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
 
 GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::vector<double>& f) {
@@ -1294,7 +1309,36 @@ void gather_rows(torch::Tensor src, torch::Tensor idx, torch::Tensor out) {
       reinterpret_cast<const uint4*>(src.data_ptr()), idx.data_ptr<long>(), reinterpret_cast<uint4*>(out.data_ptr()), n, (int)(B / 16));
 }
 
+// page cache of one row (one KV head of the MoE stack): glance_cache_k with M = 1 over plist[0 .. npsel[0]) (page ids
+// < NP); tables page_slot (NP), slot_page / slot_stamp (C, start -1), pused (NP), stepc (1), key (C); -> miss (2 NP)
+// (page, slot) pairs, nmiss; pcie[0] += nmiss * RB.
+void page_cache(torch::Tensor plist, torch::Tensor npsel, int64_t NP, torch::Tensor page_slot, torch::Tensor slot_page,
+                torch::Tensor slot_stamp, torch::Tensor pused, torch::Tensor stepc, torch::Tensor key, torch::Tensor miss,
+                torch::Tensor nmiss, int64_t RB, torch::Tensor pcie) {
+  TORCH_CHECK(plist.scalar_type() == torch::kInt && page_slot.numel() >= NP && pused.numel() >= NP && miss.numel() >= 2 * NP &&
+              key.numel() >= slot_page.numel() && slot_stamp.numel() == slot_page.numel(), "page_cache: arguments");
+  glance_cache_k<<<1, 1024, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      ptr<int>(plist), ptr<int>(npsel), 1, (int)NP, (int)slot_page.numel(), ptr<int>(page_slot), ptr<int>(slot_page),
+      ptr<int>(slot_stamp), ptr<int>(pused), ptr<int>(stepc), ptr<float>(key), ptr<int>(miss), ptr<int>(nmiss), (int)RB,
+      reinterpret_cast<unsigned long long*>(pcie.data_ptr()));
+}
+
+void fetch_planes(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vector<int64_t> rb, torch::Tensor miss,
+                  torch::Tensor nmiss, int64_t grid) {
+  TORCH_CHECK(src.size() == dst.size() && src.size() == rb.size() && src.size() <= 8, "fetch_planes: up to 8 planes");
+  Planes P;
+  P.n = (int)src.size();
+  for (int j = 0; j < P.n; j++) {
+    TORCH_CHECK(rb[j] % 16 == 0 && dst[j].is_cuda() && (src[j].is_cuda() || src[j].is_pinned()), "fetch_planes: plane ", j);
+    P.src[j] = reinterpret_cast<const uint8_t*>(src[j].data_ptr()); P.dst[j] = reinterpret_cast<uint8_t*>(dst[j].data_ptr());
+    P.rb[j] = (int)rb[j];
+  }
+  fetch_planes_k<<<(unsigned)grid, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(P, ptr<int>(miss), ptr<int>(nmiss));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("page_cache", &page_cache);
+  m.def("fetch_planes", &fetch_planes);
   m.def("glance_select", &glance_select);
   m.def("gather_rows", &gather_rows);
   m.def("glance_set_luts", &glance_set_luts);
