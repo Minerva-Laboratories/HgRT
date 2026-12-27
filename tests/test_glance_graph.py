@@ -21,8 +21,9 @@ def test_graph_attend_matches_eager(sbits, monkeypatch):
     q = (torch.randn(Hkv * G, D, device="cuda") * 2).to(torch.bfloat16)
     mk = lambda: GlanceStack(Hkv, 4096, "cuda", cluster_win=1024, sbits=sbits)
     a, b = mk(), mk()
+    qobs = torch.randn(Hkv * G, T, D, device="cuda")              # the same prefill queries for both caches
     for c in (a, b):
-        c.observe_q(torch.randn(Hkv * G, T, D, device="cuda"), 0)
+        c.observe_q(qobs, 0)
         kvstore.append_rows(c, k[:, :T], v[:, :T])
         c.end_prefill()
     assert a.segs, "clustered segments expected"
