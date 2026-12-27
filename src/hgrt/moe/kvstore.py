@@ -114,6 +114,134 @@ def attend_chunk(c, q, k, v):
         return (o / l[..., None]).reshape(Hkv * G, M, D)
 
 
+def decode_tok(c, name, h, tok):
+    """tokens tok ((n,) long, any order) of KV head h at 4 bits -> fp32 (n, D) in the cache's rotated domain: the rows
+    decode() gives for them (same expression), gathered instead of a contiguous range"""
+    hi_t = getattr(c, name + "hi")
+    dev = c.kraw.device
+    t_src = tok.to(hi_t.device)
+    hi = hi_t[h].index_select(0, t_src).to(dev, non_blocking=True)
+    lo = getattr(c, name + "lo")[h].index_select(0, t_src).to(dev, non_blocking=True)
+    sh = torch.arange(0, 8, 2, device=dev, dtype=torch.uint8)
+    codes = ((((hi[..., None] >> sh) & 3) << 2) | ((lo[..., None] >> sh) & 3)).view(len(tok), -1)
+    lev = (c.k16 if name == "k" else c.v16).to(dev)
+    y = lev.index_select(0, codes.flatten().int()).view(codes.shape)
+    gl = c.glut[name].view(-1, c.glut_stride or c.glut[name].shape[-1])
+    g8 = getattr(c, name + "g8")[h].index_select(0, t_src).to(dev, non_blocking=True).long()
+    y *= gl[h if c.glut_stride else 0, g8][..., None]
+    mu = getattr(c, name + "mu")[h]
+    y += mu.index_select(0, (tok // BLK).to(mu.device)).to(dev).float()
+    return y
+
+
+PF_STATS = dict(rows=0, cand_tokens=0, kept_tokens=0, union_tokens=0)   # glance prefill reads (all layers): per row
+                                                                         # x KV head, tokens of candidate pages / kept
+                                                                         # / decoded and multiplied (the union)
+
+
+def _segment(st, Q, K, V, j, mask=None):
+    """online softmax: add keys K / values V (n, D) for queries Q (r, D) to partial sum j of st = [m, l, acc (2, r, D)].
+    Rows whose keys are all masked in this segment add nothing (their running max is kept finite-safe)."""
+    m, l, acc = st
+    s = Q @ K.t()
+    if mask is not None:
+        s.masked_fill_(mask, -float("inf"))
+    mn = torch.maximum(m, s.amax(-1))
+    ms = torch.where(torch.isinf(mn), torch.zeros_like(mn), mn)      # all -inf so far: subtract 0 (no NaN)
+    f = torch.exp(m - ms)
+    p = s.sub_(ms[:, None]).exp_()
+    st[1] = l * f + p.sum(-1)
+    st[0] = mn
+    acc.mul_(f[None, :, None])
+    acc[j].addmm_(p, V)
+
+
+def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
+    """The final Glance read for a prefill chunk (MoeConfig.pf_read "glance"): attend_chunk's inputs and output, but
+    each (row, KV head) reads only its kept pages, selected by the decode read's own rule (GlanceStack._psc: summaries,
+    sigma, 'sum' / 'max' group rule with the row's exact base lse; m = the cache's n_open()).
+
+    Chunk-start rule (as HgRT's compressed MLA prefill): the candidate pages are 1 .. npg - 1 of the cache as it stands
+    at the chunk's first position (those attend_chunk decodes); the exact part is page 0 + the cache's raw tail + the
+    chunk itself (causal), read by every row. Rows are processed in blocks of `rows`; per block and KV head, the union of
+    its rows' kept pages is decoded once (slice_tok tokens at a time) and the (row, page) pairs not kept are masked.
+    Same online-softmax order as attend_chunk (coded slices, then the exact part), so with every page kept it reads what
+    attend_chunk reads. q (Hkv * G, M, D), k, v (Hkv, M, D) post-RoPE -> (Hkv * G, M, D) fp32; the caller appends k, v."""
+    from .glance_stack import LN128, RK, SIG
+    Hkv, M, D = k.shape
+    G = q.shape[0] // Hkv
+    npg, mk = c._npg(), c.n_open()
+    if mk == 0:
+        return attend_chunk(c, q, k, v)
+    P = npg - 1                                                    # candidate pages 1 .. npg - 1
+    dev = q.device
+    with torch.autocast("cuda", enabled=False):
+        qe = q.float().reshape(Hkv, G, M, D) * (D ** -0.5)
+        nt = c.n - c.raw0
+        kx = [c.kraw[:nt].transpose(0, 1).float(), k.float()]
+        vx = [c.vraw[:nt].transpose(0, 1).float(), v.float()]
+        if c.raw0 > 0:
+            kx.insert(0, c.kfirst.transpose(0, 1).float())
+            vx.insert(0, c.vfirst.transpose(0, 1).float())
+        kx, vx = torch.cat(kx, 1), torch.cat(vx, 1)                # (Hkv, E, D)
+        E = kx.shape[1]
+        col = torch.arange(E, device=dev) - (E - M)
+        mu_, U_ = c._summ()
+        mu_, U_ = mu_[:, 1:npg], U_[:, 1:npg]
+        lam, nu = c.lamres[:, 1:npg, :RK], c.lamres[:, 1:npg, RK]
+        out = torch.empty(Hkv, G, M, D, device=dev)
+        st = PF_STATS
+        for r0 in range(0, M, rows):
+            r1 = min(M, r0 + rows)
+            b = r1 - r0
+            qb = qe[:, :, r0:r1].reshape(Hkv, G * b, D)                         # (head, row) pairs: index g * b + r
+            cmask = (col[None, :] > torch.arange(r0, r1, device=dev)[:, None]).repeat(G, 1)   # (G * b, E)
+            le = torch.bmm(qb, kx.transpose(1, 2)).masked_fill_(cmask[None], -float("inf"))
+            base = torch.logsumexp(le, -1).view(Hkv, G, b)                      # the row's exact part (decode: base)
+            qn2 = (qb * qb).sum(-1)
+            est = torch.empty(Hkv, G * b, P, device=dev)
+            for p0 in range(0, P, page_slice):                                  # _psc's estimate, page slices
+                p1 = min(P, p0 + page_slice)
+                y = torch.einsum("hgd,hprd->hgpr", qb, U_[:, p0:p1])
+                y2 = y * y
+                est[:, :, p0:p1] = torch.einsum("hgd,hpd->hgp", qb, mu_[:, p0:p1]) + SIG / 2 * (
+                    (lam[:, None, p0:p1] * y2).sum(-1) + nu[:, None, p0:p1] * (qn2[..., None] - y2.sum(-1)))
+            est = est.view(Hkv, G, b, P)
+            if c.heads == "max":
+                sc = est.amax(1)
+            else:
+                e = est + LN128
+                logZ = torch.logaddexp(base, torch.logsumexp(e, -1))
+                sc = torch.logsumexp(e - logZ[..., None], 1)                    # (Hkv, b, P)
+            del est
+            top = torch.topk(sc, mk, -1).indices
+            sel = torch.zeros(Hkv, b, P, dtype=torch.bool, device=dev).scatter_(-1, top, True)
+            st["rows"] += b * Hkv
+            st["cand_tokens"] += b * Hkv * P * BLK
+            st["kept_tokens"] += b * Hkv * mk * BLK
+            for h in range(Hkv):
+                qh = qb[h]
+                qr = qh @ c.Rt
+                s_ = [torch.full((G * b,), -float("inf"), device=dev), torch.zeros(G * b, device=dev),
+                      torch.zeros(2, G * b, D, device=dev)]
+                used = sel[h].any(0)
+                upg = used.nonzero().view(-1)                                   # kept by some row (page - 1)
+                every = bool(sel[h].all())
+                tok = ((upg[:, None] + 1) * BLK + torch.arange(BLK, device=dev)).reshape(-1)
+                st["union_tokens"] += b * len(tok)
+                for a in range(0, len(tok), slice_tok):
+                    t = tok[a:a + slice_tok]
+                    mask = None
+                    if not every:
+                        pi = upg[a // BLK:(a + len(t)) // BLK]
+                        mask = (~sel[h][:, pi]).repeat_interleave(BLK, -1).repeat(G, 1)   # (G * b, len(t))
+                    _segment(s_, qr, decode_tok(c, "k", h, t), decode_tok(c, "v", h, t), 0, mask)
+                _segment(s_, qh, kx[h], vx[h], 1, cmask)
+                o = s_[2][1] + s_[2][0] @ c.R
+                out[h, :, r0:r1] = (o / s_[1][:, None]).view(G, b, D)
+        return out.reshape(Hkv * G, M, D)
+
+
 class _T:
     """a tensor inside a container, in host memory, with the device it came from"""
     def __init__(self, t):

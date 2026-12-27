@@ -67,6 +67,10 @@ class MoeConfig:
     mem_cache: float = 1.5           # memory mode: cache slots per KV head = mem_cache x the kept pages
     kv_offload: bool = False         # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
     exact_read: int = 1024           # attention is read exactly while the context is at most this long
+    pf_read: str = "dense"           # compressed prefill attention: "dense" = every coded page (O(T^2)); "glance" = each
+                                     # (row, KV head) reads only its kept pages by the decode read's rule
+                                     # (kvstore.attend_chunk_glance; chunk-start rule). Option until the GPU gate.
+    pf_rows: int = 128               # glance prefill: rows per block (one decoded page union per block and KV head)
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
@@ -285,6 +289,15 @@ class MoeRunner(Runner):
     def kv_state(self):
         return None if self.comp is None else {i: kvstore.state(c) for i, c in self.comp.items()}
 
+    def _pf_read(self, c, q, k, v):
+        if self.mc.pf_read == "glance":
+            if not hasattr(c, "_psc"):
+                raise ValueError(f"pf_read glance needs the glance page read, got {c.name!r}")
+            return kvstore.attend_chunk_glance(c, q, k, v, rows=self.mc.pf_rows)
+        if self.mc.pf_read != "dense":
+            raise ValueError(f"pf_read: dense | glance, got {self.mc.pf_read!r}")
+        return kvstore.attend_chunk(c, q, k, v)
+
     def _attn_chunk(self, a, x, cos, sin, i, c0):
         """gated attention of the chunk x (1, T, H) at positions c0 ...; its K/V are stored."""
         T, hd, st = x.shape[1], self.hd, self.stores[i]
@@ -309,7 +322,7 @@ class MoeRunner(Runner):
             o = []
             with off():
                 for s, e in zip(cuts, cuts[1:]):
-                    o.append(kvstore.attend_chunk(self.comp[i], q[0, :, s:e], k[:, s:e], v[:, s:e]).to(torch.bfloat16))
+                    o.append(self._pf_read(self.comp[i], q[0, :, s:e], k[:, s:e], v[:, s:e]).to(torch.bfloat16))
                     kvstore.append_rows(self.comp[i], k[:, s:e], v[:, s:e])
             o = torch.cat(o, 1)
         if self.comp is not None and c0 + T <= self.mc.exact_read:
