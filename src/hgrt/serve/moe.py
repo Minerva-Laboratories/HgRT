@@ -56,6 +56,10 @@ class MoeSession:
         while len(self.states) > STATES + (self.pinned in self.states):
             del self.states[min(k for k in self.states if k != self.pinned)]
 
+    def _rollback_ok(self, k):
+        from ..moe import kvstore
+        return all(kvstore.rollback_ok(c, k) for c in (getattr(self.r, "comp", None) or {}).values())
+
     def _extend(self, toks, fill_vram=True):
         n = len(self.tokens)
         snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n, kv=self.kv) if n else None, fill_vram=fill_vram,
@@ -76,7 +80,7 @@ class MoeSession:
             common += 1
         common = min(common, len(prompt) - 1)          # the last token is always fed: its logits are needed
         if common < len(self.tokens):
-            back = max((k for k in self.states if k <= common), default=0)
+            back = max((k for k in self.states if k <= common and self._rollback_ok(k)), default=0)
             lin = None
             if back:
                 lin, self.kv = _move(self.states[back][0].clone(), "cuda"), self.states[back][1]
@@ -93,6 +97,9 @@ class MoeSession:
             f = first // C * C                         # the system prompt and tools: shared by every conversation
             self._extend(prompt[n:f], fill_vram=False)
             self._save(f, pin=True)
+            for c in (getattr(self.r, "comp", None) or {}).values():
+                if hasattr(c, "pin_contiguous"):
+                    c.pin_contiguous(f)                # glance: the prefix's last window stays contiguous
             n = len(self.tokens)
         b = max((i for i in range(max(n, 1), len(prompt)) if prompt[i] == self.boundary_id), default=None)
         if b is not None:                              # saved at the chunk boundary at or before it: a prefill cut

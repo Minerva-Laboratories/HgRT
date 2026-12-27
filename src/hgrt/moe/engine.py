@@ -58,6 +58,10 @@ class MoeConfig:
     sparsepage: bool = True          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
     foveakv: bool = True             # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
     keep: float = 0.2
+    page_read: str = "glance"        # page selection: "glance" = the final read (moe.glance_stack: rank 8, sigma 1,
+                                     # 'sum' rule, clustered pages); "stack" = the older public SparsePage read (A/B)
+    glance_heads: str = "sum"        # glance: GQA group rule, "sum" of normalised masses (GLANCE) or "max"
+    cluster_win: int = 16384         # glance: tokens per clustering window (0: contiguous pages)
     kv_offload: bool = False         # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
     exact_read: int = 1024           # attention is read exactly while the context is at most this long
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
@@ -69,6 +73,8 @@ class MoeConfig:
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
         rho = int(round(self.keep * 100))
         if self.sparsepage and self.foveakv:
+            if self.page_read == "glance":
+                return f"glance{rho}-{self.glance_heads}-c{self.cluster_win}" + ("-off" if self.kv_offload else "")
             return f"stack{rho}" + ("-off" if self.kv_offload else "")
         if self.sparsepage:
             return f"sparsepage{rho}"
@@ -221,7 +227,13 @@ class MoeRunner(Runner):
         self.comp = None
         self._graphs_ga = None                        # its graphs read the caches being replaced
         if name != "bf16" and cap > self.mc.exact_read:
-            self.comp = {i: make_cache(name, self.Hkv, cap) for i in self.attn_ids}
+            if name.startswith("glance"):
+                from .glance_stack import GlanceStack
+                mk = lambda: GlanceStack(self.Hkv, cap, rho=self.mc.keep, heads=self.mc.glance_heads,
+                                         cluster_win=self.mc.cluster_win, offload=self.mc.kv_offload)
+            else:
+                mk = lambda: make_cache(name, self.Hkv, cap)
+            self.comp = {i: mk() for i in self.attn_ids}
             cap = -(-self.mc.exact_read // 128) * 128
         self.stores = {i: Store(self.Hkv, self.hd, cap) for i in self.attn_ids}
 
@@ -276,6 +288,8 @@ class MoeRunner(Runner):
         v = a.v_proj(x).view(1, T, -1, hd).transpose(1, 2)
         q, k = self.rope(q, k, cos, sin)
         k, v = k[0].to(torch.bfloat16), v[0].to(torch.bfloat16)
+        if self.comp is not None and hasattr(self.comp[i], "observe_q"):
+            self.comp[i].observe_q(q[0], c0)                 # glance: the clustering metric's prefill queries
         if self.comp is None or c0 + T <= self.mc.exact_read:
             st.put(k, v)
             o = self._prefill_attn(q, st, T, None)[0]

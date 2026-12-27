@@ -43,6 +43,7 @@ a = ap.parse_args()
 mc = MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads, prefill_chunk=a.prefill_chunk,
                graph_attend=False)
 mc.sparsepage, mc.foveakv, mc.keep = True, True, a.rho
+mc.page_read = "stack"                       # the diagnosis is of the older read (the final one is GlanceStack)
 R = MoeRunner(a.model, mc)
 enc = lambda s: R.tok.encode(s, add_special_tokens=False).ids
 book = enc(open(a.book).read())

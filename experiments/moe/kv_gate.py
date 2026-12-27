@@ -16,7 +16,8 @@ import torch
 from hgrt.deps import foveakv_gpu
 from hgrt.moe.engine import MoeConfig, MoeRunner
 
-ARMS = {"exact": (False, False), "sp+fkv": (True, True), "fkv": (False, True)}
+ARMS = {"exact": (False, False), "sp+fkv": (True, True), "fkv": (False, True), "sp+fkv-old": (True, True)}
+# sp+fkv: the final Glance read (moe.glance_stack); sp+fkv-old: the older public SparsePage read (hgrt.stack)
 FACTS = [("blue lantern", "48213"), ("iron orchard", "70954"), ("quiet harbor", "36180"), ("amber compass", "91527"),
          ("hollow bridge", "25469")]
 
@@ -79,6 +80,7 @@ def nll(lg, tok):
 
 for arm in a.arms.split(","):
     R.mc.sparsepage, R.mc.foveakv = ARMS[arm]
+    R.mc.page_read = "stack" if arm.endswith("-old") else "glance"
     name = R.mc.kv_read()
     R.free_kv()                                                # each read has its own prefill: codes or exact store
     torch.cuda.reset_peak_memory_stats()
