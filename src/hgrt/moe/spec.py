@@ -432,8 +432,8 @@ class Speculator:
         T, W = snap["T"], len(h)
         ids = snap["ids_last"]                                   # tokens T - W .. T - 1
         self.head.reset(T - W)
-        for a in range(0, W - 1, 512):
-            e = min(a + 512, W - 1)
+        for a in range(0, W - 1, 128):                          # 128 rows: the masked SDPA's transient is rows x 8K;
+            e = min(a + 128, W - 1)                              # 512 ran out of VRAM on a 2nd 32K prompt (k=2)
             self.head.forward(h[a:e], ids[a + 1:e + 1], np.arange(T - W + a, T - W + e))
 
     def _draft(self, h_rows, nxt, pos):

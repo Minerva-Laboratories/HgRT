@@ -61,8 +61,8 @@ def catchup_check(snap, ms=(1, 2, 4, 8), depth=4):
         for batched in (False, True):
             hd.reset(T - W)
             e0 = W - 1 - m
-            for a_ in range(0, e0, 512):
-                e = min(a_ + 512, e0)
+            for a_ in range(0, e0, 128):
+                e = min(a_ + 128, e0)
                 hd.forward(h[a_:e], ids[a_ + 1:e + 1], np.arange(T - W + a_, T - W + e))
             if batched:
                 lg, z = hd.forward(h[e0:W - 1], ids[e0 + 1:W], np.arange(T - W + e0, T - 1))
