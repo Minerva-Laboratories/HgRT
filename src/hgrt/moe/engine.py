@@ -46,11 +46,12 @@ class MoeConfig:
                                      # the expert slots are sized; they take the rest, are re-sized after each prefill
                                      # and shrink before one if the free VRAM fell below the margin
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
-    host_policy: str = "heat"
-    prefetch: int = 8                # next layer's predicted experts read ahead; 0 = off
+    host_policy: str = "lfuh"        # default since the 2026-12-27 decode gate (32 host slots, 4 prompts, same tokens):
+    prefetch: int = 4                # plain 9.09 / k=2 spec 9.95 tok/s vs heat + prefetch 8: 7.19 / 7.07
+                                     # (next layer's predicted experts read ahead; 0 = off)
     host_decay: float = 0.99         # host_policy "lfuh" (LFU with history): decay per token
-    cancel_prefetch: bool = False    # prefetches no token used are cancelled while still queued (never read)
-    demand_first: bool = False       # a layer's demand reads queue before the next layer's prefetches (priority
+    cancel_prefetch: bool = True     # prefetches no token used are cancelled while still queued (never read)
+    demand_first: bool = True        # a layer's demand reads queue before the next layer's prefetches (priority
                                      # queues in the loader and reader; a prefetch still queued when needed is promoted)
     cpu_kernel: str = "ggml"         # misses on the CPU: "ggml" vec_dot, or "vnni" (ours, repacked; see gate)
     prefetch_depth: int = 1          # layers ahead that are predicted from this layer's MoE input
