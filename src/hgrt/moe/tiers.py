@@ -148,8 +148,8 @@ class Tiers:
         self.stats["cpu_s"] += time.perf_counter() - t1
         return recs
 
-    def _place(self, layer, recs):
-        h, protect = self.host[layer], recs.keys()
+    def _place(self, layer, recs, keep=()):
+        h, protect = self.host[layer], set(recs) | set(keep)
         for e, r in recs.items():
             if e in h:
                 h.touch(e)
@@ -269,6 +269,82 @@ class Tiers:
         self._sweep(layer)
         return y
 
+    def chunk_gpu(self, layer, x, ids, p, group=32):
+        """chunk() with the experts on the GPU (ggml's quantised mul_mat): an expert holding a VRAM slot is used
+        where it is, the others are copied from host memory or NVMe into `group` staging slots, a group at a time,
+        while the next group is read."""
+        nt, d = x.shape
+        y = np.zeros((nt, d), np.float32)
+        used = [int(e) for e in np.unique(ids)]
+        tok = {e: np.nonzero(ids == e) for e in used}               # (tokens, route position)
+
+        def run(slots, holder, es):
+            t = time.perf_counter()
+            out = self.batch.run(holder, slots, [tok[e][0] for e in es])
+            a = 0
+            for e in es:
+                t_i, k_i = tok[e]
+                y[t_i] += out[a: a + len(t_i)] * p[t_i, k_i][:, None]
+                a += len(t_i)
+            self.stats["gpu_wait_s"] += time.perf_counter() - t
+
+        v = self.vram[layer]
+        on = [e for e in used if e in v]
+        st = self._stage(layer, group)
+        if not hasattr(self, "batch"):
+            self.batch = gpu.Batch(st)
+        self.batch.set_x(x)
+        if on:
+            for a in range(0, len(on), group):
+                es = on[a: a + group]
+                run([v[e] for e in es], self.slots[layer], es)
+            self.stats["vram"] += len(on)
+        off = [e for e in used if e not in v]
+        if not off:
+            return y
+        host = not self.fast                                        # "ggml" host records are the file's bytes
+        groups = [off[a: a + group] for a in range(0, len(off), group)]
+
+        def start(es):
+            """(resident?, record or its read) per expert"""
+            out = {}
+            for e in es:
+                if host and (layer, e) in self.data:
+                    out[e] = True, self.data[(layer, e)]
+                elif host:
+                    out[e] = False, self.flight[layer].pop(e, None) or self._submit(layer, e)
+                else:
+                    out[e] = False, self.reader.submit(layer, e)
+            return out
+
+        nxt = start(groups[0])
+        for g, es in enumerate(groups):
+            cur, nxt = nxt, start(groups[g + 1]) if g + 1 < len(groups) else {}
+            t = time.perf_counter()
+            recs = {}
+            for e, (hit, r) in cur.items():
+                self.stats["host" if hit else "miss"] += 1
+                recs[e] = r if hit else r.result()
+            self.stats["read_wait_s"] += time.perf_counter() - t
+            for j, e in enumerate(es):
+                st.load(j, recs[e])
+            run(list(range(len(es))), st, es)
+            if host:                        # the next group's resident records must survive these insertions
+                self._place(layer, recs, [e for e, (hit, _) in nxt.items() if hit])
+            else:
+                for r in recs.values():
+                    self.reader.release(r)
+        self._sweep(layer)
+        return y
+
+    def _stage(self, layer, group):
+        key = (tuple(self.types[layer]), self.h[layer])
+        if not hasattr(self, "stage"):
+            self.stage = {}
+        if key not in self.stage:
+            self.stage[key] = gpu.ExpertSlots(group, self.types[layer], h=self.h[layer])
+        return self.stage[key]
+
     def prefetch_all(self, layer, ids):
         f = self.flight[layer]
         for e in ids:
@@ -280,6 +356,8 @@ class Tiers:
     def close(self):
         self.loader.shutdown()
         self.work.shutdown()
-        for s in self.slots or []:
+        if hasattr(self, "batch"):
+            self.batch.close()
+        for s in list(self.slots or []) + list(getattr(self, "stage", {}).values()):
             s.close()
         self.reader.close()

@@ -227,3 +227,35 @@ def test_tiers_match_direct(table, kernel):
             p = rng.random((5, 8)).astype(np.float32) / 4
             assert rel(t.chunk(layer, x, ids, p, batch=7), direct(layer, x, ids, p)) < 3e-3, it
     t.close()
+
+
+@real
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("kernel", ["ggml", "vnni"])
+def test_chunk_gpu_matches_direct(table, kernel):
+    """prefill on the GPU (experts streamed in groups, some resident in VRAM slots) against the dequantised fp32
+    reference (both ggml backends quantise the activations to 8 bits: the CPU path is as far from it)"""
+    from hgrt.moe.tiers import Tiers
+    rng = np.random.default_rng(3)
+    t = Tiers(table, ExpertReader(table, 8), host_slots=10, prefetch=4, cpu_kernel=kernel)
+    ws = {}
+
+    def direct(x, ids, p):
+        y = np.zeros_like(x)
+        for i in range(len(x)):
+            for e, pe in zip(ids[i], p[i]):
+                if e not in ws:
+                    ws[e] = [ref_weight(plain(q[0], q[1]), q) for q in table.slices(0, int(e)).parts]
+                g, u = x[i] @ ws[e][0].T, x[i] @ ws[e][1].T
+                y[i] += (g / (1 + np.exp(-g)) * u) @ ws[e][2].T * pe
+        return y
+
+    counts = np.zeros((table.n_layers, table.n_experts))
+    counts[:, :3] = 1
+    t.set_vram(counts, 3)
+    for it, nt in enumerate((1, 40, 7, 40)):
+        x = rng.standard_normal((nt, 2048)).astype(np.float32)
+        ids = np.stack([rng.choice(24, 8, replace=False) for _ in range(nt)])
+        p = rng.random((nt, 8)).astype(np.float32) / 4
+        assert rel(t.chunk_gpu(0, x, ids, p, group=5), direct(x, ids, p)) < 3e-2, it
+    t.close()

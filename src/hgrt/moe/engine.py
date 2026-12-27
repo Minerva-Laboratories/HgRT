@@ -23,7 +23,7 @@ from ..generic.config import configure
 from ..generic.gguf_load import tensors as gguf_tensors
 from ..generic.weights import W8Q
 from ..caches import make_cache
-from . import gpu
+from . import gpu, kvstore
 from .gguf_index import GGUF, ExpertTable
 from .reader import ExpertReader
 from .tiers import Tiers
@@ -35,9 +35,11 @@ DEV = "cuda"
 class MoeConfig:
     ctx: int = 4096                  # positions of the exact KV store
     prefill_chunk: int = 512
+    prefill_experts: str = "gpu"     # "gpu": the routed experts are streamed to VRAM and run batched; "cpu"
+    gpu_group: int = 32              # prefill on the GPU: experts streamed and run together (about 2 MB each)
     vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
     vram_refresh: bool = True        # re-pick the VRAM set from each prompt's routes (False: fixed by the first)
-    vram_margin_mib: int = 500       # left free when vram_slots is automatic
+    vram_margin_mib: int = 700       # left free when vram_slots is automatic (prefill's staging and activations)
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "heat"
     prefetch: int = 8                # next layer's predicted experts read ahead; 0 = off
@@ -167,7 +169,7 @@ class MoeRunner(Runner):
         self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
         self.stream_dtype = torch.float32 if self.mc.stream_fp32 else torch.bfloat16
         self._graphs = None
-        self.comp, self._pending = None, False
+        self.comp = None
         self.stores = None
         self.timing = {}
 
@@ -194,11 +196,50 @@ class MoeRunner(Runner):
             hn = self.m.model.norm(h.float()).float().cpu().numpy()
         return self.lm(hn)
 
+    # ---- attention storage ------------------------------------------------------------------------------------
+    def _alloc_kv(self, cap):
+        """exact reads only: a 16-bit store of the whole context.  Compressed reads: the codes are the storage, and
+        the 16-bit store holds the first exact_read positions."""
+        name = self.mc.kv_read()
+        self.comp = None
+        if name != "bf16" and cap > self.mc.exact_read:
+            self.comp = {i: make_cache(name, self.Hkv, cap) for i in self.attn_ids}
+            cap = -(-self.mc.exact_read // 128) * 128
+        self.stores = {i: Store(self.Hkv, self.hd, cap) for i in self.attn_ids}
+
+    def free_kv(self):
+        """drop the attention storage (the next prefill allocates it for the current settings)."""
+        self.stores = self.comp = None
+        torch.cuda.empty_cache()
+
+    def kv_state(self):
+        return None if self.comp is None else {i: kvstore.state(c) for i, c in self.comp.items()}
+
+    def _attn_chunk(self, a, x, cos, sin, i, c0):
+        """gated attention of the chunk x (1, T, H) at positions c0 ...; its K/V are stored."""
+        T, hd, st = x.shape[1], self.hd, self.stores[i]
+        q, gate = torch.chunk(a.q_proj(x).view(1, T, -1, 2 * hd), 2, dim=-1)
+        q = a.q_norm(q).transpose(1, 2)
+        k = a.k_norm(a.k_proj(x).view(1, T, -1, hd)).transpose(1, 2)
+        v = a.v_proj(x).view(1, T, -1, hd).transpose(1, 2)
+        q, k = self.rope(q, k, cos, sin)
+        k, v = k[0].to(torch.bfloat16), v[0].to(torch.bfloat16)
+        if self.comp is None or c0 + T <= self.mc.exact_read:
+            st.put(k, v)
+            o = self._prefill_attn(q, st, T, None)[0]
+        else:
+            o = kvstore.attend_chunk(self.comp[i], q[0], k, v).to(torch.bfloat16)
+        if self.comp is not None:
+            kvstore.append_rows(self.comp[i], k, v)
+        o = o.transpose(0, 1).reshape(1, T, -1) * torch.sigmoid(gate.reshape(1, T, -1))
+        return a.o_proj(o)
+
     # ---- prefill --------------------------------------------------------------------------------------------
     @torch.no_grad()
     def prefill(self, ids, collect=False, fill_vram=True, past=None):
-        """ids (list of ints) -> snapshot.  past = {"lin", "T"}: the recurrent state after the first T positions, whose
-        K/V the stores still hold; ids continue from there (None: from position 0).  collect: keep every position's
+        """ids (list of ints) -> snapshot.  past = {"lin", "T"[, "kv"]}: the recurrent state after the first T
+        positions, whose K/V the caches still hold (kv: a saved kv_state() to restore, after a rollback); ids continue
+        from there (None: from position 0).  collect: keep every position's
         hidden state."""
         ids = np.asarray(ids, np.int64)
         p0 = past["T"] if past else 0
@@ -207,18 +248,29 @@ class MoeRunner(Runner):
         cap = -(-self.mc.ctx // 128) * 128
         assert T < cap, (T, cap)
         if self.stores is None:
-            self.stores = {i: Store(self.Hkv, self.hd, cap) for i in self.attn_ids}
-            if self.mc.kv_read() != "bf16" and cap > self.mc.exact_read:       # before the VRAM experts are sized
-                self._comp_caches = {i: make_cache(self.mc.kv_read(), self.Hkv, cap) for i in self.attn_ids}
-        for st in self.stores.values():
-            st.n = p0
+            self._alloc_kv(cap)
+        ex = self.mc.exact_read if self.comp is not None else cap
+        for i, st in self.stores.items():
+            st.n = min(p0, ex)
+            if self.comp is not None:
+                if not p0:
+                    kvstore.reset(self.comp[i])
+                elif past.get("kv"):
+                    kvstore.load(self.comp[i], past["kv"][i])
+                assert self.comp[i].n == p0, (self.comp[i].n, p0)
         lin = past["lin"].clone() if p0 else LinCache(self.lin_ids)
         if not p0:                                   # counts = the conversation's routes: they pick the VRAM set
             self.counts[:] = 0
         hid = []
         tm = self.timing = dict(gpu_s=0.0, expert_s=0.0)
-        for a in range(0, len(ids), self.mc.prefill_chunk):
-            part = ids[a: a + self.mc.prefill_chunk]
+        cuts = [0]                                   # chunk ends; one of them where the exact reads stop
+        while cuts[-1] < len(ids):
+            e = min(cuts[-1] + self.mc.prefill_chunk, len(ids))
+            if p0 + cuts[-1] < ex < p0 + e:
+                e = ex - p0
+            cuts.append(e)
+        for a, e in zip(cuts, cuts[1:]):
+            part = ids[a:e]
             n = len(part)
             h = self._embed(part)[None]
             pos = torch.arange(p0 + a, p0 + a + n, device=DEV)[None]
@@ -229,7 +281,7 @@ class MoeRunner(Runner):
                 with torch.autocast(DEV, dtype=torch.bfloat16):
                     y = layer.input_layernorm(h)
                     if i in self.stores:
-                        y = self._attn(layer.self_attn, y, cos, sin, self.stores[i], True)
+                        y = self._attn_chunk(layer.self_attn, y, cos, sin, i, p0 + a)
                     else:
                         y = layer.linear_attn(y, cache_params=lin)
                 h = h + y.to(self.stream_dtype)
@@ -237,14 +289,17 @@ class MoeRunner(Runner):
                 x, ei, p = x.cpu().numpy(), ei.cpu().numpy(), p.cpu().numpy()
                 t1 = time.perf_counter()
                 np.add.at(self.counts[i], ei.reshape(-1), 1)
-                ye = self.tiers.chunk(i, x, ei, p)
+                if self.mc.prefill_experts == "gpu":
+                    ye = self.tiers.chunk_gpu(i, x, ei, p, self.mc.gpu_group)
+                else:
+                    ye = self.tiers.chunk(i, x, ei, p)
                 h = h + (torch.from_numpy(ye).to(DEV) + sh)[None].to(self.stream_dtype)
                 t2 = time.perf_counter()
                 tm["gpu_s"] += t1 - t0
                 tm["expert_s"] += t2 - t1
             hid.append(h[0] if collect else h[0, -1:])
         last = self.logits_np(hid[-1][-1:])[0]
-        snap = dict(lin=lin, T=T, last_logits=last)
+        snap = dict(lin=lin, T=T, last_logits=last, kv=self.kv_state())
         if collect:
             snap["hidden"] = torch.cat(hid)
         if fill_vram and (self.tiers.slots is None or (self.mc.vram_refresh and (not p0 or len(ids) >= 256))):
@@ -355,27 +410,19 @@ class MoeRunner(Runner):
         segs.append((last, None, None))
         return segs
 
-    def _compress(self, T):
-        """the compressed caches of the first T positions, built from the exact store (which the prefill keeps and
-        later turns continue from)"""
-        self.comp = {}
-        for i, st in self.stores.items():
-            c = self._comp_caches[i]                                    # prefill() rewrites a cache from scratch
-            c.prefill(st.k[:, :T].transpose(0, 1).float(), st.v[:, :T].transpose(0, 1).float())
-            self.comp[i] = c
-
     def _attend(self, i, cache):
         b = self.b
         k, v = b["k"][i][0][:, 0][None], b["v"][i][0][:, 0][None]
-        cache.append(k, v)
         q = b["q"][i][0, :, 0].float()
-        if self.comp is None and self.mc.kv_read() != "bf16" and cache.n > self.mc.exact_read:
-            self._pending = True                       # build all layers' caches after this step's reads
-        if self.comp is not None:
-            self.comp[i].append(k.float(), v.float())
-            o = self.comp[i].attend(q)
-        else:
+        if self.comp is None:
+            cache.append(k, v)
             o = cache.attend(q)
+        else:
+            c, ex = self.comp[i], self.mc.exact_read
+            if c.n < ex:
+                cache.append(k, v)
+            c.append(k.float(), v.float())
+            o = cache.attend(q) if c.n <= ex else c.attend(q)
         b["o"][i].copy_(o.reshape(1, 1, -1))
 
     def _capture(self):
@@ -407,11 +454,10 @@ class MoeRunner(Runner):
             self._alloc()
             self.segs = self._segments()
         self.lin.load_(snap["lin"])
-        self.kv = {i: Dense16(st, snap["T"], self.G) for i, st in self.stores.items()}
-        self.comp = None
-        self._pending = False
-        if self.mc.kv_read() != "bf16" and snap["T"] > self.mc.exact_read:
-            self._compress(snap["T"])
+        self.kv = {i: Dense16(st, min(snap["T"], st.k.shape[1]), self.G) for i, st in self.stores.items()}
+        if snap.get("kv"):
+            for i, c in self.comp.items():
+                kvstore.load(c, snap["kv"][i])
         self.b["yh"].zero_()
         if self.mc.graph and self._graphs is None:
             self._graphs = self._capture()
@@ -442,9 +488,6 @@ class MoeRunner(Runner):
                 tm["expert_s"] += t - t1
         stream.synchronize()
         t1 = time.perf_counter()
-        if self._pending:
-            self._pending = False
-            self._compress(pos + 1)
         lg = self.lm(b["hf"].numpy())[0]
         t2 = time.perf_counter()
         tm["gpu_s"] += t1 - t

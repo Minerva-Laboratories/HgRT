@@ -34,6 +34,11 @@ def lib():
         L.moe_gg_free.argtypes = [vp]
         L.moe_gg_submit.argtypes = [vp, vp, vp, i, vp]
         L.moe_gg_get.argtypes = [vp, vp]
+        L.moe_gg_batch_new.restype = vp
+        L.moe_gg_batch_new.argtypes = [vp, i]
+        L.moe_gg_batch_x.argtypes = [vp, vp, i]
+        L.moe_gg_batch_run.argtypes = [vp, vp, i, vp, vp, vp, vp]
+        L.moe_gg_batch_free.argtypes = [vp]
         L.gg_dense_new.restype = vp
         L.gg_dense_new.argtypes = [i, i, C.c_int64, C.c_int64, vp]
         L.gg_dense_run.argtypes = [vp, vp, i, vp]
@@ -85,6 +90,42 @@ class ExpertSlots:
 
     def close(self):
         lib().moe_gg_free(self.h)
+
+
+class Batch:
+    """One chunk's inputs on the device, shared by every holder of expert slots (prefill)."""
+
+    def __init__(self, holder):
+        self.d, self._backend_of, self.h, self.nt = holder.d, holder, None, 0
+
+    def set_x(self, x):
+        """x (nt, d) fp32: kept on the device until the next call."""
+        if len(x) > self.nt:
+            if self.h:
+                lib().moe_gg_batch_free(self.h)
+            self.nt = max(len(x), 1024)
+            self.h = lib().moe_gg_batch_new(self._backend_of.h, self.nt)
+            if not self.h:
+                raise RuntimeError("ggml buffer allocation failed")
+        x = np.ascontiguousarray(x, np.float32)
+        lib().moe_gg_batch_x(self.h, x.ctypes.data, len(x))
+
+    def run(self, holder, slots, rows):
+        """the experts in holder's `slots`, expert i on the rows rows[i] of x -> fp32 (sum of len(rows), d), the
+        experts' rows in order."""
+        slots = np.asarray(slots, np.int32)
+        counts = np.asarray([len(r) for r in rows], np.int32)
+        cat = np.concatenate(rows).astype(np.int32)
+        out = np.empty((len(cat), self.d), np.float32)
+        rc = lib().moe_gg_batch_run(holder.h, self.h, len(slots), slots.ctypes.data, counts.ctypes.data,
+                                    cat.ctypes.data, out.ctypes.data)
+        if rc:
+            raise RuntimeError(f"ggml graph failed: {rc}")
+        return out
+
+    def close(self):
+        if self.h:
+            lib().moe_gg_batch_free(self.h)
 
 
 class Dense:

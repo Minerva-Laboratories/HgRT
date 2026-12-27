@@ -37,17 +37,19 @@ class MoeSession:
 
     def reset(self):
         self.tokens, self.states = [], {}
+        self.kv = None                        # a saved K/V state to restore at the next prefill (after a rollback)
         self.lin = None                       # state after self.tokens (the decoder's buffers once decoding)
 
     def _save(self, p):
         """the state at p = len(self.tokens), kept in host memory"""
-        self.states[p] = _move(self.lin.clone(), "cpu")
+        self.states[p] = _move(self.lin.clone(), "cpu"), self.r.kv_state()
         while len(self.states) > STATES:
             del self.states[min(self.states)]
 
     def _extend(self, toks):
         n = len(self.tokens)
-        snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n) if n else None)
+        snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n, kv=self.kv) if n else None)
+        self.kv = None
         self.tokens += toks
         self.lin = snap["lin"]
         self.stats["prefilled"] += len(toks)
@@ -63,7 +65,9 @@ class MoeSession:
         common = min(common, len(prompt) - 1)          # the last token is always fed: its logits are needed
         if common < len(self.tokens):
             back = max((k for k in self.states if k <= common), default=0)
-            lin = _move(self.states[back].clone(), "cuda") if back else None
+            lin = None
+            if back:
+                lin, self.kv = _move(self.states[back][0].clone(), "cuda"), self.states[back][1]
             self.states = {k: v for k, v in self.states.items() if k <= back}
             self.tokens, self.lin = self.tokens[:back], lin
             self.stats["rollbacks"] += 1
@@ -246,7 +250,7 @@ def main(argv=None):
     ap.add_argument("--name", default="qwen3.6-35b-a3b")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8083)
-    ap.add_argument("--ctx", type=int, default=16384, help="context (exact 16-bit KV: about 20 KB of VRAM per position)")
+    ap.add_argument("--ctx", type=int, default=16384, help="context (compressed K/V: about 6 KB of VRAM per position; exact: 20 KB)")
     ap.add_argument("--host-slots", type=int, default=72, help="experts per layer in host memory (72: about 5.5 GB)")
     ap.add_argument("--vram-slots", type=int, default=-1)
     ap.add_argument("--cpu-kernel", choices=["ggml", "vnni"], default="ggml")

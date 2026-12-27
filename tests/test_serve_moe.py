@@ -28,6 +28,9 @@ class Fake:
     def _logits(self, h):
         return np.asarray([h, -h], np.float32)
 
+    def kv_state(self):
+        return None
+
     def start(self, snap):
         self.lin = snap["lin"].clone()
 

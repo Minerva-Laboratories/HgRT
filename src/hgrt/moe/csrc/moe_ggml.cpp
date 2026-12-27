@@ -93,6 +93,83 @@ extern "C" int moe_gg_run(void * handle, const int32_t * ids, const float * p, i
     return rc;
 }
 
+// ---- a chunk of tokens on the experts in the slots (prefill) ------------------------------------------------------
+// x (nt, d) is uploaded once per chunk; then, per group of slots, y_e = FFN_slot[s_e](x[rows_e]) for each expert e,
+// the rows of all experts concatenated (count[e] each) in `rows` and in `out`.
+struct Batch {
+    ggml_context * ctx;
+    ggml_backend_buffer_t buf;
+    ggml_tensor * x;
+    ggml_gallocr_t ga;
+};
+
+extern "C" void * moe_gg_batch_new(void * handle, int max_nt) {
+    Moe * m = (Moe *)handle;
+    Batch * b = new Batch();
+    b->ctx = ggml_init({2 * ggml_tensor_overhead(), nullptr, true});
+    b->x = ggml_new_tensor_2d(b->ctx, GGML_TYPE_F32, m->slot[0]->ne[0], max_nt);
+    b->buf = ggml_backend_alloc_ctx_tensors(b->ctx, m->be);
+    if (!b->buf) return nullptr;
+    b->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(m->be));
+    return b;
+}
+
+extern "C" void moe_gg_batch_x(void * batch, const float * x, int nt) {
+    Batch * b = (Batch *)batch;
+    ggml_backend_tensor_set(b->x, x, 0, (size_t)nt * b->x->nb[1]);
+}
+
+extern "C" int moe_gg_batch_run(void * handle, void * batch, int ne, const int32_t * slots, const int32_t * counts,
+                                const int32_t * rows, float * out) {
+    Moe * m = (Moe *)handle;
+    Batch * b = (Batch *)batch;
+    const size_t size = (size_t)(16 * ne + 8) * ggml_tensor_overhead() + ggml_graph_overhead_custom(16 * ne + 8, false);
+    ggml_context * c = ggml_init({size, nullptr, true});
+    ggml_cgraph * gf = ggml_new_graph_custom(c, 16 * ne + 8, false);
+    ggml_tensor * const * s = m->slot;
+    ggml_tensor * ids[1024], * ys[1024];
+    const int64_t d = s[0]->ne[0], h = s[0]->ne[1];
+    for (int e = 0; e < ne; ++e) {
+        const size_t j = (size_t)slots[e];
+        ggml_tensor * ti = ids[e] = ggml_new_tensor_1d(c, GGML_TYPE_I32, counts[e]);
+        ggml_set_input(ti);
+        ggml_tensor * xe = ggml_get_rows(c, b->x, ti);                                      // [d, n]
+        ggml_tensor * wg = ggml_view_2d(c, s[0], d, h, s[0]->nb[1], j * s[0]->nb[2]);
+        ggml_tensor * wu = ggml_view_2d(c, s[1], d, h, s[1]->nb[1], j * s[1]->nb[2]);
+        ggml_tensor * wd = ggml_view_2d(c, s[2], h, d, s[2]->nb[1], j * s[2]->nb[2]);
+        ggml_tensor * hid = ggml_mul(c, ggml_silu(c, ggml_mul_mat(c, wg, xe)), ggml_mul_mat(c, wu, xe));
+        ys[e] = ggml_mul_mat(c, wd, hid);                                                   // [d, n]
+        ggml_set_output(ys[e]);
+        ggml_build_forward_expand(gf, ys[e]);
+    }
+    int rc = ggml_gallocr_alloc_graph(b->ga, gf) ? 0 : -1;
+    if (!rc) {
+        const int32_t * r = rows;
+        for (int e = 0; e < ne; ++e) {
+            ggml_backend_tensor_set(ids[e], r, 0, ggml_nbytes(ids[e]));
+            r += counts[e];
+        }
+        rc = (int)ggml_backend_graph_compute(m->be, gf);
+    }
+    if (!rc) {
+        float * o = out;
+        for (int e = 0; e < ne; ++e) {
+            ggml_backend_tensor_get(ys[e], o, 0, ggml_nbytes(ys[e]));
+            o += (size_t)counts[e] * d;
+        }
+    }
+    ggml_free(c);
+    return rc;
+}
+
+extern "C" void moe_gg_batch_free(void * batch) {
+    Batch * b = (Batch *)batch;
+    ggml_gallocr_free(b->ga);
+    ggml_backend_buffer_free(b->buf);
+    ggml_free(b->ctx);
+    delete b;
+}
+
 extern "C" void moe_gg_free(void * h) {
     Moe * m = (Moe *)h;
     if (m->gc) { ggml_gallocr_free(m->ga); ggml_free(m->gc); }

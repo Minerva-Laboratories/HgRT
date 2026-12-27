@@ -13,7 +13,6 @@ import time
 import numpy as np
 import torch
 
-from hgrt.caches import make_cache
 from hgrt.deps import foveakv_gpu
 from hgrt.moe.engine import MoeConfig, MoeRunner
 
@@ -28,9 +27,10 @@ ap.add_argument("out")
 ap.add_argument("T", type=int)
 ap.add_argument("--host-slots", type=int, default=56)
 ap.add_argument("--n", type=int, default=128)
+ap.add_argument("--cpu-threads", type=int, default=2)
 ap.add_argument("--arms", default="exact,sp+fkv,fkv")
 a = ap.parse_args()
-R = MoeRunner(a.model, MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots))
+R = MoeRunner(a.model, MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads))
 enc = lambda s: R.tok.encode(s, add_special_tokens=False).ids
 book = enc(open(a.book).read())
 facts = [enc(f"\nThe secret code for the {k} is {v}.\n") for k, v in FACTS]
@@ -43,10 +43,7 @@ for j, f in enumerate(facts):
 ids += book[last:body]
 assert len(ids) == a.T
 cont = book[body: body + a.n]
-t = time.perf_counter()
-snap = R.prefill(ids)
-res = dict(T=a.T, prefill_s=round(time.perf_counter() - t, 1), arms={})
-print("prefill", res["prefill_s"], "s", flush=True)
+res = dict(T=a.T, arms={})
 timer = [0.0]
 attend = R._attend
 
@@ -83,26 +80,28 @@ def nll(lg, tok):
 for arm in a.arms.split(","):
     R.mc.sparsepage, R.mc.foveakv = ARMS[arm]
     name = R.mc.kv_read()
-    R._comp_caches = None
-    R.comp = None
-    torch.cuda.empty_cache()
-    if name != "bf16":
-        cap = R.stores[R.attn_ids[0]].k.shape[1]
-        R._comp_caches = {i: make_cache(name, R.Hkv, cap) for i in R.attn_ids}
+    R.free_kv()                                                # each read has its own prefill: codes or exact store
+    torch.cuda.reset_peak_memory_stats()
+    base, t = torch.cuda.memory_allocated(), time.perf_counter()
+    snap = R.prefill(ids)
+    prefill = dict(prefill_s=round(time.perf_counter() - t, 1),
+                   prefill_peak_mib=round((torch.cuda.max_memory_allocated() - base) / 2**20, 1),
+                   kv_held_mib=round((torch.cuda.memory_allocated() - base) / 2**20, 1))
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
     timer[0], t = 0.0, time.perf_counter()
     lgs = force(cont)
     dt = time.perf_counter() - t
-    row = dict(read=name, ppl=float(np.exp(np.mean([nll(l, tok) for l, tok in zip(lgs, cont)]))),
+    row = dict(read=name, **prefill, ppl=float(np.exp(np.mean([nll(l, tok) for l, tok in zip(lgs, cont)]))),
                top1=[int(l.argmax()) for l in lgs[:-1]], decode_tok_s=round(len(cont) / dt, 2),
                attn_ms_per_step=round(1000 * timer[0] / len(cont), 2),
                scratch_peak_mib=round((torch.cuda.max_memory_allocated() - base) / 2**20, 1))
-    if name != "bf16":
-        fp = [foveakv_gpu().footprint(c) for c in R._comp_caches.values()]
-        row["cache_stored_mib"] = round(sum(f["gpu"] for f in fp) / 2**20, 1)
-        row["cache_workspace_mib"] = round(sum(f["gpu_workspace"] for f in fp) / 2**20, 1)
-    row["exact_store_used_mib"] = round(len(R.attn_ids) * R.Hkv * R.hd * 4 * a.T / 2**20, 1)
+    st = R.stores[R.attn_ids[0]]
+    row["exact_store_mib"] = round(len(R.attn_ids) * st.k.nbytes * 2 / 2**20, 1)
+    if R.comp is not None:
+        fp = [foveakv_gpu().footprint(c) for c in R.comp.values()]
+        row["codes_mib"] = round(sum(f["gpu"] for f in fp) / 2**20, 1)
+        row["workspace_mib"] = round(sum(f["gpu_workspace"] for f in fp) / 2**20, 1)
     hits = []
     for k, v in FACTS:
         q = enc(f"\nAs written above, the secret code for the {k} is")

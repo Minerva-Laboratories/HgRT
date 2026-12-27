@@ -26,7 +26,7 @@ ap.add_argument("--ppl-chunks", type=int, default=0)
 ap.add_argument("--set", nargs="*", default=[], help="MoeConfig overrides, name=value")
 ap.add_argument("--free", action="store_true", help="feed our own greedy tokens (default: llama.cpp's, forced)")
 a = ap.parse_args()
-kw = {k: v if k in ("cpu_kernel", "host_policy") else int(v) for k, v in (s.split("=") for s in a.set)}
+kw = {k: v if k in ("cpu_kernel", "host_policy", "prefill_experts") else int(v) for k, v in (s.split("=") for s in a.set)}
 if a.no_graph:
     kw["graph"] = False
 
