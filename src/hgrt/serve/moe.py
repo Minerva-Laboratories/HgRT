@@ -28,7 +28,7 @@ IM_START = "<|im_start|>"
 # RainBench agent (one conversation 32K -> 150K+, ~2K appended per turn; host <= ~6 GB, CPU < 75 C, >= 3 cores free).
 # prefill_chunk 2048: an append costs ~2 expert passes (each streams ~all experts) instead of ~5 at 512.  Provisional:
 # host_slots / ctx are set from the soak's measured footprint; ctx 524288 (YaRN x2, memory mode) is the 500K target.
-RAINBENCH = dict(host_slots=40, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=4)
+RAINBENCH = dict(host_slots=40, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=32)   # s4 once needle_set passes
 STATES = 4                                  # saved recurrent states kept (about 31 MB of host memory each)
 
 
