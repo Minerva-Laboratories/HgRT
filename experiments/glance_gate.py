@@ -41,6 +41,7 @@ ap.add_argument("--n", type=int, default=128)
 a = ap.parse_args()
 
 from sparsepage.qwen import DEV, Runner                    # noqa: E402
+from hgrt.pipeline import fp32_query_stats                 # noqa: E402
 
 R = Runner(a.model)
 enc = lambda s: R.tok(s, add_special_tokens=False)["input_ids"]
@@ -62,7 +63,8 @@ if os.path.exists(a.out):
 save = lambda: json.dump(res, open(a.out + ".tmp", "w"), indent=1) or os.replace(a.out + ".tmp", a.out)
 
 t0 = time.perf_counter()
-snap = R.prefill(torch.tensor(ids, device=DEV))
+with fp32_query_stats():                                    # hgrt.pipeline's exact prefill
+    snap = R.prefill(torch.tensor(ids, device=DEV))
 torch.cuda.synchronize()
 res["prefill_s"] = round(time.perf_counter() - t0, 1)
 print(f"prefill {a.T} tokens {res['prefill_s']} s", flush=True)
@@ -73,7 +75,8 @@ if "qm_hook_check" not in res:
     P = Pipeline.__new__(Pipeline)
     P.R = R
     sub = torch.tensor(ids[:2048], device=DEV)
-    ref = R.prefill(sub)["qm"]
+    with fp32_query_stats():
+        ref = R.prefill(sub)["qm"]
     st, hooks = P._query_stats()
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         R.m(input_ids=sub[None], use_cache=False)

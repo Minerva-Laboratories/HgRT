@@ -31,8 +31,11 @@ work); the step itself stays one CUDA graph (graph_attend).
 Reference implementation: HgRT feat/moe-hgrt src/hgrt/moe/glance_stack.py (b332fc5, 8e54336), codec v2 only; the code
 below is that file with the codec-v1 exact regions, the exact read and after_prefill added.
 
+Every entry point runs outside autocast (fp32 as the reference), whatever the caller's context.
+
 Options: heads "sum" (default) | "max" (the SparsePage paper's group rule); cluster_win 0 = contiguous pages;
 sbits 32 | 4; exact_read 0 = paged from the first compressed page."""
+import functools
 import math
 import os
 
@@ -46,6 +49,16 @@ RK, SIG = 8, 1.0
 LN128 = math.log(BLK)
 KEEP, CLUSTER_WIN, EXACT_READ, SBITS = 0.2, 16384, 1024, 32
 _INIT = {}
+
+
+def _fp32(f):
+    """run a cache method outside any autocast: the engines' prefills run the model under bf16 autocast, which would
+    silently run the codec's rotation, the summaries, q q^T and k-means in bf16 (the reference computes them in fp32)"""
+    @functools.wraps(f)
+    def g(self, *a, **kw):
+        with torch.autocast(torch.device(self.dev).type, enabled=False), torch.autocast("cpu", enabled=False):
+            return f(self, *a, **kw)
+    return g
 
 
 def _orth_gs(A):
@@ -155,6 +168,7 @@ class GlanceStack(StackCache):
         return m, l, a
 
     # ---------------------------------------------------------------------------------------- writes
+    @_fp32
     def prefill(self, k, v):
         self._defer = True
         try:
@@ -166,6 +180,7 @@ class GlanceStack(StackCache):
             self.kex[:m] = k[:m].to(torch.bfloat16)
             self.vex[:m] = v[:m].to(torch.bfloat16)
 
+    @_fp32
     def after_prefill(self, qm=None):
         """qm (Hkv, D, D): the prompt's E[q q^T] per KV head (every 4th query, the group's heads). Clusters the windows
         the prefill completed and, as the paper's clustered cache does after a prefill, the compressed part of the last
@@ -175,12 +190,14 @@ class GlanceStack(StackCache):
             self.S_all = [qm.float().to(self.dev).clone(), 1]
         self._maybe_cluster(partial=True)
 
+    @_fp32
     def append(self, k, v):
         super().append(k, v)
         if self.exact_read and self.n <= self.exact_read:
             self.kex[self.n - 1] = k[0].to(torch.bfloat16)
             self.vex[self.n - 1] = v[0].to(torch.bfloat16)
 
+    @_fp32
     def _encode(self, a, b, kx, vx, hold=True):
         fg.GainShape._encode(self, a, b, kx, vx)                         # FoveaKV codes (positional)
         if not V2 and a == 0:
@@ -210,6 +227,7 @@ class GlanceStack(StackCache):
                 self.win[w][2] = max(self.win[w][2], e - w * W)
             self._maybe_cluster()                                         # (not from the re-encode itself)
 
+    @_fp32
     def observe_q(self, q, c0):
         """prefill queries (Hq, T, D) post-RoPE at positions c0 ..: every 4th position's q q^T, summed over each KV
         head's group, per cluster window (Glance's metric: the group's mean of E[q q^T] over every-4th queries)"""
@@ -233,6 +251,7 @@ class GlanceStack(StackCache):
             self.S_all[0] += s
             self.S_all[1] += x.shape[1]
 
+    @_fp32
     def _maybe_cluster(self, partial=False):
         if self._defer:
             return
@@ -339,6 +358,7 @@ class GlanceStack(StackCache):
         kt, _ = self._exact()                                            # page 0 + raw tail
         return torch.logsumexp(torch.einsum("hgd,thd->hgt", qs, kt.float()), -1)
 
+    @_fp32
     def page_scores(self, q):
         npg = self._npg()
         return self._psc(q, npg, self._base_eager, max(npg, 1))[:, :npg].clone()
@@ -354,6 +374,7 @@ class GlanceStack(StackCache):
         K, V = self.kex[:n].float(), self.vex[:n].float()
         return torch.cat([torch.softmax(qh[h] @ K[:, h].T, -1) @ V[:, h] for h in range(self.Hkv)])
 
+    @_fp32
     def attend(self, q):
         if self.exact_read and self.n <= self.exact_read:
             return self._attend_exact(q)
@@ -361,6 +382,7 @@ class GlanceStack(StackCache):
             return fg.Base._merge(self._window_stats_exact(q), None)
         return self.attend_kernel(q) if self.use_kernel else self.attend_ref(q)
 
+    @_fp32
     def attend_kernel(self, q):
         from sparsepage.ext import ext as sparsepage_ext
         re = sparsepage_ext(D)
@@ -385,6 +407,7 @@ class GlanceStack(StackCache):
         re.combine(*p1, nb1, *p2, nb2, self.R, out)
         return out
 
+    @_fp32
     def attend_ref(self, q):
         sel = torch.topk(self.page_scores(q), self.n_open(), dim=-1).indices
         self.last_sel = sel
@@ -418,6 +441,7 @@ class GlanceStack(StackCache):
         npg_cap = self.cap // BLK
         return min(npg_cap, max(256, 1 << math.ceil(math.log2(self._npg() + 64))))
 
+    @_fp32
     def graph_setup(self, ns_win=4):
         super().graph_setup(ns_win)
         self._gP = self._bucket()
@@ -428,6 +452,7 @@ class GlanceStack(StackCache):
             # the select kernel's m = min(npg, ceil(rho npg)) must leave page 0 out: ceil(rho npg) < npg for npg >= 2
             assert self.rho <= 0.5, "glance graph decode: rho <= 0.5"
 
+    @_fp32
     def pre_step(self):
         n0 = self.n
         super().pre_step()
@@ -437,6 +462,7 @@ class GlanceStack(StackCache):
             self._gP = self._bucket()
             self.recapture = True
 
+    @_fp32
     def graph_attend(self, q, k, v, pos):
         idx = pos - self.ncomp_dev.long()
         self.kraw.index_copy_(0, idx, k.to(torch.bfloat16))
