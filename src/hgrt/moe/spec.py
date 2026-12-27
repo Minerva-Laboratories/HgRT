@@ -341,8 +341,14 @@ class Speculator:
     verification cost V(M) per row count M, which here is measured online (it is dominated by the union of the rows'
     experts and their residency, not by a fixed graph replay as on Mercurius)."""
 
-    def __init__(self, R, head, k=2, kmax=4):
+    def __init__(self, R, head, k=2, kmax=4, select="prefix"):
+        """select (k="auto"): "prefix" drafts while one more draft can pay for its own draft step (S * c >= rate *
+        draft step), then verifies the prefix with the best expected tokens per second, (1 + sum of predicted
+        acceptances) / (draft time + V(rows)), over all lengths; "greedy" = the Mercurius controller's per-draft
+        marginal test, which with a non-convex V (MoE: 3 rows cost about what 2 do) stops at the first expensive
+        row (2026-12-27: 57 of 76 passes verified no draft at 0.88 acceptance)."""
         self.R, self.head = R, head
+        self.select = select
         self.auto = k == "auto"
         self.k = kmax if self.auto else int(k)
         self.shared = None                                       # one Verifier for every row count (k + 1 rows max)
@@ -350,6 +356,7 @@ class Speculator:
         self.pol = None
         self.vt = {}                                             # M -> measured seconds per verification (EMA)
         self.vn = {}                                             # M -> passes seen (the first is not measured)
+        self.vsum = {}                                           # M -> [seconds, passes] (raw, for reports)
         self.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (self.k + 1))
         if self.auto:
             from ..spec_policy import DepthPolicy
@@ -400,6 +407,25 @@ class Speculator:
             for s in range(1, self.k):
                 lg, z = self.head.forward(z[-1:], [drafts[-1]], [p + s], main_hidden=False)
                 drafts.append(_top1(lg[0])[0])
+        elif self.select == "prefix":
+            pol, nd, T = self.pol, 1, self.pol.T
+            Ss, S = [], 1.0
+            drafts.append(d); probs.append(pr)
+            S *= pol.c(0, pr); Ss.append(S)
+            while len(drafts) < self.k and S * pol.c(len(drafts), probs[-1]) >= pol.r * (pol.dstep or 0.0):
+                lg, z = self.head.forward(z[-1:], [drafts[-1]], [p + len(drafts)], main_hidden=False)
+                nd += 1
+                d, pr = _top1(lg[0])
+                drafts.append(d); probs.append(pr)
+                S *= pol.c(len(drafts) - 1, pr); Ss.append(S)
+            td = time.perf_counter() - t0
+            best, j = 1.0 / (td + self._vcost(1, T)), 0
+            for n in range(1, len(drafts) + 1):
+                rate = (1.0 + sum(Ss[:n])) / (td + self._vcost(n + 1, T))
+                if rate > best:
+                    best, j = rate, n
+            drafts, probs = drafts[:j], probs[:j]
+            self._nd = nd
         else:
             pol, S, nd = self.pol, 1.0, 1
             keep, S1 = pol.keep(0, pr, S)
@@ -436,6 +462,9 @@ class Speculator:
         dt = time.perf_counter() - t
         self.stats["verify_s"] += dt
         self.vn[B] = self.vn.get(B, 0) + 1
+        acc = self.vsum.setdefault(B, [0.0, 0])
+        acc[0] += dt
+        acc[1] += 1
         if self.vn[B] > 1:                                       # the first pass of a row count is a warm-up (first
             self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt   # call: allocations, graph capture);
                                                                  # it once priced 2 rows at 4x and auto never drafted

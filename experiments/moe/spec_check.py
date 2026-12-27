@@ -29,15 +29,22 @@ ap.add_argument("--host-slots", type=int, default=56)
 ap.add_argument("--keep-last", type=int, default=1024)
 ap.add_argument("--no-gate", action="store_true")
 ap.add_argument("--set", nargs="*", default=[])
+ap.add_argument("--select", default="prefix", help='k=auto: "prefix" (best verified prefix) or "greedy" (Mercurius)')
+ap.add_argument("--prefix-book", default=None, help="long-context arm: this many book tokens before every prompt")
+ap.add_argument("--prefix-tokens", type=int, default=0)
+ap.add_argument("--prompts", default=None, help="comma list of prompt indices (default all, plus the chat prompt)")
 a = ap.parse_args()
 STR = ("cpu_kernel", "host_policy", "prefill_experts", "page_read", "pf_read", "glance_heads")
 kw = {k: (v if k in STR else (v == "True") if v in ("True", "False") else float(v) if "." in v else int(v))
       for k, v in (s.split("=") for s in a.set)}
-R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192, host_slots=a.host_slots), **kw)))
+R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192 + a.prefix_tokens, host_slots=a.host_slots), **kw)))
 H = MTPHead(R, a.mtp, cpu_threads=2)
-S = Speculator(R, H, a.k if a.k == "auto" else int(a.k), kmax=a.kmax)
+S = Speculator(R, H, a.k if a.k == "auto" else int(a.k), kmax=a.kmax, select=a.select)
+pre = []
+if a.prefix_tokens:
+    pre = R.tok.encode(open(a.prefix_book).read(), add_special_tokens=False).ids[:a.prefix_tokens]
 runs = json.load(open(a.ref))["runs"]
-res = dict(k=a.k, gate=[], gen=[])
+res = dict(k=a.k, select=a.select, prefix_tokens=a.prefix_tokens, host_slots=a.host_slots, gate=[], gen=[])
 
 if not a.no_gate:
     for j, r in enumerate(runs):
@@ -69,7 +76,11 @@ if not a.no_gate:
 
 chat = R.tok.encode("<|im_start|>user\nWrite a Python function that merges two sorted lists, with a short docstring "
                     "and two doctests.<|im_end|>\n<|im_start|>assistant\n", add_special_tokens=False).ids
+sel = None if a.prompts is None else {int(x) for x in a.prompts.split(",")}
 for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
+    if sel is not None and j not in sel:
+        continue
+    ids = pre + list(ids)
     snap = R.prefill(ids, keep_last=a.keep_last)
     R.start(snap)
     R.tiers.reset_stats()
@@ -78,6 +89,7 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     tp = time.time() - t
     split_p = {k: round(1000 * v / (len(plain) - 1), 1) for k, v in R.timing.items()}
     st_p = {k: round(v / (len(plain) - 1), 2) for k, v in R.tiers.stats.items()}
+    S.vsum = {}
     S.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (S.k + 1))
     if S.shared is not None:
         S.shared.reset_ustats()
@@ -96,7 +108,9 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                plain_ms_per_tok=split_p, plain_tiers=st_p,
                spec_tiers_per_pass={k: round(v / max(S.stats["passes"], 1), 2) for k, v in R.tiers.stats.items()},
                host=R.host_breakdown(), text=R.tok.decode(spec)[:160], drafts_hist=S.stats["hist"],
-               experts=S.union_stats(), verify_s_by_rows={B: round(t, 4) for B, t in sorted(S.vt.items())})
+               experts=S.union_stats(), verify_s_by_rows={B: round(t, 4) for B, t in sorted(S.vt.items())},
+               verify_passes_by_rows=dict(sorted(S.vn.items())),
+               verify_real_mean_s_by_rows={B: [round(x[0] / x[1], 4), x[1]] for B, x in sorted(S.vsum.items())})
     res["gen"].append(row)
     print("gen", json.dumps(row), flush=True)
     json.dump(res, open(a.out, "w"))
