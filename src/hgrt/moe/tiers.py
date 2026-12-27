@@ -44,8 +44,8 @@ class Tiers:
         self.reset_stats()
 
     def reset_stats(self):
-        self.stats = dict(vram=0, host=0, miss=0, prefetched=0, used_prefetch=0, read_wait_s=0.0, cpu_s=0.0,
-                          gpu_wait_s=0.0)
+        self.stats = dict(vram=0, host=0, miss=0, prefetched=0, used_prefetch=0, late_prefetch=0, wasted_prefetch=0,
+                          read_wait_s=0.0, cpu_s=0.0, gpu_wait_s=0.0)   # late: used, still in flight when needed
         self.reader.bytes_read = self.reader.reads = 0
 
     # ---- host pool ------------------------------------------------------------------------------------------
@@ -83,6 +83,7 @@ class Tiers:
 
     def _sweep(self, layer):
         """reads of this layer that no token asked for: reuse their buffers when they finish."""
+        self.stats["wasted_prefetch"] += len(self.flight[layer])
         self.dead += [(layer, f) for f in self.flight[layer].values()]
         self.flight[layer] = {}
         keep = []
@@ -106,6 +107,7 @@ class Tiers:
             f = self.flight[layer].pop(e, None)
             if f is not None:
                 self.stats["used_prefetch"] += 1
+                self.stats["late_prefetch"] += not f.done()
             else:
                 f = self._submit(layer, e)
             pend[e] = f
@@ -136,6 +138,7 @@ class Tiers:
                 f = self._submit(layer, e)
             else:
                 self.stats["used_prefetch"] += 1
+                self.stats["late_prefetch"] += not f.done()
             pend[f] = e
         t = time.perf_counter()
         for f in as_completed(pend):
@@ -314,6 +317,7 @@ class Tiers:
                 f = self._submit(layer, e)
             else:
                 self.stats["used_prefetch"] += 1
+                self.stats["late_prefetch"] += not f.done()
             pend[f] = e
         t = time.perf_counter()
         for f in as_completed(pend):
