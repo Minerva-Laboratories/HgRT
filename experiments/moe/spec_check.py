@@ -22,7 +22,8 @@ ap.add_argument("ref")
 ap.add_argument("model")
 ap.add_argument("mtp")
 ap.add_argument("out")
-ap.add_argument("--k", type=int, default=3)
+ap.add_argument("--k", default="3", help="drafts per pass, or auto")
+ap.add_argument("--kmax", type=int, default=4)
 ap.add_argument("--n", type=int, default=128)
 ap.add_argument("--host-slots", type=int, default=56)
 ap.add_argument("--keep-last", type=int, default=1024)
@@ -33,7 +34,7 @@ STR = ("cpu_kernel", "host_policy", "prefill_experts")
 kw = {k: (v if k in STR else int(v)) for k, v in (s.split("=") for s in a.set)}
 R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192, host_slots=a.host_slots), **kw)))
 H = MTPHead(R, a.mtp, cpu_threads=2)
-S = Speculator(R, H, a.k)
+S = Speculator(R, H, a.k if a.k == "auto" else int(a.k), kmax=a.kmax)
 runs = json.load(open(a.ref))["runs"]
 res = dict(k=a.k, gate=[], gen=[])
 
@@ -43,7 +44,7 @@ if not a.no_gate:
         R.start(snap)
         S._ensure()
         ref = r["tokens"]
-        T, B = snap["T"], a.k + 1
+        T, B = snap["T"], S.k + 1
         got = [int(snap["last_logits"].argmax())]
         i = 0
         while i + B <= len(ref) - 1:
@@ -67,7 +68,9 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
     tp = time.time() - t
     split_p = {k: round(1000 * v / (len(plain) - 1), 1) for k, v in R.timing.items()}
     st_p = {k: round(v / (len(plain) - 1), 2) for k, v in R.tiers.stats.items()}
-    S.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0)
+    S.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (S.k + 1))
+    for v in S.vers.values():
+        v.ustat = dict(union=0, single=0, events=0)
     R.tiers.reset_stats()
     t = time.time()
     spec = S.generate(snap, a.n)
@@ -82,7 +85,8 @@ for j, ids in enumerate([r["ids"] for r in runs] + [chat]):
                                 **{k: round(1000 * v / max(S.stats["passes"], 1), 1) for k, v in R.timing.items()}),
                plain_ms_per_tok=split_p, plain_tiers=st_p,
                spec_tiers_per_pass={k: round(v / max(S.stats["passes"], 1), 2) for k, v in R.tiers.stats.items()},
-               host=R.host_breakdown(), text=R.tok.decode(spec)[:160])
+               host=R.host_breakdown(), text=R.tok.decode(spec)[:160], drafts_hist=S.stats["hist"],
+               experts=S.union_stats(), verify_s_by_rows={B: round(t, 4) for B, t in sorted(S.vt.items())})
     res["gen"].append(row)
     print("gen", json.dumps(row), flush=True)
     json.dump(res, open(a.out, "w"))

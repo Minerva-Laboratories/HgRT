@@ -34,7 +34,8 @@ DEV = "cuda"
 @dataclass
 class MoeConfig:
     ctx: int = 4096                  # positions of the exact KV store
-    prefill_chunk: int = 512
+    prefill_chunk: int = 512         # tokens per expert pass: each pass streams ~all experts (~18 GB), so bigger is faster
+    attn_chunk: int = 512            # compressed prefill attention: query sub-blocks (bounds the score buffers)
     prefill_experts: str = "gpu"     # "gpu": the routed experts are streamed to VRAM and run batched; "cpu"
     gpu_group: int = 32              # prefill on the GPU: experts streamed and run together (about 2 MB each)
     vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
@@ -278,9 +279,15 @@ class MoeRunner(Runner):
         if self.comp is None or c0 + T <= self.mc.exact_read:
             st.put(k, v)
             o = self._prefill_attn(q, st, T, None)[0]
-        else:
-            o = kvstore.attend_chunk(self.comp[i], q[0], k, v).to(torch.bfloat16)
-        if self.comp is not None:
+        else:                                        # query sub-blocks of attn_chunk at absolute multiples: the
+            S = self.mc.attn_chunk                   # attention of a big expert chunk = that of attn_chunk chunks
+            cuts = sorted({0, T} | {s - c0 for s in range((c0 // S + 1) * S, c0 + T, S)})
+            o = []
+            for s, e in zip(cuts, cuts[1:]):
+                o.append(kvstore.attend_chunk(self.comp[i], q[0, :, s:e], k[:, s:e], v[:, s:e]).to(torch.bfloat16))
+                kvstore.append_rows(self.comp[i], k[:, s:e], v[:, s:e])
+            o = torch.cat(o, 1)
+        if self.comp is not None and c0 + T <= self.mc.exact_read:
             kvstore.append_rows(self.comp[i], k, v)
         o = o.transpose(0, 1).reshape(1, T, -1) * torch.sigmoid(gate.reshape(1, T, -1))
         return a.o_proj(o)

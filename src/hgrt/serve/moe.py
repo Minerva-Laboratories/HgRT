@@ -133,7 +133,7 @@ class MoeBackend(Backend):
     template_preserves_thinking = True
 
     def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True, mtp=None,
-                 mtp_k=3, constrain=True):
+                 mtp_k="auto", constrain=True):
         from transformers import AutoTokenizer
         self.log, self.slots, self.name, self.k = log, 1, name, 0
         self.preserve_thinking = preserve_thinking
@@ -273,21 +273,19 @@ class MoeBackend(Backend):
         x = self.pick(self._constrain(logits, p, out), p, out, gen, banned)
         yield x
         snap, T = ses.last_snap, len(ses.tokens)
-        S._ensure()
         S.prime(dict(snap, T=T))
-        t = time.perf_counter()
+        if S.auto:
+            S.pol.rate = None
+            S.pol.begin(T)
         drafts = S._draft(snap["hidden_last"][-1:], [x], np.asarray([T - 1]))
-        S.stats["draft_s"] += time.perf_counter() - t
         pos = T
         while True:
-            t = time.perf_counter()
-            lg = S.ver.run([x] + drafts, pos)
-            S.stats["verify_s"] += time.perf_counter() - t
+            lg = S.verify(x, drafts, pos)
             new, m = [], 0
-            for j in range(S.k + 1):
+            for j in range(len(drafts) + 1):
                 seen = out + new
                 row = self._constrain(lg[j], p, seen)
-                if j == S.k:
+                if j == len(drafts):
                     new.append(self.pick(row, p, seen, gen, ()))
                     break
                 ok, tok = self._accept(row, p, seen, gen, drafts[j])
@@ -296,16 +294,14 @@ class MoeBackend(Backend):
                     break
                 m += 1
             S.ver.keep(m)
+            S.settle(drafts, m)
             ses.tokens += [x] + drafts[:m]
-            S.stats["passes"] += 1
-            S.stats["drafted"] += S.k
-            S.stats["accepted"] += m
             for tok in new:
                 yield tok
             hraw = torch.from_numpy(S.ver.np["hraw"][:m + 1].copy()).to("cuda")
-            t = time.perf_counter()
+            if S.auto:
+                S.pol.begin(pos + m + 1)
             drafts = S._draft(hraw, drafts[:m] + [new[-1]], np.arange(pos, pos + m + 1))
-            S.stats["draft_s"] += time.perf_counter() - t
             x, pos = new[-1], pos + m + 1
 
     def run(self, ids, p, max_new, seed=None, on_text=None, banned=()):
@@ -433,7 +429,7 @@ def main(argv=None):
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
     ap.add_argument("--mtp", default=None, help="MTP head directory (experiments/moe/mtp_convert.py): speculative decoding")
-    ap.add_argument("--mtp-k", type=int, default=3, help="drafted tokens per main pass")
+    ap.add_argument("--mtp-k", default="auto", help="drafted tokens per main pass, or auto (spec_policy.DepthPolicy)")
     ap.add_argument("--no-constrain", action="store_true",
                     help="tool requests: no schema-constrained decoding of tool calls (constrain.py)")
     ap.add_argument("--yarn", type=float, default=0.0, help="static YaRN factor (model card: 2 for ~524K, 4 for ~1M)")
@@ -450,7 +446,7 @@ def main(argv=None):
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
-                    mtp_k=a.mtp_k, constrain=not a.no_constrain)
+                    mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain)
     if a.chat:
         return chat(be, a.max_new, not a.no_think, {} if a.temperature is None else {"temperature": a.temperature})
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))

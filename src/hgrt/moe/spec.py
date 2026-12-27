@@ -90,6 +90,7 @@ class Verifier:
             self.rec_out[i] = torch.zeros(B, *l.recurrent_states[0].shape, dtype=torch.float32, device=DEV)
         self.sel = torch.zeros(1, dtype=torch.long, device=DEV)            # accepted row, for commit
         self.np = {k: b[k].numpy() for k in ("hx", "hids", "hp", "hnext", "yh", "hf", "hraw")}
+        self.ustat = dict(union=0, single=0, events=0)
         self.graphs = {}                                                    # ga -> graphs
         self.commit_graph = None
 
@@ -257,6 +258,10 @@ class Verifier:
                 tm["gpu_s"] += t1 - t
                 for r in range(B):
                     np.add.at(R.counts[moe], self.np["hids"][r], 1)
+                u = self.ustat                               # experts loaded once for the B rows vs one row's top-k
+                u["union"] += len(np.unique(self.np["hids"][:B]))
+                u["single"] += self.np["hids"].shape[1]
+                u["events"] += 1
                 if R.mc.prefetch and moe + 1 < R.n_layers:
                     nxt = list(dict.fromkeys(int(e) for e in self.np["hnext"][:, :R.mc.prefetch].T.reshape(-1)))
                     tiers.prefetch_n(moe + 1, nxt, 2 * R.mc.prefetch)
@@ -290,15 +295,47 @@ class Verifier:
                 R._append_kv(i, R.kv[i], k, v)
 
 
+def _top1(lg):
+    """(argmax, its softmax probability) of a logits row"""
+    i = int(lg.argmax())
+    z = lg - lg[i]
+    return i, float(1.0 / np.exp(z).sum())
+
+
 class Speculator:
-    def __init__(self, R, head, k=3):
-        self.R, self.head, self.k = R, head, k
+    """MTP speculative decoding.  k: drafts per pass, or "auto": HgRT's spec_policy.DepthPolicy (the Mercurius
+    k="auto" controller, unchanged) picks 0 .. kmax drafts per block from the drafts' top-1 probabilities and the
+    verification cost V(M) per row count M, which here is measured online (it is dominated by the union of the rows'
+    experts and their residency, not by a fixed graph replay as on Mercurius)."""
+
+    def __init__(self, R, head, k=3, kmax=4):
+        self.R, self.head = R, head
+        self.auto = k == "auto"
+        self.k = kmax if self.auto else int(k)
+        self.vers = {}
         self.ver = None
-        self.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0)
+        self.pol = None
+        self.vt = {}                                             # M -> measured seconds per verification (EMA)
+        self.stats = dict(passes=0, drafted=0, accepted=0, draft_s=0.0, verify_s=0.0, hist=[0] * (self.k + 1))
+        if self.auto:
+            from ..spec_policy import DepthPolicy
+            self.pol = DepthPolicy(self.k, self._vcost)
+
+    def _vcost(self, M, T):
+        if M in self.vt:
+            return self.vt[M]
+        base = self.vt.get(1) or next(iter(self.vt.values()), 0.1)
+        return base * (1 + 0.3 * (M - 1))                        # prior until measured: extra rows add ~30 % each
+
+    def _verifier(self, B):
+        v = self.vers.get(B)
+        if v is None:
+            v = self.vers[B] = Verifier(self.R, B)
+        self.ver = v
+        return v
 
     def _ensure(self):
-        if self.ver is None or self.ver.B != self.k + 1:
-            self.ver = Verifier(self.R, self.k + 1)
+        self._verifier(self.k + 1)
 
     def prime(self, snap):
         """the head's K/V over the prompt's last positions (snap["hidden_last"]: (W, H) before the final norm,
@@ -312,22 +349,72 @@ class Speculator:
             self.head.forward(h[a:e], ids[a + 1:e + 1], np.arange(T - W + a, T - W + e))
 
     def _draft(self, h_rows, nxt, pos):
-        """head rows for the verified positions (their K/V stay), then k - 1 chained steps (rolled back after)"""
+        """head rows for the verified positions (their K/V stay), then chained steps (rolled back after): k drafts, or
+        with k="auto" as many as the policy keeps (Mercurius _draft_auto)"""
+        t0 = time.perf_counter()
         lg, z = self.head.forward(h_rows, nxt, pos)
-        d = [int(lg[-1].argmax())]
         n0 = self.head.n
         p = int(pos[-1])
-        for s in range(1, self.k):
-            lg, z = self.head.forward(z[-1:], [d[-1]], [p + s], main_hidden=False)
-            d.append(int(lg[0].argmax()))
+        d, pr = _top1(lg[-1])
+        drafts, probs = [], []
+        if not self.auto:
+            drafts.append(d)
+            for s in range(1, self.k):
+                lg, z = self.head.forward(z[-1:], [drafts[-1]], [p + s], main_hidden=False)
+                drafts.append(_top1(lg[0])[0])
+        else:
+            pol, S, nd = self.pol, 1.0, 1
+            keep, S1 = pol.keep(0, pr, S)
+            if keep:
+                drafts.append(d); probs.append(pr); S = S1
+                while pol.want_more(len(drafts), S, probs[-1]):
+                    lg, z = self.head.forward(z[-1:], [drafts[-1]], [p + len(drafts)], main_hidden=False)
+                    nd += 1
+                    d, pr = _top1(lg[0])
+                    keep, S1 = pol.keep(len(drafts), pr, S)
+                    if not keep:
+                        break
+                    drafts.append(d); probs.append(pr); S = S1
+            self._nd = nd
         self.head.n = n0
-        return d
+        self._probs = probs
+        self.stats["draft_s"] += time.perf_counter() - t0
+        self._td = time.perf_counter() - t0
+        return drafts
+
+    def verify(self, x, drafts, pos):
+        """one main pass over [x] + drafts -> logits (B, V); the verification time feeds V(M)"""
+        B = len(drafts) + 1
+        v = self._verifier(B)
+        t = time.perf_counter()
+        lg = v.run([x] + drafts, pos)
+        dt = time.perf_counter() - t
+        self.stats["verify_s"] += dt
+        self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt
+        self._tv = dt
+        return lg
+
+    def settle(self, drafts, m):
+        """bookkeeping after a pass that kept m of the drafts"""
+        self.stats["passes"] += 1
+        self.stats["drafted"] += len(drafts)
+        self.stats["accepted"] += m
+        self.stats["hist"][len(drafts)] += 1
+        if self.auto:
+            self.pol.end(len(drafts), m, self._probs, self._td + self._tv, self._td, self._nd)
+
+    def union_stats(self):
+        u = dict(union=0, single=0, events=0)
+        for v in self.vers.values():
+            for k in u:
+                u[k] += v.ustat[k]
+        by = {B: round(v.ustat["union"] / max(v.ustat["events"], 1), 1) for B, v in sorted(self.vers.items())}
+        return dict(u, experts_per_layer_by_rows=by)
 
     @torch.no_grad()
     def generate(self, snap, max_new=64, stops=()):
         R = self.R
         R.start(snap)
-        self._ensure()
         self.prime(snap)
         T = snap["T"]
         x = int(snap["last_logits"].argmax())
@@ -335,24 +422,20 @@ class Speculator:
         if x in stops:
             return out
         R.timing = dict(gpu_s=0.0, expert_s=0.0)
-        hl = snap["hidden_last"][-1:]
-        t = time.perf_counter()
-        drafts = self._draft(hl, [x], np.asarray([T - 1]))
-        self.stats["draft_s"] += time.perf_counter() - t
+        if self.auto:
+            self.pol.rate = None
+            self.pol.begin(T)
+        drafts = self._draft(snap["hidden_last"][-1:], [x], np.asarray([T - 1]))
         pos = T
         while len(out) < max_new:
-            t = time.perf_counter()
-            lg = self.ver.run([x] + drafts, pos)
-            self.stats["verify_s"] += time.perf_counter() - t
+            lg = self.verify(x, drafts, pos)
             a = lg.argmax(-1)
             m = 0
-            while m < self.k and drafts[m] == a[m]:
+            while m < len(drafts) and drafts[m] == a[m]:
                 m += 1
             self.ver.keep(m)
+            self.settle(drafts, m)
             new = drafts[:m] + [int(a[m])]
-            self.stats["passes"] += 1
-            self.stats["drafted"] += self.k
-            self.stats["accepted"] += m
             stop = False
             for tok in new:
                 out.append(tok)
@@ -362,10 +445,9 @@ class Speculator:
             if stop:
                 break
             hraw = torch.from_numpy(self.ver.np["hraw"][:m + 1].copy()).to(DEV)
-            toks = ([x] + drafts)[1:m + 1] + [int(a[m])]
-            t = time.perf_counter()
-            drafts = self._draft(hraw, toks, np.arange(pos, pos + m + 1))
-            self.stats["draft_s"] += time.perf_counter() - t
+            if self.auto:
+                self.pol.begin(pos + m + 1)
+            drafts = self._draft(hraw, drafts[:m] + [int(a[m])], np.arange(pos, pos + m + 1))
             x = int(a[m])
             pos += m + 1
         return out[:max_new]
