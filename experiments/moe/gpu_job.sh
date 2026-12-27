@@ -25,9 +25,11 @@ while :; do
   (( $(date +%s) > end )) && { echo "GPU never free"; exit 75; }
   sleep 10
 done
-rm -f "$OUT/$name.watch/verdict.log"
+rm -f "$OUT/$name.watch/verdict.log" "$OUT/$name.watch/stalled"
+/home/alex/venvs/gen/bin/python "$ROOT/experiments/moe/lockguard.py" "$OUT/build/*" "$ROOT/third_party/foveakv_v2/gpu/build/*" \
+  "/media/alex/EXT_DISK/moe_opt/cache/torch_extensions/*" "$HOME/.cache/hgrt/*" || { rm -f "$LOCK"; echo "STALE BUILD LOCK: stopping"; exit 3; }
 setsid "$W" "$OUT/$name.watch" 0 $UNIT > "$OUT/$name.watch/watch.out" 2>&1 & WP=$!
-cleanup() { systemctl --user stop $UNIT 2>/dev/null || true; kill -- -$WP 2>/dev/null || true; kill ${CU:-} 2>/dev/null || true; rm -f "$LOCK"; }
+cleanup() { systemctl --user stop $UNIT 2>/dev/null || true; kill -- -$WP 2>/dev/null || true; kill ${CU:-} ${SW:-} 2>/dev/null || true; rm -f "$LOCK"; }
 trap cleanup EXIT
 systemctl --user reset-failed $UNIT 2>/dev/null || true
 t0=$(date +%s)
@@ -36,6 +38,16 @@ t0=$(date +%s)
     u=$(awk '/usage_usec/{print $2}' $cg/cpu.stat 2>/dev/null || echo 0); read -r _ a b c d e f g h _ < /proc/stat
     echo "$(date +%T) $(cat $k10) $u $((a+b+c+e+f+g+h)) $((a+b+c+d+e+f+g+h))"
   done ) > "$OUT/$name.watch/cpu_use.log" 2>&1 & CU=$!
+( stall=${STALL:-600}; last=-1; since=$(date +%s)                # stall watchdog: the job's CPU time must advance 1 s
+  cg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/mresearch.slice/$UNIT.service   # per $stall s
+  while sleep 30; do
+    u=$(awk '/usage_usec/{print $2}' $cg/cpu.stat 2>/dev/null) || continue; [ -n "$u" ] || continue
+    if (( last < 0 || u - last >= 1000000 )); then last=$u; since=$(date +%s); continue; fi
+    if (( $(date +%s) - since >= stall )); then
+      echo "STALLED: no CPU progress for ${stall}s $(date)" | tee "$OUT/$name.watch/stalled"
+      systemctl --user kill -s USR1 $UNIT; sleep 10; systemctl --user stop $UNIT; break
+    fi
+  done ) & SW=$!
 systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p Nice=19 -p IOSchedulingClass=idle \
   -p MemorySwapMax=0 -p MemoryMax=${MEM:-8G} -p CPUQuota=${CPUQ:-600%} -p RuntimeMaxSec=${RT:-1200} -p WorkingDirectory="$ROOT" \
   -p StandardOutput=truncate:"$OUT/$name.log" -p StandardError=truncate:"$OUT/$name.err" \
@@ -44,6 +56,8 @@ systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p N
   -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -E TRITON_CACHE_DIR=/media/alex/EXT_DISK/moe_opt/cache/triton -E TORCH_EXTENSIONS_DIR=/media/alex/EXT_DISK/moe_opt/cache/torch_extensions -E HGRT_VRAM_TRACE=${HGRT_VRAM_TRACE:-0} \
   -E PATH=/home/alex/venvs/gen/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin "$@"
 rc=$?
+kill $SW 2>/dev/null
+[ -e "$OUT/$name.watch/stalled" ] && { cat "$OUT/$name.watch/stalled"; rc=97; }
 if [ -e ~/.cache/mresearch.hold ] && (( $(stat -c %Y ~/.cache/mresearch.hold) >= t0 )); then
   echo "ENDED BY THE GOVERNOR: $(cat ~/.cache/mresearch.hold)"; rc=98            # a stopped unit reports success
 fi

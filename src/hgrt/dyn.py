@@ -40,7 +40,7 @@ def sel_ext():
     """csrc/dyn_select.cu (fused score + exact radix top-k with the count on the GPU), JIT-built once."""
     global _SEL
     if _SEL is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability()
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
@@ -59,7 +59,7 @@ def tc_ext():
     """csrc/dyn_kernels.cu (coarse pass on the tensor cores, delta pass, step glue), JIT-built once for this head size."""
     global _TC
     if _TC is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability()
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
@@ -290,7 +290,7 @@ def v2_ext():
     """csrc/dyn_v2.cu (codec v2 step glue), JIT-built once per (head size, GQA group)."""
     global _V2
     if _V2 is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability()
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"

@@ -9,7 +9,7 @@ _EXT = None
 def ext():
     global _EXT
     if _EXT is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (8, 7)
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"

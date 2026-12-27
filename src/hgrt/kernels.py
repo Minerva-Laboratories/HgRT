@@ -9,7 +9,7 @@ _EXT = None
 def ext():
     global _EXT
     if _EXT is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability()
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
@@ -89,7 +89,7 @@ def ops():
     """fused single-token ops (csrc/ops.cu)."""
     global _OPS
     if _OPS is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         ext()                                                     # sets TORCH_CUDA_ARCH_LIST
         bd = os.path.join(os.environ.get("HGRT_BUILD_DIR", os.path.expanduser("~/.cache/hgrt")), "ops")
         os.makedirs(bd, exist_ok=True)

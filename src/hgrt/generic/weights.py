@@ -38,7 +38,7 @@ def w8ext():
     """JIT build of csrc/w8.cu, cached under $HGRT_BUILD_DIR (default ~/.cache/hgrt)."""
     global _W8EXT
     if _W8EXT is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "csrc", "w8.cu")
         bd = os.path.join(os.environ.get("HGRT_BUILD_DIR", os.path.expanduser("~/.cache/hgrt")), "w8")
         os.makedirs(bd, exist_ok=True)

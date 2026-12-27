@@ -29,7 +29,10 @@ _EXT = None
 def ext():
     global _EXT
     if _EXT is None:
-        from torch.utils.cpp_extension import load
+        try:
+            from hgrt.ext_load import load                     # no JIT baton when the prebuilt .so is current
+        except ImportError:
+            from torch.utils.cpp_extension import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:          # build for the GPU in this machine
             major, minor = torch.cuda.get_device_capability()
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
