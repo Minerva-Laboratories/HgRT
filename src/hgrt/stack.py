@@ -110,12 +110,13 @@ class StackCache(fg.GainShape):
             s[:, 0] = -math.inf
         return s
 
-    def _score(self, re, qr, qs, npg):
+    def _score(self, re, qr, qs, npg, npg_dev=None):
         """page scores into self._scores. SparsePage's kernel takes 4 query heads per KV head; a group of 8 is scored as
-        two halves and combined by max, which is the score's definition over the group."""
+        two halves and combined by max, which is the score's definition over the group. npg_dev: the live page count
+        on the GPU (graph mode; npg is then the capacity)."""
         def one(a, out):
             re.score(qr[:, a:a + 4].contiguous(), qs[:, a:a + 4].contiguous(), self.kmu, self.U, self.lamres, self.kmx,
-                     self.kmn, npg, int(self.cov), int(self.bound), self.sig, out, None)
+                     self.kmn, npg, int(self.cov), int(self.bound), self.sig, out, npg_dev)
         one(0, self._scores)
         if G == 8:
             if not hasattr(self, "_scores2"):
@@ -264,8 +265,7 @@ class StackCache(fg.GainShape):
         npg_cap = self.cap // BLK
         qs = (q.float() * self.scale).view(self.Hkv, G, D)
         qr = (qs @ self.Rt).contiguous()
-        re.score(qr, qs.contiguous(), self.kmu, self.U, self.lamres, self.kmx, self.kmn, npg_cap, int(self.cov),
-                 int(self.bound), self.sig, self._scores, self.npg_dev)
+        StackCache._score(self, re, qr, qs, npg_cap, self.npg_dev)          # G = 8: two halves of 4 (was: G = 4 only)
         if V2:
             self._scores[:, 0] = -math.inf                                      # page 0 is read exactly
         re.select(self._scores, npg_cap, self.m_max, self._sel, self.npg_dev, float(self.rho), self.ntok_dev)
