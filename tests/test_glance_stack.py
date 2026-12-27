@@ -154,3 +154,55 @@ def test_dump_restore_keeps_segments():
     assert all(torch.equal(b.perm[s], a.perm[s]) for s in a.perm)
     assert len(b.held) == len(a.held) and all(torch.equal(x[1], y[1]) for x, y in zip(a.held, b.held))
     assert torch.equal(b.S_all[0], a.S_all[0]) and b.S_all[1] == a.S_all[1]
+
+
+def test_dump_restore_then_decode_is_bit_exact():
+    """dump after a clustered two-piece prefill, 300 decode appends + reads (block encodes, tail retirements), restore
+    (in place and into a fresh cache): every tensor / scalar attribute equals the dump-time state and the same 300 reads
+    are bit-identical (the long_ctx restore check's 0.25 logit difference does not come from the cache's own state)"""
+    from hgrt.moe import kvstore
+    from hgrt.moe.glance_stack import GlanceStack
+    import io
+
+    def keys(T, g):
+        mu = torch.randn(-(-T // 128), 1, 2, 256, generator=g) * 0.8
+        return (torch.randn(mu.shape[0], 128, 2, 256, generator=g) + mu).reshape(-1, 2, 256)[:T].transpose(0, 1), \
+            torch.randn(2, T, 256, generator=g)
+
+    def state(c):
+        return {n: (x.clone() if isinstance(x, torch.Tensor) else x) for n, x in vars(c).items()
+                if isinstance(x, (torch.Tensor, int, float, bool, str)) or x is None}
+
+    def same(a, b):
+        assert set(a) == set(b)
+        for n in a:
+            x, y = a[n], b[n]
+            assert (torch.equal(x, y) if isinstance(x, torch.Tensor) else x == y), n
+
+    g = torch.Generator().manual_seed(5)
+    c = GlanceStack(2, 8192, device="cpu", rho=0.2, cluster_win=1024)
+    k, v = keys(3000, g)
+    for a, b in ((0, 1100), (1100, 3000)):
+        c.observe_q(torch.randn(16, b - a, 256, generator=g), a)
+        kvstore.append_rows(c, k[:, a:b], v[:, a:b])
+        c.end_prefill()
+    assert c.segs and c.held
+    buf = io.BytesIO()
+    torch.save(kvstore.dump(c), buf)
+    s0 = state(c)
+    steps = [(torch.randn(16, 256, generator=g), torch.randn(1, 2, 256, generator=g), torch.randn(1, 2, 256, generator=g))
+             for _ in range(300)]
+
+    def run(c):
+        out = []
+        for q, kk, vv in steps:
+            c.append(kk, vv)
+            out.append(c.attend_ref(q))
+        return out
+
+    oa = run(c)
+    for target in (c, GlanceStack(2, 8192, device="cpu", rho=0.2, cluster_win=1024)):
+        buf.seek(0)
+        kvstore.restore(target, torch.load(buf, weights_only=False))
+        same(s0, state(target))
+        assert all(torch.equal(x, y) for x, y in zip(oa, run(target)))
