@@ -41,7 +41,7 @@ systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p N
   -p StandardOutput=truncate:"$OUT/$name.log" -p StandardError=truncate:"$OUT/$name.err" \
   -E PYTHONPATH="$ROOT/experiments/moe/loud:$ROOT/src${XPATH:+:$XPATH}" -E HGRT_CUDA_SYNC=blocking -E OMP_NUM_THREADS=1 -E MKL_NUM_THREADS=1 -E PYTHONUNBUFFERED=1 \
   -E PYTHONDONTWRITEBYTECODE=1 -E HGRT_BUILD_DIR="$OUT/build" -E MAX_JOBS=6 -E CC=/usr/bin/gcc -E CXX=/usr/bin/g++ -E TOKENIZERS_PARALLELISM=false \
-  -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -E TRITON_CACHE_DIR=/media/alex/EXT_DISK/moe_opt/cache/triton -E TORCH_EXTENSIONS_DIR=/media/alex/EXT_DISK/moe_opt/cache/torch_extensions \
+  -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -E TRITON_CACHE_DIR=/media/alex/EXT_DISK/moe_opt/cache/triton -E TORCH_EXTENSIONS_DIR=/media/alex/EXT_DISK/moe_opt/cache/torch_extensions -E HGRT_VRAM_TRACE=${HGRT_VRAM_TRACE:-0} \
   -E PATH=/home/alex/venvs/gen/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin "$@"
 rc=$?
 if [ -e ~/.cache/mresearch.hold ] && (( $(stat -c %Y ~/.cache/mresearch.hold) >= t0 )); then

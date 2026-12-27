@@ -9,6 +9,7 @@ routed experts (moe.tiers).  Decode is one CUDA graph per GPU segment between ha
     out = R.generate(snap, 64)"""
 import glob
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -40,6 +41,11 @@ class MoeConfig:
     gpu_group: int = 32              # prefill on the GPU: experts streamed and run together (about 2 MB each)
     vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
     vram_refresh: bool = True        # re-pick the VRAM set from each prompt's routes (False: fixed by the first)
+    prefill_drop_vram: bool = True   # automatic slots: drop the VRAM expert slots before a prefill of 256+ tokens or one
+                                     # that will cluster (the slots are re-picked after it anyway).  2026-12-27: with 23
+                                     # slots resident a second 32K prefill lost 640 MiB outside PyTorch (about 4 MiB
+                                     # per layer) and ran out of VRAM in the clustering encode; the first (no slots) fit.
+                                     # Trade: the re-pick uploads the slots again (up to ~1.8 GB of experts per prompt)
     vram_margin_mib: int = 700       # VRAM kept free for transient use when vram_slots is automatic: a prefill chunk's
                                      # activations and attention scratch, decode graphs and temporaries.  Everything
                                      # persistent (the K/V storage for `ctx`, staging slots, buffers) is allocated before
@@ -370,6 +376,10 @@ class MoeRunner(Runner):
         mm = self.m.model
         cap = -(-self.mc.ctx // 128) * 128
         assert T < cap, (T, cap)
+        if self.mc.prefill_drop_vram and self.mc.vram_slots < 0 and self.tiers.slots and (
+                len(ids) >= 256 or any(getattr(c, "cluster_win", 0) and T - c.cl_start >= c.cluster_win
+                                       for c in (self.comp or {}).values())):
+            self.tiers.drop_vram()                   # re-picked after the prefill (fill_vram: slots is None)
         self._reserve()
         ex = self.mc.exact_read if self.comp is not None else cap
         for i, st in self.stores.items():
@@ -384,6 +394,12 @@ class MoeRunner(Runner):
         torch.cuda.reset_peak_memory_stats()
         r0 = torch.cuda.memory_allocated()
         self.prefill_free0 = torch.cuda.mem_get_info()[0]          # free VRAM as the prefill starts (reports)
+        trace = os.environ.get("HGRT_VRAM_TRACE") == "1"
+        if trace:
+            print(f"VRAM prefill start T={T}: free {self.prefill_free0 >> 20} MiB, torch alloc "
+                  f"{torch.cuda.memory_allocated() >> 20} reserved {torch.cuda.memory_reserved() >> 20}, slots "
+                  f"{self.tiers.n_slots if self.tiers.slots else 0}, margin {self._margin() >> 20}", file=sys.stderr, flush=True)
+            self._vmin = self.prefill_free0
         lin = past["lin"].clone() if p0 else LinCache(self.lin_ids)
         if not p0:                                   # counts = the conversation's routes: they pick the VRAM set
             self.counts[:] = 0
@@ -414,6 +430,12 @@ class MoeRunner(Runner):
             for i, layer in enumerate(mm.layers):
                 t0 = time.perf_counter()
                 xs, eis, ps, shs = [], [], [], []
+                if trace:
+                    f_ = torch.cuda.mem_get_info()[0]
+                    if f_ < self._vmin:
+                        self._vmin = f_
+                        print(f"VRAM new min {f_ >> 20} MiB at layer {i} span {span[0]}: torch alloc "
+                              f"{torch.cuda.memory_allocated() >> 20}", file=sys.stderr, flush=True)
                 for j, (a, e) in enumerate(span):        # token mixer chunk by chunk (attention / GDN as before)
                     with torch.autocast(DEV, dtype=torch.bfloat16):
                         y = layer.input_layernorm(hs[j])
