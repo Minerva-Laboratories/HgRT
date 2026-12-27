@@ -30,8 +30,10 @@ ap.add_argument("--host-slots", type=int, default=56)
 ap.add_argument("--n", type=int, default=128)
 ap.add_argument("--cpu-threads", type=int, default=2)
 ap.add_argument("--arms", default="exact,sp+fkv,fkv")
+ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
 a = ap.parse_args()
-R = MoeRunner(a.model, MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads))
+R = MoeRunner(a.model, MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads,
+                                 prefill_chunk=a.prefill_chunk))
 enc = lambda s: R.tok.encode(s, add_special_tokens=False).ids
 book = enc(open(a.book).read())
 facts = [enc(f"\nThe secret code for the {k} is {v}.\n") for k, v in FACTS]
