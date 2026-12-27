@@ -377,7 +377,7 @@ class MoeBackend(Backend):
         info = {"prompt_tokens": len(ids), "completion_tokens": len(out), "prefill_s": round(t1 - t0, 3),
                 "decode_s": round(t2 - t1, 3), "decode_tok_s": round((len(out) - 1) / max(t2 - t1, 1e-9), 1),
                 "reused_tokens": st["reused"], "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"],
-                "context": len(self.session.tokens), "host_slots": self.engine.tiers.host[0].capacity,
+                "context": len(self.session.tokens), "host_slots": self.runner.tiers.host[0].capacity,
                 "sampling": {k: v for k, v in p.items() if k not in ("_tc", "tools")}}
         if p.get("_tc") is not None:
             info["constraint_fallbacks"] = p["_tc"].issues
