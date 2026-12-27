@@ -85,6 +85,19 @@ class Store:
         self.k = torch.empty(Hkv, cap, D, dtype=torch.bfloat16, device=DEV)
         self.v = torch.empty_like(self.k)
         self.n = 0
+        self.qq, self.nq = None, 0                 # sum of q q^T per KV head over every 4th prefill query (glance metric)
+
+    def observe_q(self, q, pos):                   # q (Hq, t, D) post-RoPE, pos (t,) absolute positions
+        x = q[:, pos % 4 == 0].float()
+        Hkv = self.k.shape[0]
+        x = x.reshape(Hkv, -1, x.shape[-1])        # query heads h G .. h G + G - 1 pooled per KV head
+        a = x.transpose(1, 2) @ x
+        self.qq = a if self.qq is None else self.qq + a
+        self.nq += x.shape[1]
+
+    def qm(self):
+        """the prompt's E[q q^T] per KV head (Hkv, D, D), or None"""
+        return None if self.qq is None else self.qq / self.nq
 
     def put(self, k, v):          # k, v (Hkv, t, D)
         t = k.shape[1]
@@ -239,6 +252,8 @@ class Runner:
         if prefill:
             st = cache
             st.put(k[0].to(torch.bfloat16), v[0].to(torch.bfloat16))
+            if W is None:                            # global layers: the glance read's clustering metric
+                st.observe_q(q[0], self._pos[0])
             # flash attention with native GQA over the store (no K/V expansion: growing temporaries fragment the
             # caching allocator; on the Orin that took a 128K prefill past 48 GB); never the math backend
             o = self._prefill_attn(q, st, T, W)
@@ -326,5 +341,7 @@ class Runner:
                 finally:
                     FG.SHARED_EXACT = None
                 c.prefill(st.k[:, :snap["T"]].transpose(0, 1), st.v[:, :snap["T"]].transpose(0, 1))
+                if hasattr(c, "after_prefill"):      # glance: clustered pages in the prompt's query metric
+                    c.after_prefill(st.qm())
                 caches[i] = c
         return caches
