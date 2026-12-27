@@ -101,6 +101,14 @@ class ExpertReader:
                 buf = self.owner.pop(view.ctypes.data)
                 self.free.setdefault(len(buf), []).append(buf)
 
+    def trim(self):
+        """give the physical pages of every free buffer back to the OS (MADV_DONTNEED: the mapping stays valid and
+        reusable; a later read faults its pages in again).  After the host pool shrinks."""
+        with self.lock:
+            for bufs in self.free.values():
+                for b in bufs:
+                    b.madvise(mmap.MADV_DONTNEED)
+
     def close(self):
         self.pool.shutdown()
         os.close(self.fd)

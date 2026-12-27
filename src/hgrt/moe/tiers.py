@@ -191,6 +191,24 @@ class Tiers:
             else:
                 self._free(layer, r)
 
+    def resize_host(self, n):
+        """host pool capacity n experts per layer; shrinking evicts each layer's coldest (the policy's victim) and gives
+        their pages back"""
+        n = max(0, int(n))
+        shrink = False
+        for layer, h in enumerate(self.host):
+            h.capacity = n
+            while len(h) > n:
+                v = h.evict()
+                if v is None:
+                    break
+                self._drop(layer, v)
+                shrink = True
+        if shrink:
+            self.spare.clear()
+            self.reader.trim()
+        return n
+
     def _drop(self, layer, e):
         r = self.data.pop((layer, e), None)
         if r is not None:

@@ -145,7 +145,8 @@ for conv in range(a.conversations):
                    cached=u.get("prompt_tokens_details", {}).get("cached_tokens"), prefill_s=x.get("prefill_s"),
                    prefilled=x.get("prefilled_tokens"), rollbacks=x.get("rollbacks"), decode_tok_s=x.get("decode_tok_s"),
                    finish=out["choices"][0]["finish_reason"], tool_ok=ok, tool=why, rss_GB=rss(),
-                   memavail_GB=memavail(), memavail_min_GB=MIN[0],
+                   memavail_GB=memavail(), memavail_min_GB=MIN[0], host_slots=x.get("host_slots"),
+                   context=x.get("context"),
                    arg_chars=max((len(c["function"]["arguments"]) for c in m.get("tool_calls") or []), default=0),
                    constraint_fallbacks=x.get("constraint_fallbacks"), long_arg_turn=long_turn,
                    cpu_C=int(open(k10 + "/temp1_input").read()) / 1000)

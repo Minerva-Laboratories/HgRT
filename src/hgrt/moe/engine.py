@@ -32,6 +32,15 @@ from .tiers import Tiers
 DEV = "cuda"
 
 
+def _memavail():
+    """MemAvailable in bytes"""
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
 @dataclass
 class MoeConfig:
     ctx: int = 4096                  # positions of the exact KV store
@@ -54,6 +63,15 @@ class MoeConfig:
                                      # persistent (the K/V storage for `ctx`, staging slots, buffers) is allocated before
                                      # the expert slots are sized; they take the rest, are re-sized after each prefill
                                      # and shrink before one if the free VRAM fell below the margin
+    host_floor_gb: float = 0.0       # > 0: adaptive host pool, host_slots is only the starting size: at turn boundaries
+                                     # and every host_check decode tokens, MemAvailable below the floor shrinks the pool
+                                     # by the slots that make up the deficit (coldest evicted, pages returned); above
+                                     # floor + host_grow_gb for host_grow_after checks in a row (none since a shrink)
+                                     # grows it by one, up to host_max.  0: fixed host_slots
+    host_grow_gb: float = 0.5
+    host_grow_after: int = 3
+    host_check: int = 64
+    host_max: int = 72
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "lfuh"        # default since the 2026-12-27 decode gate (32 host slots, 4 prompts, same tokens):
     prefetch: int = 4                # plain 9.09 / k=2 spec 9.95 tok/s vs heat + prefetch 8: 7.19 / 7.07
@@ -230,6 +248,7 @@ class MoeRunner(Runner):
         self.append_transient = 0        # bytes: the same for appends of at most one chunk without clustering (RainBench
                                          # turns); they keep their VRAM slots, so their margin is this one
         self._short = False
+        self.host_log = []               # adaptive host pool: (time, slots, MemAvailable GB) at every resize
         self.prefill_transient = 0       # bytes: the largest PyTorch transient a prefill allocated beyond what it started
                                          # with (measured; bounded in T: chunks, attention slices, the clustering window;
                                          # allocated, not reserved: with expandable segments the reserved peak missed it)
@@ -478,6 +497,8 @@ class MoeRunner(Runner):
                 c.end_prefill()                          # glance: cluster the retired remainder of this prompt
         torch.cuda.synchronize()
         tr = torch.cuda.max_memory_allocated() - r0
+        if self.mc.host_floor_gb > 0:
+            self.adapt_host()                            # a turn boundary: the adaptive host pool's check
         if self._short:
             self.append_transient = max(self.append_transient, tr)
         else:
@@ -709,8 +730,35 @@ class MoeRunner(Runner):
                 self.decode_reserve_mib = max(0, f0 - torch.cuda.mem_get_info()[0]) >> 20
 
     @torch.no_grad()
+    def adapt_host(self):
+        """the adaptive host pool's check (MoeConfig.host_floor_gb) -> the pool size"""
+        mc, T = self.mc, self.tiers
+        cur = T.host[0].capacity
+        if mc.host_floor_gb <= 0:
+            return cur
+        avail = _memavail()
+        per = sum(self.table.expert_nbytes(l) for l in range(self.n_layers))     # one slot in every layer
+        if avail < mc.host_floor_gb * 1e9:
+            n = max(0, cur - int(-(-(mc.host_floor_gb * 1e9 - avail) // per)))
+            self._above = 0
+        elif avail > (mc.host_floor_gb + mc.host_grow_gb) * 1e9 and cur < mc.host_max:
+            self._above = getattr(self, "_above", 0) + 1
+            n = cur + 1 if self._above >= mc.host_grow_after else cur
+            if n != cur:
+                self._above = 0
+        else:
+            self._above = 0
+            n = cur
+        if n != cur:
+            T.resize_host(n)
+            self.host_log.append((round(time.time(), 1), n, round(avail / 1e9, 2)))
+        return n
+
     def step(self, tok, pos):
         """token at position pos -> logits (V,) fp32 numpy"""
+        self._nstep = getattr(self, "_nstep", 0) + 1
+        if self.mc.host_floor_gb > 0 and self._nstep % self.mc.host_check == 0:
+            self.adapt_host()
         b, tiers = self.b, self.tiers
         self.emb([tok], b["emb"].numpy())
         b["pos"].fill_(pos)

@@ -51,6 +51,23 @@ class Slots:
         if len(self.uses) >= self.capacity:
             if self.policy == "static":
                 return False, None
+            victim = self._victim(protect)
+            if victim is None:
+                return False, None
+            del self.uses[victim]
+        self.uses[k] = 1
+        return True, victim
+
+    def evict(self, protect=()):
+        """remove the policy's coldest key (a shrinking pool) -> that key or None"""
+        v = self._victim(protect)
+        if v is not None:
+            del self.uses[v]
+        return v
+
+    def _victim(self, protect=()):
+        if True:
+            victim = None
             cands = (c for c in self.uses if c not in protect)
             if self.policy == "lfu":
                 victim = min(cands, key=self.uses.__getitem__, default=None)
@@ -66,8 +83,4 @@ class Slots:
                 victim = first if victim is None else victim
             else:
                 victim = next(cands, None)
-            if victim is None:
-                return False, None
-            del self.uses[victim]
-        self.uses[k] = 1
-        return True, victim
+            return victim

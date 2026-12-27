@@ -28,12 +28,12 @@ IM_START = "<|im_start|>"
 # RainBench agent (one conversation 32K -> 150K+, ~2K appended per turn; host <= ~6 GB, CPU < 75 C, >= 3 cores free).
 # prefill_chunk 2048: an append costs ~2 expert passes (each streams ~all experts) instead of ~5 at 512.  Provisional:
 # host_slots / ctx are set from the soak's measured footprint; ctx 524288 (YaRN x2, memory mode) is the 500K target.
-RAINBENCH = dict(host_slots=3, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=32,   # s4 once needle_set passes
+RAINBENCH = dict(host_slots=8, host_floor_gb=6.0, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=32,   # s4 once needle_set passes
                  mtp=None)
-# host_slots 3 (2026-12-27 soak to 150K at 16: server RSS 4.92 GB at 37K, 5.91 peak at 95K, 5.68 at 150K; MemAvailable
-# 5.0-5.1 GB from 81K on, 4.49 min.  Each host slot is 76.5 MB, so 13 fewer keep MemAvailable at about 6 GB at 150K;
-# trade: more expert reads per decode token, measured in the follow-up soak).  Plain decode: at 32K no spec mode beat
-# plain beyond noise (auto + head-skip 1.04x, k=2 1.04x, auto 0.92x; 2026-12-27 speed window)
+# Adaptive host pool (2026-12-27): start at 8 experts per layer, keep MemAvailable >= 6 GB (shrink by the deficit,
+# grow one slot after 3 checks above 6.5 GB).  Fixed sizes measured in the 150K soaks: 16 slots: RSS 5.68 GB at 150K,
+# MemAvailable 5.0-5.1 GB, decode 5.0-5.3 tok/s; 3 slots: RSS about 1 GB lower, decode about a third slower.  Plain
+# decode: at 32K no spec mode beat plain beyond noise (auto + head-skip 1.04x, k=2 1.04x, auto 0.92x).
 STATES = 4                                  # saved recurrent states kept (about 31 MB of host memory each)
 
 
@@ -377,7 +377,7 @@ class MoeBackend(Backend):
         info = {"prompt_tokens": len(ids), "completion_tokens": len(out), "prefill_s": round(t1 - t0, 3),
                 "decode_s": round(t2 - t1, 3), "decode_tok_s": round((len(out) - 1) / max(t2 - t1, 1e-9), 1),
                 "reused_tokens": st["reused"], "prefilled_tokens": st["prefilled"], "rollbacks": st["rollbacks"],
-                "context": len(self.session.tokens),
+                "context": len(self.session.tokens), "host_slots": self.engine.tiers.host[0].capacity,
                 "sampling": {k: v for k, v in p.items() if k not in ("_tc", "tools")}}
         if p.get("_tc") is not None:
             info["constraint_fallbacks"] = p["_tc"].issues
@@ -430,7 +430,11 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8083)
     ap.add_argument("--ctx", type=int, default=16384, help="context (compressed K/V: about 6 KB of VRAM per position; exact: 20 KB)")
-    ap.add_argument("--host-slots", type=int, default=72, help="experts per layer in host memory (72: about 5.5 GB)")
+    ap.add_argument("--host-slots", type=int, default=72, help="experts per layer in host memory (72: about 5.5 GB); "
+                    "with --host-floor-gb the starting size")
+    ap.add_argument("--host-floor-gb", type=float, default=0.0,
+                    help="> 0: adaptive host pool keeping MemAvailable above this many GB (0: host_slots fixed; with "
+                         "the rainbench preset an explicit --host-slots alone fixes the size)")
     ap.add_argument("--vram-slots", type=int, default=-1)
     ap.add_argument("--cpu-kernel", choices=["ggml", "vnni"], default="ggml")
     ap.add_argument("--cpu-threads", type=int, default=4)
@@ -464,11 +468,14 @@ def main(argv=None):
         for k, v in RAINBENCH.items():
             if "--" + k.replace("_", "-") not in given:
                 setattr(a, k, v)
+        if "--host-slots" in given and "--host-floor-gb" not in given:
+            a.host_floor_gb = 0.0                      # an explicit size is a fixed size
     mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
     mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
+    mc.host_floor_gb = a.host_floor_gb
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
                     mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain)
     if a.chat:
