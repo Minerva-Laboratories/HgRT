@@ -273,13 +273,14 @@ class StackCache(fg.GainShape):
                     n_dev=self.ntok_dev, **self.gs_g)
         from .kernels import ops
         ns = self.ns_win
+        qf = q.float().contiguous()                                      # (Hq, D) fp32: dense_attn's q (MoE q is bf16)
         if V2:
-            ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)
-            ops().dense_attn(q, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
+            ops().dense_attn(qf, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)
+            ops().dense_attn(qf, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
                              self.scale)
             ns = 2 * ns
         else:
-            ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *self.p2_g, None, True, self.scale)
+            ops().dense_attn(qf, self.kraw, self.vraw, pos, self.ncomp_dev, *self.p2_g, None, True, self.scale)
         re.combine(*self.p1_g, self.nb1_g, *self.p2_g, ns, self.R, self.out_g)
         return self.out_g
 

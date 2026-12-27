@@ -356,8 +356,9 @@ class GlanceStack(StackCache):
                         n_dev=self.ntok_dev, **self.gs_g)
         from ..kernels import ops
         ns = self.ns_win
-        ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)
-        ops().dense_attn(q, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
+        qf = q.float().contiguous()                                      # (Hq, D) fp32: dense_attn's q (MoE q is bf16)
+        ops().dense_attn(qf, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)
+        ops().dense_attn(qf, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
                          self.scale)
         re.combine(*self.p1_g, self.nb1_g, *self.p2_g, 2 * ns, self.R, self.out_g)
         return self.out_g
