@@ -218,8 +218,9 @@ class MoeRunner(Runner):
         self.stores = None
         self.timing = {}
         self.decode_reserve_mib = 320    # decode buffers + graph pools until measured (start() measures them)
-        self.prefill_transient = 0       # bytes: the largest PyTorch transient a prefill reserved beyond what it started
-                                         # with (measured; bounded in T: chunks, attention slices, the clustering window)
+        self.prefill_transient = 0       # bytes: the largest PyTorch transient a prefill allocated beyond what it started
+                                         # with (measured; bounded in T: chunks, attention slices, the clustering window;
+                                         # allocated, not reserved: with expandable segments the reserved peak missed it)
 
     # ---- the MoE front: router, shared expert (GPU) ---------------------------------------------------------
     def _front(self, layer, h):
@@ -294,8 +295,9 @@ class MoeRunner(Runner):
         return torch.cuda.mem_get_info()[0]
 
     def _margin(self):
-        """VRAM kept free: mc.vram_margin_mib, or the largest prefill transient measured so far if that is larger
-        (2026-12-27: a second 32K prefill with the spec verifier resident ran out of VRAM in the clustering encode)"""
+        """VRAM made free before a prefill: mc.vram_margin_mib, or the largest prefill transient measured so far if
+        that is larger (2026-12-27: a second 32K prefill ran out of VRAM in the clustering encode).  The slots are
+        sized for decode with mc.vram_margin_mib after the prefill (they are re-picked then anyway)."""
         return max(self.mc.vram_margin_mib << 20, self.prefill_transient)
 
     def _shrink_vram(self):
@@ -380,7 +382,8 @@ class MoeRunner(Runner):
                 assert self.comp[i].n == p0, (self.comp[i].n, p0)
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
-        r0 = torch.cuda.memory_reserved()
+        r0 = torch.cuda.memory_allocated()
+        self.prefill_free0 = torch.cuda.mem_get_info()[0]          # free VRAM as the prefill starts (reports)
         lin = past["lin"].clone() if p0 else LinCache(self.lin_ids)
         if not p0:                                   # counts = the conversation's routes: they pick the VRAM set
             self.counts[:] = 0
@@ -446,7 +449,7 @@ class MoeRunner(Runner):
             if hasattr(c, "end_prefill"):
                 c.end_prefill()                          # glance: cluster the retired remainder of this prompt
         torch.cuda.synchronize()
-        self.prefill_transient = max(self.prefill_transient, torch.cuda.max_memory_reserved() - r0)
+        self.prefill_transient = max(self.prefill_transient, torch.cuda.max_memory_allocated() - r0)
         last = self.logits_np(hid[-1][-1:])[0]
         snap = dict(lin=lin, T=T, last_logits=last, kv=self.kv_state())
         if collect:
@@ -479,7 +482,7 @@ class MoeRunner(Runner):
             return self.mc.vram_slots
         per = sum(self.table.expert_nbytes(l) for l in range(self.n_layers))
         dec = 0 if self._graphs is not None else self.decode_reserve_mib << 20     # decode not set up yet
-        free = self._vram_free() + self.tiers.vram_bytes() - dec - self._margin()
+        free = self._vram_free() + self.tiers.vram_bytes() - dec - (self.mc.vram_margin_mib << 20)
         n = max(0, min(int(free // per), self.table.n_experts))
         cur = self.tiers.n_slots if self.tiers.slots else 0
         return cur if cur and cur < n < cur + 2 else n
