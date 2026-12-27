@@ -181,3 +181,61 @@ The miss path's compute is then about 10 % of the step; NVMe reading stays the b
 ## 9. Engine work left
 Qwen3.5-MoE in HgRT: Gated DeltaNet and attention (kernels exist), batch-1 GEMVs for Q8_0 (exist) and Q6_K lm_head
 (missing), router and shared expert on the GPU, hand-off of the activation to the CPU, pinned host pool.
+
+## 10. Plane tiers: experts by bit-plane coarseness (design, 2026-12-27) [D = design, S = routing-trace sim, M = measured]
+
+Idea (user): store each expert as a coarse base plus refinement planes. The tiers then follow plane coarseness:
+- VRAM holds the hot experts at full planes.
+- Host RAM holds the coarse planes of many more experts.
+- NVMe holds the refinement planes, read only when they matter.
+
+This is the FoveaKV-for-weights 3+2 idea (`~/Desktop/FoveaKV-weights/PLAN.md`), applied to the experts as shipped.
+
+**Planes are the GGUF code's own bits [D].** The experts are Q4_K (gate, up) and Q5_K (down; Q6_K in layer 39) in the UD-Q4_K_M file. The coarse plane keeps each quant's top bits, plus the block's scales and mins unchanged. The refinement plane holds the low bits.
+- Full planes are bit-exact with today's read, so nothing changes for VRAM experts or for refined experts.
+- Coarse reconstruction puts each quant at the midpoint of its dropped bits.
+- No requantization and no bf16 weights are needed, and nothing is fitted.
+- (The Lloyd–Max nested code of the weights study would need the bf16 model; not planned.)
+
+| split | coarse bytes / expert | refinement bytes | relative weight error of the coarse plane [M, `plane_err.py`, 5 layers x 4 experts] |
+|---|---|---|---|
+| c3: top 3 bits | 1.31 MB (0.72 of full) | 0.50 MB | gate/up 0.142, down 0.163 (RSS over the three: 0.26) |
+| c2: top 2 bits | 0.94 MB (0.52 of full) | 0.88 MB | gate/up 0.32, down 0.34 (RSS: 0.57) |
+
+**Refine rule [D], zero fitted parameters.** An expert's contribution to the layer output is p_e · f_e(x), where p_e is its router weight. The coarse plane changes it by about p_e · ε_e · |f_e(x)|, with ε_e the plane's relative weight error. That error is a property of the weights, computed once from the file.
+- Refine (read the refinement planes) when p_e · ε_e ≥ tol. tol is the only input.
+- Low-weight top-k experts run coarse.
+- High-weight experts get their planes, from a prefetch when the predicted route is confident, else on demand.
+- VRAM experts are always full.
+
+**Sim [S]** (`experiments/moe/plane_sim.py`; routing trace 4 x 1024 tokens with router weights; VRAM top 24 per layer; lfuh 0.99 host pool at an equal byte budget; no prefetch in any arm). Tok/s comes from the measured fit t = 77.6 ms + 0.24 ms/MB at short context, and 140.6 ms + 0.24 ms/MB at 150K (fit on host 16/24, 221/190 MB per token, 7.65/8.12 tok/s; the 150K intercept from 5.2 tok/s at host 16).
+
+| host budget | arm | NVMe MB/token | refined share | tok/s short | tok/s 150K |
+|---|---|---|---|---|---|
+| 16 full slots (1.22 GB) | full experts | 214 | - | 7.8 | 5.2 |
+| | c3, tol 0.05 | 141 | 9 % | 9.0 | 5.7 |
+| | c3, never refine | 132 | 0 | 9.2 | 5.8 |
+| | c2, tol 0.08 | 118 | 23 % | 9.4 | 5.9 |
+| | c2, tol 0.12 | 89 | 7 % | 10.1 | 6.2 |
+| 8 full slots (0.61 GB) | full experts | 271 | - | 7.0 | 4.9 |
+| | c3, tol 0.05 | 188 | 9 % | 8.2 | 5.4 |
+| | c2, tol 0.08 | 154 | 23 % | 8.7 | 5.6 |
+| | c2, tol 0.12 | 125 | 7 % | 9.3 | 5.9 |
+
+Expected: +15–30 % decode at an equal host budget. Equivalently, the 16-slot speed at about half the host memory. This holds only if quality holds: c2 run coarse at p < 0.2 is a 57 % weight error on those experts.
+
+**Open costs [D]:**
+1. **No CPU kernel computes a truncated K-quant block.** Options:
+   (a) expand coarse to a Q4_K/Q5_K block on use (bit ops, about 1.9 MB written per expert, about 100 host hits per token, so tens of ms on 2 cores: too slow);
+   (b) a coarse-plane variant of the vnni kernel (`cpu_fast`), reading 2- or 3-bit quants with the K-quant scales: the real work;
+   (c) an exact remap of c2 to ggml Q2_K: not exact (4-bit vs 6-bit scales), so it adds error.
+   Plan: (b).
+2. Prefetch must know p_e, from the predicted routes' router logits.
+3. **Adaptive host pool:** it grows and shrinks in coarse-plane units. A slot costs 37.5 (c2) or 52 (c3) MB over 40 layers instead of 76.5; the controller uses the plane size.
+
+**Gate before any default [D]:**
+- perplexity and needles at 8K and 32K, against today's read at full planes everywhere (needles counted against that read's own count);
+- decode tok/s at the RainBench floor (adaptive pool, 6 GB);
+- NVMe MB per token.
+
+The arms are c3 and c2, each over a tol sweep. Off by default until it passes.
