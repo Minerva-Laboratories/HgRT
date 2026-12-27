@@ -1,10 +1,14 @@
-"""Cache factory by name: stack* (hgrt.stack), dyn<k>-graph (FoveaKV dynamic 2+2 inside the decode graph, hgrt.dyn),
+"""Cache factory by name: glance* (hgrt.glance_stack: the final Glance read, public name SparsePage; glance20 = keep 0.2),
+stack* (hgrt.stack: the older SparsePage read, kept for A/B), dyn<k>-graph (FoveaKV dynamic 2+2 inside the decode graph, hgrt.dyn),
 sparsepage* (SparsePage on bf16 pages), anything else a FoveaKV scheme
 (bf16, bf16-kernel, gs2, gs4, dyn5, dyn10, quest5, kivi2, ...; see FoveaKV gpu/foveakv_gpu.make)."""
 from .deps import foveakv_gpu
 
 
 def make_cache(name, Hkv, Tmax, device="cuda"):
+    if name.startswith("glance"):
+        from .glance_stack import make_glance
+        return make_glance(name, Hkv, Tmax, device)
     if name.startswith("stack"):
         from .stack import make_stack
         return make_stack(name, Hkv, Tmax, device)

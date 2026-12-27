@@ -12,6 +12,7 @@ from hgrt.stack import BLK, D, G                   # noqa: E402
 
 HKV = int(os.environ.get("BENCH_HKV", 4))
 LAYERS = int(os.environ.get("BENCH_LAYERS", 8))
+STACK = os.environ.get("BENCH_STACK", "stack10")              # the paged read: stack10 (old) or glance20 (final)
 torch.manual_seed(0)
 
 
@@ -24,10 +25,12 @@ def ev():
 
 
 def stack_run(P, gen, Tmax):
-    caches = [make_cache("stack10", HKV, Tmax) for _ in range(LAYERS)]
+    caches = [make_cache(STACK, HKV, Tmax) for _ in range(LAYERS)]
     k, v = kv(P)
     for c in caches:
         c.prefill(k, v)
+        if hasattr(c, "after_prefill"):                      # glance: clustered windows (synthetic: identity metric)
+            c.after_prefill(None)
         c.graph_setup()
     q = torch.randn(HKV * G, D, device="cuda")
     kn, vn = kv(1)
@@ -62,7 +65,7 @@ def stack_run(P, gen, Tmax):
         t_enc.append(a.elapsed_time(b)); t_graph.append(b.elapsed_time(e)); is_enc.append(caches[0].n_comp != nc0)
     t_enc, t_graph, t_host = map(np.array, (t_enc, t_graph, t_host))
     encode_steps = np.array(is_enc)
-    return {"scheme": "stack10" + ("" if caches[0].encode_graph else " (eager encode)"), "prompt": P, "generated": gen,
+    return {"scheme": STACK + ("" if caches[0].encode_graph else " (eager encode)"), "prompt": P, "generated": gen,
             "graph_ms_median": float(np.median(t_graph)),
             "graph_ms_first_256": float(np.median(t_graph[:256])), "graph_ms_last_256": float(np.median(t_graph[-256:])),
             "encode_ms_per_encode_step": float(np.median(t_enc[encode_steps])) if encode_steps.any() else 0.0,

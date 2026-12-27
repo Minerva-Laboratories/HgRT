@@ -428,6 +428,8 @@ class Engine:
         for i, (k, v) in (snap["kv"].items() if cache_name != "dense" else ()):
             c = make_cache(cache_name, self.Hkv, max(self.Tmax, T + 1024))
             c.prefill(k, v)
+            if hasattr(c, "after_prefill"):              # glance: clustered pages in the prompt's query metric
+                c.after_prefill(snap.get("qm", {}).get(i))
             if hasattr(c, "graph_setup"):
                 c.graph_setup()
             self.caches[i] = c

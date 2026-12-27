@@ -74,9 +74,42 @@ class Pipeline:
             return self.R.prefill(ids)
         import depthskip
         segs = [(n, None if c is None else self.maps(c)) for n, c in spec]
-        cache = depthskip.segment_prefill(self.tm, ids[:-1], segs)
-        out = self.tm.lm(input_ids=ids[-1:][None], past_key_values=cache, use_cache=True)
-        return self.handoff(out.past_key_values, len(ids), self.R.logits(out.last_hidden_state[0, -1:])[0])
+        qm, hooks = self._query_stats()
+        try:
+            cache = depthskip.segment_prefill(self.tm, ids[:-1], segs)
+            out = self.tm.lm(input_ids=ids[-1:][None], past_key_values=cache, use_cache=True)
+        finally:
+            for h in hooks:
+                h.remove()
+        snap = self.handoff(out.past_key_values, len(ids), self.R.logits(out.last_hidden_state[0, -1:])[0])
+        snap["qm"] = {i: s / max(n, 1) for i, (s, n) in qm.items() if s is not None}
+        return snap
+
+    def _query_stats(self):
+        """forward pre-hooks on the full-attention layers: sum of q q^T per KV head over every 4th query the prompt pass
+        computes (post-RoPE; the group's query heads pooled), as sparsepage.qwen's recorder does on the exact path.
+        The glance read's clustered pages use E[q q^T] as their metric (decode cache after_prefill)."""
+        stats = {i: [None, 0] for i in self.R.attn_ids}
+        layers = self.R.m.model.layers
+        hd, Hkv = self.R.hd, self.R.Hkv
+
+        def hook(i):
+            def pre(mod, args, kwargs):
+                x = kwargs.get("hidden_states", args[0] if args else None)
+                cos, sin = kwargs.get("position_embeddings", args[1] if len(args) > 1 else None)
+                with torch.no_grad():
+                    x, cos, sin = x[:, ::4], cos[..., ::4, :], sin[..., ::4, :]
+                    B, T = x.shape[:2]
+                    q = torch.chunk(mod.q_proj(x).view(B, T, -1, 2 * hd), 2, dim=-1)[0]
+                    q = mod.q_norm(q).transpose(1, 2)
+                    q, _ = self.R.rope(q, q[:, :1], cos, sin)
+                    z = q[0].float().reshape(Hkv, -1, hd)                 # (Hkv, G * T, D): heads h*G .. h*G+G-1
+                    a = z.transpose(1, 2) @ z
+                    st = stats[i]
+                    st[0] = a if st[0] is None else st[0] + a
+                    st[1] += z.shape[1]
+            return pre
+        return stats, [layers[i].self_attn.register_forward_pre_hook(hook(i), with_kwargs=True) for i in self.R.attn_ids]
 
     def handoff(self, cache, T, last_logits):
         kv, lin = {}, LinCache(self.R.lin_ids)
