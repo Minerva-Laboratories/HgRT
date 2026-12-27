@@ -28,9 +28,12 @@ IM_START = "<|im_start|>"
 # RainBench agent (one conversation 32K -> 150K+, ~2K appended per turn; host <= ~6 GB, CPU < 75 C, >= 3 cores free).
 # prefill_chunk 2048: an append costs ~2 expert passes (each streams ~all experts) instead of ~5 at 512.  Provisional:
 # host_slots / ctx are set from the soak's measured footprint; ctx 524288 (YaRN x2, memory mode) is the 500K target.
-RAINBENCH = dict(host_slots=16, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=32,   # s4 once needle_set passes
-                 mtp=None)   # host_slots 16: 6.29 GB MemAvailable median / 5.82 min at short context (40 = 7.2 GB RSS); plain decode (2026-12-27: at 32K plain beat auto and k=2 by 13-17 %; spec back on once the
-                             # zero-draft plain branch and the multi-prompt 32K VRAM fix pass a 3-prompt 32K gate)
+RAINBENCH = dict(host_slots=3, cpu_threads=2, ctx=184320, prefill_chunk=2048, summary_bits=32,   # s4 once needle_set passes
+                 mtp=None)
+# host_slots 3 (2026-12-27 soak to 150K at 16: server RSS 4.92 GB at 37K, 5.91 peak at 95K, 5.68 at 150K; MemAvailable
+# 5.0-5.1 GB from 81K on, 4.49 min.  Each host slot is 76.5 MB, so 13 fewer keep MemAvailable at about 6 GB at 150K;
+# trade: more expert reads per decode token, measured in the follow-up soak).  Plain decode: at 32K no spec mode beat
+# plain beyond noise (auto + head-skip 1.04x, k=2 1.04x, auto 0.92x; 2026-12-27 speed window)
 STATES = 4                                  # saved recurrent states kept (about 31 MB of host memory each)
 
 
