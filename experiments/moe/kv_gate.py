@@ -17,7 +17,7 @@ from hgrt.deps import foveakv_gpu
 from hgrt.moe.engine import MoeConfig, MoeRunner
 
 ARMS = {"exact": (False, False), "sp+fkv": (True, True), "fkv": (False, True), "sp+fkv-old": (True, True),
-        "sp+fkv-s4": (True, True)}
+        "sp+fkv-s4": (True, True), "sp+fkv-pfg": (True, True)}   # -pfg: + pf_read glance
 # sp+fkv: the final Glance read (moe.glance_stack); sp+fkv-old: the older public SparsePage read (hgrt.stack)
 FACTS = [("blue lantern", "48213"), ("iron orchard", "70954"), ("quiet harbor", "36180"), ("amber compass", "91527"),
          ("hollow bridge", "25469")]
@@ -85,6 +85,7 @@ for arm in a.arms.split(","):
     R.mc.sparsepage, R.mc.foveakv = ARMS[arm]
     R.mc.page_read = "stack" if arm.endswith("-old") else "glance"
     R.mc.summary_bits = 4 if arm.endswith("-s4") else 32
+    R.mc.pf_read = "glance" if arm.endswith("-pfg") else "dense"     # the compressed prefill's Glance read (option)
     name = R.mc.kv_read()
     R.free_kv()                                                # each read has its own prefill: codes or exact store
     torch.cuda.reset_peak_memory_stats()

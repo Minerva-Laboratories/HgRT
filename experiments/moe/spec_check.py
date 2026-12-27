@@ -30,7 +30,7 @@ ap.add_argument("--keep-last", type=int, default=1024)
 ap.add_argument("--no-gate", action="store_true")
 ap.add_argument("--set", nargs="*", default=[])
 a = ap.parse_args()
-STR = ("cpu_kernel", "host_policy", "prefill_experts")
+STR = ("cpu_kernel", "host_policy", "prefill_experts", "page_read", "pf_read")
 kw = {k: (v if k in STR else int(v)) for k, v in (s.split("=") for s in a.set)}
 R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=8192, host_slots=a.host_slots), **kw)))
 H = MTPHead(R, a.mtp, cpu_threads=2)

@@ -5,7 +5,7 @@ set -uo pipefail
 name=$1; shift
 OUT=${OUT:-/media/alex/EXT_DISK/moe_hgrt}; mkdir -p "$OUT/$name.watch"
 W=/home/alex/Desktop/qwen-harness/replay/gpu_watch.sh
-LOCK=/media/alex/EXT_DISK/GPU_LOCK_moehgrt; UNIT=mres-moehgrt-$name
+LOCK=${LOCK:-/media/alex/EXT_DISK/GPU_LOCK_moehgrt}; UNIT=${UNITP:-mres-moehgrt}-$name
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 k10=$(grep -l k10temp /sys/class/hwmon/hwmon*/name | head -1); k10=${k10%name}temp1_input
 free() {
