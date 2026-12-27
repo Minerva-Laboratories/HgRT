@@ -3,7 +3,8 @@ job is Ubuntu's apport excepthook).
 - any uncaught exception, in the main thread or any thread, prints its traceback and ends the process at once with
   os._exit(1): no interpreter shutdown, so no join on loader / worker threads that can wait forever;
 - SIGUSR1 dumps every thread's stack to stderr (systemctl --user kill -s USR1 <unit>);
-- every LOUD_STALL seconds (default 600; 0 = off) every thread's stack is dumped, so a stall shows where it sits."""
+- every LOUD_STALL seconds (default 0 = off) every thread's stack is dumped.  Off by default: 2026-12-27 the 600 s dump
+  segfaulted a 32K spec run (faulthandler walking 40+ live threads); use SIGUSR1 on demand instead."""
 import faulthandler
 import os
 import signal
@@ -39,6 +40,6 @@ sys.excepthook = _hook
 threading.excepthook = _thook
 faulthandler.enable(all_threads=True)
 faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
-_s = int(os.environ.get("LOUD_STALL", "600"))
+_s = int(os.environ.get("LOUD_STALL", "0"))
 if _s > 0:
     faulthandler.dump_traceback_later(_s, repeat=True)
