@@ -412,7 +412,17 @@ class Speculator:
             Ss, S = [], 1.0
             drafts.append(d); probs.append(pr)
             S *= pol.c(0, pr); Ss.append(S)
-            while len(drafts) < self.k and S * pol.c(len(drafts), probs[-1]) >= pol.r * (pol.dstep or 0.0):
+            ds = pol.dstep or 0.0
+
+            def best_rate(td):
+                return max((1.0 + sum(Ss[:n])) / (td + self._vcost(n + 1, T)) for n in range(len(drafts) + 1))
+
+            while len(drafts) < self.k:
+                # one more draft only if, with it predicted at c_n(p_last), some prefix would beat the best now
+                td = time.perf_counter() - t0
+                nxt = S * pol.c(len(drafts), probs[-1])
+                if (1.0 + sum(Ss) + nxt) / (td + ds + self._vcost(len(drafts) + 2, T)) <= best_rate(td):
+                    break
                 lg, z = self.head.forward(z[-1:], [drafts[-1]], [p + len(drafts)], main_hidden=False)
                 nd += 1
                 d, pr = _top1(lg[0])

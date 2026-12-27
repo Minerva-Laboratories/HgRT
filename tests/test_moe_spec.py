@@ -70,3 +70,30 @@ def test_shared_verifier_row_views(monkeypatch):
         raise AssertionError("6 rows > k + 1 accepted")
     except AssertionError as e:
         assert "accepted" not in str(e)
+
+
+def test_auto_prefix_selection():
+    """select="prefix": stops drafting when no longer prefix can win, verifies the best expected-rate prefix"""
+    import types
+    import numpy as np
+    from hgrt.moe import spec
+    from hgrt.spec_policy import DepthPolicy
+
+    class Head:
+        n = 0
+
+        def forward(self, h, toks, pos, main_hidden=True):
+            lg = np.zeros((1, 8), np.float32)
+            lg[0, 3] = 10.0                                   # top-1 probability ~1
+            return lg, np.zeros((1, 4), np.float32)
+
+    for V, want in (({1: 0.1, 2: 0.2, 3: 0.21, 4: 0.22, 5: 0.23}, 4),     # flat after 2 rows: all 4 drafts
+                    ({1: 0.1, 2: 1.0, 3: 2.0, 4: 3.0, 5: 4.0}, 0)):       # rows very expensive: no draft
+        S = spec.Speculator.__new__(spec.Speculator)
+        S.k, S.auto, S.select, S.head = 4, True, "prefix", Head()
+        S.vt, S.stats = dict(V), dict(draft_s=0.0)
+        S.pol = DepthPolicy(4, S._vcost)
+        S.pol.begin(100)
+        S.pol.dstep = 0.001
+        d = S._draft(np.zeros((1, 4), np.float32), [1], np.asarray([99]))
+        assert len(d) == want, (V, d)

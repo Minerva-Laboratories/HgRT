@@ -27,16 +27,21 @@ while :; do
 done
 rm -f "$OUT/$name.watch/verdict.log"
 setsid "$W" "$OUT/$name.watch" 0 $UNIT > "$OUT/$name.watch/watch.out" 2>&1 & WP=$!
-cleanup() { systemctl --user stop $UNIT 2>/dev/null || true; kill -- -$WP 2>/dev/null || true; rm -f "$LOCK"; }
+cleanup() { systemctl --user stop $UNIT 2>/dev/null || true; kill -- -$WP 2>/dev/null || true; kill ${CU:-} 2>/dev/null || true; rm -f "$LOCK"; }
 trap cleanup EXIT
 systemctl --user reset-failed $UNIT 2>/dev/null || true
 t0=$(date +%s)
+( cg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/mresearch.slice/$UNIT.service
+  while sleep 2; do                                              # per 2 s: Tctl, this job's CPU (cores), whole machine busy (cores)
+    u=$(awk '/usage_usec/{print $2}' $cg/cpu.stat 2>/dev/null || echo 0); read -r _ a b c d e f g h _ < /proc/stat
+    echo "$(date +%T) $(cat $k10) $u $((a+b+c+e+f+g+h)) $((a+b+c+d+e+f+g+h))"
+  done ) > "$OUT/$name.watch/cpu_use.log" 2>&1 & CU=$!
 systemd-run --user --wait --collect -q --slice=mresearch.slice --unit=$UNIT -p Nice=19 -p IOSchedulingClass=idle \
   -p MemorySwapMax=0 -p MemoryMax=${MEM:-8G} -p CPUQuota=${CPUQ:-600%} -p RuntimeMaxSec=${RT:-1200} -p WorkingDirectory="$ROOT" \
   -p StandardOutput=truncate:"$OUT/$name.log" -p StandardError=truncate:"$OUT/$name.err" \
   -E PYTHONPATH="$ROOT/experiments/moe/loud:$ROOT/src${XPATH:+:$XPATH}" -E HGRT_CUDA_SYNC=blocking -E OMP_NUM_THREADS=1 -E MKL_NUM_THREADS=1 -E PYTHONUNBUFFERED=1 \
   -E PYTHONDONTWRITEBYTECODE=1 -E HGRT_BUILD_DIR="$OUT/build" -E MAX_JOBS=6 -E CC=/usr/bin/gcc -E CXX=/usr/bin/g++ -E TOKENIZERS_PARALLELISM=false \
-  -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  -E PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -E TRITON_CACHE_DIR=/media/alex/EXT_DISK/moe_opt/cache/triton -E TORCH_EXTENSIONS_DIR=/media/alex/EXT_DISK/moe_opt/cache/torch_extensions \
   -E PATH=/home/alex/venvs/gen/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin "$@"
 rc=$?
 if [ -e ~/.cache/mresearch.hold ] && (( $(stat -c %Y ~/.cache/mresearch.hold) >= t0 )); then
