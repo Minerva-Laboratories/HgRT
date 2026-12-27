@@ -14,8 +14,8 @@ exact window and the combine are StackCache's own:
   layout      clustered pages (GLANCE pages="clustered"; SparsePage-work clustered.py): retired tokens (older than the raw
               tail; page 0 excluded) are grouped per KV head into balanced clusters of 128 in the query metric
               E[q q^T]^(1/2) of the prefill queries (every 4th, the group's heads), segment by segment: cluster_win
-              tokens whenever that many are retired, and at the end of each prefill call the rest if >= MIN_SEG (Glance
-              clusters every page older than the window at the first decode row). A segment is re-encoded in cluster
+              tokens whenever that many are retired, and at the end of each prefill call the rest (the open window's
+              compressed part, any length >= 2 pages; as the HgRT port: a prompt shorter than one window is clustered too). A segment is re-encoded in cluster
               order, so each cluster is one stored page; keys are post-RoPE, so attention does not depend on storage
               order. Tokens are held (host, bf16) until clustered. Segments never straddle a pinned position (the
               session's system-prompt boundary); a rollback strictly inside a segment is refused (kvstore.load raises).
@@ -145,12 +145,13 @@ class GlanceStack(StackCache):
         self.S_all[1] += x.shape[1]
 
     def end_prefill(self):
-        """after a prefill call: the retired remainder is clustered too if it holds at least MIN_SEG tokens (Glance
-        clusters every page older than the window at the first decode row)"""
+        """after a prefill call: the retired remainder (the open window's compressed part) is clustered too, whatever its
+        length (>= MIN_SEG = 2 pages; one page has nothing to regroup). Without this a prompt shorter than one window
+        would keep contiguous pages (gap found by the HgRT port, 2026-12-26)."""
         if self.cluster_win:
             self._maybe_cluster(force=True)
 
-    MIN_SEG = 4096
+    MIN_SEG = 2 * BLK
 
     def _held(self, s0, e):
         ks, vs = [], []
@@ -186,7 +187,7 @@ class GlanceStack(StackCache):
             e = min([e] + [p for p in self.pins if self.cl_start < p < e])
             s0 = self.cl_start
             P = (e - s0) // BLK
-            if P >= 3:
+            if P >= 2:
                 kx, vx = self._held(s0, e)
                 n = self.S_all[1]
                 perm = []

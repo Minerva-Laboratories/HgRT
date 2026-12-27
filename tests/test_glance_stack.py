@@ -68,11 +68,10 @@ def test_sum_rule_formula():
 
 
 def test_cluster_segments():
-    """a full window clusters as soon as it is retired; the end of a prefill clusters the retired rest (>= MIN_SEG);
+    """a full window clusters as soon as it is retired; the end of a prefill clusters the retired rest (>= 2 pages);
     a segment is stored as a permutation; rollbacks only at segment edges; pins cut segments"""
     torch.manual_seed(2)
     c = _cache(heads="sum", cluster_win=1024)
-    c.MIN_SEG = 256
     T = 2048
     k = torch.randn(T, 2, 256).bfloat16().float()             # the engine's keys are bf16
     v = torch.randn(T, 2, 256).bfloat16().float()
@@ -94,6 +93,24 @@ def test_cluster_segments():
     assert c.rollback_ok(1152) and c.rollback_ok(1536) and not c.rollback_ok(500) and c.rollback_ok(2000)
     c.rolled_back(1536)
     assert c.segs == [(128, 1152), (1152, 1536)] and c.cl_start == 1536
+
+
+def test_short_prompt_is_clustered():
+    """a prompt shorter than one window (the 8K arm at cluster_win 16384) is clustered at the end of its prefill"""
+    torch.manual_seed(3)
+    c = _cache(heads="sum", cluster_win=16384)
+    T = 1024
+    k = torch.randn(T, 2, 256).bfloat16().float()
+    v = torch.randn(T, 2, 256).bfloat16().float()
+    c.observe_q(torch.randn(16, T, 256), 0)
+    for a in range(0, T, 128):
+        c.raw0 = c.n_comp = max(0, a - 128)
+        c._encode(a, a + 128, k[a:a + 128], v[a:a + 128])
+        c.n_comp = a + 128
+    assert c.segs == []
+    c.raw0 = 896
+    c.end_prefill()
+    assert c.segs == [(128, 896)] and c.cl_start == 896
 
 
 def test_s4_summaries_are_glance_qsym():
