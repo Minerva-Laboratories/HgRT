@@ -42,11 +42,85 @@ def pinned_exact(*shape, dtype):
     zero-copy under UVA). torch's pinned allocator (pin_memory / pin_memory=True) rounds every block up to a power of
     two: a 302 MB layer cache took 512 MB, 256K exact_offload 6 GiB of pinned host instead of 3.5 GiB."""
     t = torch.zeros(*shape, dtype=dtype)
+    if t.numel() == 0:
+        return t
     err = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel() * t.element_size(), 3)
     if int(err) != 0:
         raise RuntimeError(f"cudaHostRegister failed ({err})")
     weakref.finalize(t, torch.cuda.cudart().cudaHostUnregister, t.data_ptr())   # before the memory is freed
     return t
+
+
+class _TkRef:
+    """glance_tk's RefKV view of one tensor: coarse X (c, g, glut, mu, lut4 = the 2-bit LUT as floats), refinement planes
+    p2 (and p3 for CB6, else None), the level tables l2, l4 (, l6) and the refined table lr the kernels gather from."""
+
+    def __init__(self, X, p2, p3, tables):
+        self.X, self.p2, self.p3 = X, p2, p3
+        self.l2, self.l4 = tables[0], tables[1]
+        self.l6 = tables[2] if len(tables) > 2 else None
+        self.lr = self.l4 if self.l6 is None else torch.cat([self.l4, self.l6]).contiguous()
+
+
+class _TkStore:
+    """the code store of one MLA layer in glance_tk's MLAKV interface (codec.MLAKV of Mercurius-Pipeline: K, V, KR,
+    codebook, npl, T, DL, DR, args_c, args_ref, luts), built over HgRT's planes by _glance_tk_store."""
+
+    def __init__(self, T, DL, nch, c, p2, p3, g, glut, mu, rc, rp2, rp3, rg, rglut, rmu, luts):
+        from types import SimpleNamespace as NS
+        kl, vl = luts
+        f4 = lambda x: [float(v) for v in x]
+        X = NS(c=c, g=g, glut=glut, mu=mu, lut4=f4(kl[0]))
+        XV = NS(c=c, g=g, glut=glut, mu=mu, lut4=f4(vl[0]))
+        XR = NS(c=rc, g=rg, glut=rglut, mu=rmu, lut4=f4(kl[0]))
+        self.K, self.V, self.KR = _TkRef(X, p2, p3, kl), _TkRef(XV, p2, p3, vl), _TkRef(XR, rp2, rp3, kl)
+        self.T, self.nch, self.DL, self.DR = T, nch, DL, 64
+
+    @property
+    def codebook(self):
+        return "cb4" if self.K.p3 is None else "cb6"
+
+    @property
+    def npl(self):
+        return 2 if self.K.p3 is None else 3
+
+    def args_c(self):
+        K, KR = self.K.X, self.KR.X
+        return tuple(_kt(x) for x in (K.c, K.g, K.glut, K.mu, KR.c, KR.g, KR.glut, KR.mu))
+
+    def args_ref(self):
+        """CB4 has no third plane: p2 goes in p3's slot as a placeholder the kernels (NPL = 2) never read."""
+        K, KR = self.K, self.KR
+        p3 = lambda Y: Y.p2 if Y.p3 is None else Y.p3
+        return tuple(_kt(x) for x in (K.X.c, K.p2, p3(K), K.X.g, K.X.glut, K.X.mu, KR.X.c, KR.p2, p3(KR), KR.X.g,
+                                      KR.X.glut, KR.X.mu, K.lr, self.V.lr, KR.lr))
+
+    def luts(self):
+        return (*self.K.X.lut4, *self.V.X.lut4, *self.KR.X.lut4)
+
+
+def _kt(x):
+    """the tensor a kernel argument points at (a _RecView: its base; views: themselves, the kernels read kv.sd)."""
+    return x.base if isinstance(x, _RecView) else x
+
+
+class _RecView:
+    """A page-record store's field as the (nch, tokens, w) array glance_tk's torch fallback (kernels._unit_kv) indexes
+    by token (X.c[:, tok], X.g[:, tok]); the kernels read the same base through kv.sd / kv.cix. base: the field's first
+    element (uint8 bytes or int16 gain codes); strides (per record, per slot, per chunk) in elements; w elements per
+    chunk (1: gain codes, the chunk axis only)."""
+
+    def __init__(self, base, cix, strides, w, nch):
+        self.base, self.cix, self.st, self.w, self.nch = base, cix, strides, w, nch
+
+    def __getitem__(self, idx):
+        assert isinstance(idx, tuple) and idx[0] == slice(None), "rows by token only"
+        x = self.cix[idx[1]].long()
+        sP, sT, sC = self.st
+        off = ((x // 128) * sP + (x % 128) * sT)[None, :, None] + \
+            (torch.arange(self.nch, device=x.device) * sC)[:, None, None] + torch.arange(self.w, device=x.device)
+        out = self.base[off]
+        return out[..., 0] if self.w == 1 else out
 
 
 def _vcost_fn(vab):
@@ -71,6 +145,32 @@ FOVEA_READS = ("designed", "0.3.1")
 FOVEA_PREFILLS = ("compressed", "exact", "dense4")
 PF_CHUNKED = ("compressed", "dense4")   # chunked prefills over the codes (blocks retire at chunk starts, ring + codes only)
 D4_SLICE = int(os.environ.get("HGRT_D4_SLICE", "0"))   # dense4: coded tokens per attention slice (0: by free VRAM)
+# dense4 (D4_ATTN "mla"): attention of up to this many slices (and the exact part) in flight on side CUDA streams, each
+# the same kernel call on the same slice as the one-at-a-time path, merged in the same order (bit-identical); the in-flight
+# slices' keys / values must fit in half the free VRAM. 1 (default) = one slice at a time. Measured 2026-12-24: on the
+# 150K dump (free VRAM large) 4 in flight is bit-identical and 3 / 11 / 23 % faster at M = 896 / 256 / 64; in the engine
+# (128K, little free VRAM) it is 6 % slower and not bit-identical, because the slice length follows the free VRAM
+# (_d4_slice_len), which the side streams' allocations change.
+D4_STREAMS = int(os.environ.get("HGRT_D4_STREAMS", "1"))
+D4_MERGE = os.environ.get("HGRT_D4_MERGE", "torch")      # dense4 slice merge: "torch" (default) | "fused" (one kernel, bit-identical, no measurable gain)
+_MERGE = None
+
+
+def _merge_ext():
+    """csrc/d4_merge.cu, JIT-built once (a small separate extension)"""
+    global _MERGE
+    if _MERGE is None:
+        from torch.utils.cpp_extension import load
+        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        bd = os.path.join(os.environ.get("HGRT_BUILD_DIR", os.path.expanduser("~/.cache/hgrt")), "d4_merge")
+        os.makedirs(bd, exist_ok=True)
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", "d4_merge.cu")
+        _MERGE = load("hgrt_d4_merge", [src], build_directory=bd, verbose=False,
+                      extra_cuda_cflags=["-O3", "-allow-unsupported-compiler"])
+    return _MERGE
+_D4_SIDE = []
 X_SLICE = int(os.environ.get("HGRT_X_SLICE", "16384"))   # exact_offload: keys per attention slice
 X_DECODE_FP32 = os.environ.get("HGRT_X_DECODE_FP32", "1") != "0"   # exact_offload decode rows: fp32 logits
 X_HIDDEN = os.environ.get("HGRT_X_HIDDEN", "auto")  # exact_offload prefill: the prompt's residual stream (gpu|host|auto)
@@ -97,15 +197,76 @@ GLANCE_PF_READ = os.environ.get("HGRT_GLANCE_PF_READ", "block")  # compressed Gl
                                 # glance_tk.kernels.DETERMINISTIC (2026-12-18; before, the refinement lists' slot order
                                 # moved a chunk's output by up to 4.6e-3 rel and memory vs compute logits differed); default again since then
 assert GLANCE_PF_READ in ("rows", "block")
+GLANCE_PF_RULE = os.environ.get("HGRT_GLANCE_PF_RULE", "chunk")   # compressed Glance prefill, which pages and exact
+                                # region a prompt row reads (chunks from PF_CHUNK on; the first chunk reads exactly):
+                                # "chunk" (default) every row of a chunk those of the chunk start cs (llama.cpp profile
+                                # v3: blocks retire at chunk starts; [npg(cs) 128, row] exact); "row" (OPTION, A/B
+                                # 2026-12-25) every row its own (the training read, kernels ex["cs"] absent, and
+                                # HgRT's decode rule: [npg(row) 128, row] exact, pages < npg(row) selected): the chunk's
+                                # tokens that retire before its last row are encoded and their pages summarised from the
+                                # ring right after the layer's mla_prep (the same encoder and summaries, earlier), and
+                                # selection / base lse / the block read run per row. Block read only.
+assert GLANCE_PF_RULE in ("chunk", "row") and (GLANCE_PF_RULE == "chunk" or GLANCE_PF_READ == "block")
+GLANCE_EXACT_UNTIL = int(os.environ.get("HGRT_GLANCE_EXACT_UNTIL", str(PF_CHUNK)))
+                                # compressed Glance prefill + decode: rows at positions < this read exactly (prompt and
+                                # decode rows alike); the clustered layout, codes and summaries are built when the first
+                                # row at or past it is read (from the rows below it: their keys, their stride-4 query
+                                # moments). PF_CHUNK (default since 2026-12-25) = the trainer's rule (long_rows
+                                # --long-read-on row: the first compressed chunk exact, Glance from there, decided on
+                                # the row's own length); 0 = before (OPTION): a context shorter than the first chunk
+                                # reads through Glance from its prompt boundary on (layout over the prompt's pages).
+                                # While the context is below it, decode runs eagerly (no graph; the host position is
+                                # read per call) and the moments are kept per position (16 x PF_CHUNK / 4 x Da fp32 per
+                                # MLA layer, bounded scratch, so rolled-back or rejected rows are overwritten).
+assert GLANCE_EXACT_UNTIL in (0, PF_CHUNK)
+_TK_SET = False
+TK_STORE = os.environ.get("HGRT_GLANCE_TK_STORE", "sd")   # "sd": the planes read in place (strided store, default);
+                                # "copy": the chunk-major copies per chunk (before 2026-12-25; A/B reference only)
+
+
+def _glance_tk_cfg():
+    """HgRT's settings of the vendored training read (glance_tk), once per process:
+    HGRT_GLANCE_TK_STATS 0 (default) | 1: mla_fwd's list counts stay 0-d GPU tensors (HgRT reads none: no host syncs)
+    HGRT_GLANCE_TK_GUARD rows (default) | all: a tripped combine guard reads again only the bad units' rows
+    HGRT_GLANCE_TK_SKIPC / _HOLDV / _SKIP2 0 (default) | 1: band tile-part skip, refined values held over P V, pass-2
+        entry skip (each the same values; speed A/B, glance_opt jobs)
+    HGRT_GLANCE_SEL_PREC x3 (default since 2026-12-25: the Pipeline's training default since perf/train 14372aa, the
+        selection passes at fp32-level logits from fp16 lo parts, so the compressed prefill selects what training
+        selects; user decision 2026-12-25: inference and training agree) | fp16 (option: HgRT's read before, fp16
+        tensor-core selection logits, fewer dots)."""
+    global _TK_SET
+    if _TK_SET:
+        return
+    from .glance_tk import kernels as GK, pages_block as PB
+    on = lambda k, dflt="0": os.environ.get(k, dflt) != "0"
+    GK.LIST_STATS = on("HGRT_GLANCE_TK_STATS")
+    GK.GUARD_REDO = os.environ.get("HGRT_GLANCE_TK_GUARD", "rows")
+    GK.BAND_SKIPC = on("HGRT_GLANCE_TK_SKIPC")
+    GK.REF_HOLDV = on("HGRT_GLANCE_TK_HOLDV")
+    PB.SKIP2 = on("HGRT_GLANCE_TK_SKIP2")
+    GK.SEL_PREC = os.environ.get("HGRT_GLANCE_SEL_PREC", "x3")
+    assert GK.GUARD_REDO in ("rows", "all") and GK.SEL_PREC in ("fp16", "x3")
+    _TK_SET = True
 GLANCE_PF_SEL_BUDGET = 256 << 20  # block read: bytes of selection scratch (rows x 16 x pages fp32 estimates)
+GLANCE_PF_EST = os.environ.get("HGRT_GLANCE_PF_EST", "gemm")   # compressed Glance prefill, page scores of the chunk
+                                # rows: "gemm" all rows at once by fp32 GEMMs (the training selector's page_est; values
+                                # within fp32 rounding of the kernel's, page-set flips only at near ties); "kernel"
+                                # glance_score_k (the decode kernel, one row and head per warp, fp32 CUDA cores)
+assert GLANCE_PF_EST in ("gemm", "kernel")
+GLANCE_PF_EST_PAGES = int(os.environ.get("HGRT_GLANCE_PF_EST_PAGES", "128"))   # pages per GEMM block (working set)
 FOVEA_IRS = ("fp16", "fp32")
 
 
 def _fovea_splits():
-    """FoveaKV decode attention splits per row: the largest multiple of the SM count <= NS (one block per SM, so whole
-    waves; 64 on 20 SMs leaves a last wave of 4). Fixed per GPU, never per M: rows stay identical for any M."""
+    """FoveaKV / Glance decode attention splits per row: the largest multiple of the SM count <= NS (one block per SM,
+    so whole waves; 64 on 20 SMs leaves a last wave of 4); a GPU with more SMs than NS: one split per SM (one whole
+    wave; NS left SMs idle, e.g. 20 of an RTX 5080's 84). Fixed per GPU, never per M: rows stay identical for any M.
+    HGRT_DECODE_SPLITS=n overrides (n = 64 on > 64 SMs: the rule before 2026-12-25)."""
+    v = os.environ.get("HGRT_DECODE_SPLITS")
+    if v:
+        return int(v)
     sms = torch.cuda.get_device_properties(DEV).multi_processor_count
-    return max(sms, NS // sms * sms) if sms <= NS else NS
+    return max(sms, NS // sms * sms) if sms <= NS else sms
 
 
 def load_packed(path):
@@ -127,15 +288,121 @@ def load_packed(path):
     return cfg, spec, packed, dense
 
 
+def _mtp_fovea(G, D, Tmax, over):
+    """the MTP head's zero-shot FoveaKV cache: third_party/foveakv gpu.FoveaKV (2-bit coarse plane, 2-bit refinement of
+    the hot tokens, 128-token block means, exact tail) with the gains on the engine's fixed 10-bit log grid
+    (foveakv_mla FIXED_GAIN: code c = clamp(floor((log g + 8) * 64), 0, 1023), gain exp(-8 + (c + 0.5) / 64); nothing
+    fitted), stored as fp16 values of the grid level (the library's g16 read; delta_g16)."""
+    import math as _m
+    from .deps import foveakv_gpu
+    from .foveakv_mla import FIXED_GAIN
+    fg = foveakv_gpu()
+    if fg.D != D:
+        raise ValueError(f"mtp_kv foveakv: head dim {D} vs the library's {fg.D}")
+    o = dict(k_frac=0.1, offload=True)
+    unknown = set(over) - set(o)
+    if unknown:
+        raise ValueError(f"mtp_fovea: unknown keys {sorted(unknown)}")
+    o.update(over)
+    _, lo, spn = FIXED_GAIN
+    nlev = 1 << FIXED_GAIN[0]
+
+    class MtpFovea(fg.FoveaKV):
+        def __init__(self):
+            super().__init__(G, Tmax, DEV, k_frac=o["k_frac"], offload=o["offload"])
+            self.kg8 = self.vg8 = None
+            self.kg16 = torch.zeros(G, self.cap, dtype=torch.float16, device=DEV)
+            self.vg16 = torch.zeros_like(self.kg16)
+            self.name = "FoveaKV (MTP, fixed 10-bit gain)"
+            inf = float("inf")
+            self.lg_seen = {n: [torch.tensor(inf, device=DEV), torch.tensor(-inf, device=DEV)] for n in ("k", "v")}
+
+        def _calibrate(self, k, v):                       # the fixed grid fits nothing
+            pass
+
+        def _encode(self, a, b, kx, vx):
+            for name in ("k", "v"):
+                x = (kx if name == "k" else vx).float()
+                M = self._means(name, x, a, b)
+                mus = (M[::fg.BLK] @ self.Rt).half()
+                (self.kmu if name == "k" else self.vmu)[:, a // fg.BLK:b // fg.BLK] = mus.transpose(0, 1)
+                y = (x - M) @ self.Rt
+                g = torch.linalg.norm(y, dim=-1)
+                z = y / g.clamp_min(1e-30)[..., None] * _m.sqrt(D)
+                lg = torch.log(g.clamp_min(1e-30))
+                self.lg_seen[name][0] = torch.minimum(self.lg_seen[name][0], lg.min())   # grid-end check (no sync)
+                self.lg_seen[name][1] = torch.maximum(self.lg_seen[name][1], lg.max())
+                c = ((lg - lo) * spn).floor().clamp(0, nlev - 1)         # the grid's ends: log g < -8 or >= 8
+                (self.kg16 if name == "k" else self.vg16)[:, a:b] = torch.exp(lo + (c + 0.5) / spn).half().t()
+                cc = torch.bucketize(z, self.bnd16)
+                (self.khi if name == "k" else self.vhi)[:, a:b] = fg.pack2(cc >> 2).transpose(0, 1)
+                (self.klo if name == "k" else self.vlo)[:, a:b] = fg.pack2(cc & 3).transpose(0, 1)
+
+        def _gs_args(self, kfine, vfine, klev, vlev):
+            return dict(khi=self.khi, klo=self.klo, vhi=self.vhi, vlo=self.vlo, klev=klev, vlev=vlev, kfine=kfine,
+                        vfine=vfine, kg16=self.kg16, vg16=self.vg16, kmu=self.kmu, vmu=self.vmu, mu_block=fg.BLK)
+
+        def _delta(self, qk, idx, m1, klev_f, vlev_f):
+            tpb_d = 64
+            nbd = -(-idx.shape[1] // tpb_d)
+            _, pl, pacc = self._partials(nbd)
+            fg.ext().delta_g16(qk, self.Hkv, self.cap, idx, tpb_d, m1.view(self.Hkv, fg.G).contiguous(), pl, pacc,
+                               self.khi, self.klo, self.vhi, self.vlo, self.kg16, self.vg16, self.kmu, self.vmu,
+                               fg.BLK, self.k4, klev_f, self.v4, vlev_f)
+            return pl.view(nbd, -1).sum(0), pacc.view(nbd, -1, D).sum(0)
+
+    return MtpFovea()
+
+
+def _fkv_truncate(c, p):
+    """drop cache positions >= p (only the unencoded tail can be dropped)."""
+    if p > c.n:
+        raise ValueError(f"MTP FoveaKV cache: write at {p} past its length {c.n}")
+    if p < c.n_comp:
+        raise ValueError(f"MTP FoveaKV cache: position {p} is already encoded (n_comp {c.n_comp}); restore a state")
+    c.n = p
+
+
+def _fkv_raw0(c):
+    """first token held in the raw tail: codec v2's raw0 (exact window behind n_comp), codec v1's n_comp."""
+    return getattr(c, "raw0", c.n_comp)
+
+
+def _fkv_append(c, k, v):
+    """append (M, G, D) rows in pieces that fit the raw tail (W + BLK rows), encoding ready blocks as they fill."""
+    cap = c.kraw.shape[0]
+    i, M = 0, k.shape[0]
+    while i < M:
+        t = min(M - i, cap - (c.n - _fkv_raw0(c)))
+        c.append(k[i:i + t], v[i:i + t])
+        i += t
+
+
+def mtp_fovea_state(c):
+    """the MTP FoveaKV cache's mutable state (lengths and the raw tail; the codes below n_comp are positional)."""
+    a = _fkv_raw0(c)
+    return dict(n=c.n, n_comp=c.n_comp, raw0=a, kraw=c.kraw[:c.n - a].to("cpu", copy=True),
+                vraw=c.vraw[:c.n - a].to("cpu", copy=True))
+
+
+def mtp_fovea_restore(c, s):
+    c.n, c.n_comp = s["n"], s["n_comp"]
+    if hasattr(c, "raw0"):
+        c.raw0 = s["raw0"]
+    t = s["n"] - s["raw0"]
+    c.kraw[:t].copy_(s["kraw"]); c.vraw[:t].copy_(s["vraw"])
+
+
 class PackedMercuriusEngine:
     rope_scaling, rope_mscale2 = None, 1.0   # rope_scaling (set in __init__)
+    f_stg = []                       # fovea_stage buffers (set in __init__)
     f_off = False                    # fovea_offload (set in __init__; engines built without __init__ in tests keep False)
     x_off = False                    # exact_offload (set in __init__)
 
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
-                 fovea_prefill=None, fovea_ir="fp16", glance=None, fovea_offload=None, mtp=True, rope_scaling=None,
-                 exact_offload=False):
+                 fovea_prefill=None, fovea_ir="fp32", glance=None, fovea_offload=None, mtp=True, rope_scaling=None,
+                 exact_offload=False, mtp_kv="bf16", mtp_fovea=None, fovea_code=None, fovea_depth=None, fovea_budgets=None):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -149,11 +416,18 @@ class PackedMercuriusEngine:
         flash attention over slices of reconstructed keys / values (the llama-mercurius prototype prefill,
         GGML_OP_MERC_TQ_PREFILL); "exact": exact prefill, encoded at the prompt boundary (the only choice with the 0.3.1
         read or the "prefill" gain).
-        fovea_ir: storage of the per-token 1 / rms of the FoveaKV path: "fp16" (HgRT 0.3.1, default) or "fp32".
-        glance: None (default) = the FoveaKV read above (2+2, every coded token); True or a dict of overrides = the
-        Glance + FoveaKV 2+2+2 read of the training student (glance_mla.GLANCE, docs/PORT_GLANCE_FOVEAKV.md) with the
-        same exact-row rules (fovea_read), 1 / rms storage (fovea_ir) and prefill (fovea_prefill); its own keys: mode
-        "compute" | "memory", summary_bits 32 | 4, cache, keep, pages, depth.
+        fovea_ir: storage of the per-token 1 / rms of the FoveaKV path: "fp32" (default since 2026-12-25: the designed
+        read, as training and the server; read in place, no widening copy) or "fp16" (HgRT 0.3.1, option: 8 B less per
+        token and layer; mla_prep rounds 1 / rms through fp16).
+        glance: the SparsePage page selection over the FoveaKV codes. None (default): on for the FoveaKV read (kv
+        "foveakv", fixed gain grid, designed read, fovea_offload not asked for), off otherwise; False: off (every
+        coded token is read: the FoveaKV read above); True or a dict: on, the dict overriding glance_mla.GLANCE: mode
+        "compute" | "memory", summary_bits 32 | 4, cache, keep, pages. Same exact-row rules (fovea_read), 1 / rms
+        storage (fovea_ir) and prefill (fovea_prefill).
+        fovea_code: FoveaKV's code, "2+2" (CB4) | "2+2+2" (CB6); None (default): the checkpoint's kv_cache (2+2 for
+        Mercurius-0.5). fovea_depth (bits read at most) and fovea_budgets ({4: f, 6: f}): see glance_mla.fovea_config.
+        The read without SparsePage implements 2+2 at the checkpoint's hot fraction only, so "2+2+2", fovea_depth and
+        fovea_budgets need SparsePage. (The old glance= keys code / nesting / depth / budgets still work, deprecated.)
         fovea_offload: the FoveaKV read above (glance None) with its refinement planes (the low 2 bits of every 4-bit
         code) in pinned host memory, read over PCIe by the decode kernel for the hot tokens only, as the GQA path's
         FoveaKV offload (third_party/foveakv/gpu/foveakv_gpu.py offload=True); the coarse plane stays on the GPU.
@@ -165,6 +439,11 @@ class PackedMercuriusEngine:
         "original_max_position_embeddings": n (default: config max_position_embeddings), "beta_fast": 32, "beta_slow": 1}
         = YaRN (HF _compute_yarn_parameters over the rotary_dim frequencies; attention factor 0.1 ln s + 1 on q_rope and
         k_rope, applied as its square on q_rope: the same logits) for contexts past the trained window.
+        mtp_kv: the MTP head's KV cache (a full-attention GQA layer: K and V of Tmax x 4 x 256): "bf16" (default; 1 GiB at
+        256K) or "foveakv" (zero-shot: FoveaKV's GQA cache, third_party/foveakv gpu.FoveaKV: 2-bit coarse plane of every
+        token on the GPU, 2-bit refinement plane in pinned host memory, the hot_frac tokens refined, exact bf16 tail of
+        128..255 tokens; gains on the fixed 10-bit log grid of foveakv_mla (nothing fitted). Drafts only: the verification is unchanged, so only the acceptance can move.
+        mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True).
         exact_offload (kv="exact" only; default False): the exact latent cache ([k_rope | c] bf16 per token and MLA layer)
         in pinned host memory, for contexts whose exact cache does not fit in VRAM (256K: 2.25 GiB). The prompt is
         prefilled segment-major (each run of layers up to an MLA layer over every chunk, with that layer's cache on the
@@ -192,21 +471,39 @@ class PackedMercuriusEngine:
         self.x_off = bool(exact_offload)
         if self.x_off and self.kv != "exact":
             raise ValueError("exact_offload is the exact cache's offload (kv='exact')")
+        if glance is None:                       # default: SparsePage over the FoveaKV read
+            glance = self.kv == "foveakv" and fovea_gain == "fixed" and fovea_read == "designed" and not fovea_offload
+        use_glance = glance is not False         # an empty dict is "on with the defaults"
         if fovea_offload is None:                # default: the design point (refinement planes on pinned host)
-            fovea_offload = self.kv == "foveakv" and not glance
+            fovea_offload = self.kv == "foveakv" and not use_glance
         self.f_off = bool(fovea_offload)
-        if self.f_off and (glance or self.kv != "foveakv"):
+        if self.f_off and (use_glance or self.kv != "foveakv"):
             raise ValueError("fovea_offload is the FoveaKV read's offload (kv='foveakv', no glance; Glance: mode='memory')")
-        if glance and self.kv == "exact":
+        fovea_args = {k: v for k, v in (("code", fovea_code), ("depth", fovea_depth), ("budgets", fovea_budgets))
+                      if v is not None}
+        self.fovea = None                        # FoveaKV's settings (the SparsePage read's kernels read them)
+        if fovea_args and self.kv != "foveakv":
+            raise ValueError("fovea_code / fovea_depth / fovea_budgets need kv='foveakv'")
+        if use_glance and self.kv == "exact":
             from .glance_mla import glance_exact_config
             if not self.x_off:
                 raise ValueError("glance over the exact cache is implemented with exact_offload=True only")
             self.glance = glance_exact_config(glance if isinstance(glance, dict) else None)
-        elif glance:
-            from .glance_mla import glance_config
+        elif use_glance:
+            from .glance_mla import fovea_config, glance_config, split_glance
             if fovea_gain != "fixed" or self.kv != "foveakv":
                 raise ValueError("the glance read needs kv='foveakv' (or kv='exact' with exact_offload) and the fixed gain grid")
-            self.glance = glance_config(glance if isinstance(glance, dict) else None)
+            sel, old = split_glance(glance if isinstance(glance, dict) else None)
+            for k, v in old.items():
+                if k in fovea_args and fovea_args[k] != v:
+                    raise ValueError(f"glance={{{k!r}: ...}} and fovea_{k} disagree")
+            self.glance = glance_config(sel)
+            self.fovea = fovea_config({**old, **fovea_args}, kvc)
+        elif fovea_args:
+            from .glance_mla import CODES
+            if set(fovea_args) - {"code"} or CODES.get(fovea_code) != "cb4":
+                raise ValueError("without SparsePage the FoveaKV read is 2+2 at the checkpoint's hot fraction: "
+                                 "fovea_code='2+2+2', fovea_depth and fovea_budgets need SparsePage")
         self.fovea_read = self.fovea_prefill = self.fovea_ir = None
         self.f_sinks, self.f_rule, self.f_halve = 0, 0, 0
         q = spec["quant"]
@@ -306,8 +603,14 @@ class PackedMercuriusEngine:
                  "kn": f32("mtp.layer.self_attn.k_norm.weight"),
                  "gu": lin("mtp.layer.mlp.gate_proj", "mtp.layer.mlp.up_proj"), "down": lin("mtp.layer.mlp.down_proj")}
             m["Hh"], m["G"], m["D"] = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
-            m["K"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
-            m["Vc"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
+            if mtp_kv not in ("bf16", "foveakv"):
+                raise ValueError(f"mtp_kv must be 'bf16' or 'foveakv', got {mtp_kv!r}")
+            m["fkv"] = None
+            if mtp_kv == "foveakv":
+                m["fkv"] = _mtp_fovea(m["G"], m["D"], self.Tmax, mtp_fovea or {})
+            else:
+                m["K"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
+                m["Vc"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
             dv = min(draft_vocab or self.V, self.V)
             m["head"] = PackedLin.__new__(PackedLin)                 # the tied head's first dv rows (a view, no copy)
             m["head"].__dict__.update(self.head.__dict__)
@@ -348,15 +651,39 @@ class PackedMercuriusEngine:
         self.logits = z(M, self.V)
         self.hn = z(M, self.H, dt=BF16)                   # normed final hidden per row (the MTP head's input)
         rmax = max(d["r"] for d in self.layers if d["kind"] == "mla")
-        self.pm, self.pl, self.pacc = z(M * NS * 16), z(M * NS * 16), z(M * NS * 16 * max(rmax, 256))   # split partials
+        self.nsf = _fovea_splits()                        # tiered-read splits; the split buffers hold max(NS, nsf)
+        self.nsb = NSB = max(NS, self.nsf)
+        self.pm, self.pl, self.pacc = z(M * NSB * 16), z(M * NSB * 16), z(M * NSB * 16 * max(rmax, 256))   # split partials
         self.fovea_on = False                             # tiered reads: after the prompt (calibrate_fovea)
         self._E = z(0)                                    # "absent" for optional kernel arguments
         if self.kv == "foveakv":
             from .foveakv_mla import nested_codebook, rht
             self.f_sc, self.f_lse = z(M * 16 * self.Tmax), z(M * 16)      # per row: scores, logsumexp per head,
             self.f_lp, self.f_thr = z(M * self.Tmax), z(2 * M)            # ranking key, hot threshold + tie cut
-            self.f_pax, self.f_par = z(M * NS * 16 * rmax), z(M * NS * 16 * rmax)
-            self.nsf = _fovea_splits()                     # <= NS: fits the split buffers
+            self.f_pax, self.f_par = z(M * NSB * 16 * rmax), z(M * NSB * 16 * rmax)
+            # fovea_stage (HGRT_FOVEA_STAGE, default on; offload only): per call, the hot tokens' refinement rows are gathered
+            # from pinned host into these VRAM buffers (Tmax rows of the widest layer: working memory shared by the layers)
+            # and pass 2 reads them there -- the same bytes, so bit-identical; off = pass 2 reads pinned host directly.
+            self.f_stg = []
+            if self.f_off and os.environ.get("HGRT_FOVEA_STAGE", "1") != "0":
+                wc = max((d["f_ccr"].shape[1] for d in self.layers if "f_ccr" in d), default=0)
+                wr = max((d["f_crr"].shape[1] for d in self.layers if "f_crr" in d), default=0)
+                if wc:
+                    self.f_stg = [torch.empty(self.Tmax * wc, device=DEV, dtype=torch.uint8),
+                                  torch.empty(self.Tmax * wr, device=DEV, dtype=torch.uint8)]
+            # fovea_cache (HGRT_FOVEA_CACHE = slots as a fraction of Tmax, default 0.15, 0 = off; needs fovea_stage): per layer a
+            # VRAM store of hot refinement rows kept across calls (only rows newly hot cross PCIe; same bytes, so
+            # bit-identical). Tokens whose rows are rewritten leave it (fovea_cache_inval: reset, rollback, prefill).
+            self.f_hc = float(os.environ.get("HGRT_FOVEA_CACHE", "0.15")) if self.f_stg else 0.0
+            if self.f_hc > 0:
+                S = max(1, int(self.f_hc * self.Tmax))
+                i32 = lambda *sh: torch.empty(*sh, device=DEV, dtype=torch.int32)
+                for d in self.layers:
+                    if "f_ccr" in d:
+                        d["f_hc"] = [i32(self.Tmax).fill_(-1), i32(S).fill_(-1), torch.arange(S, device=DEV, dtype=torch.int32),
+                                     torch.full((1,), S, device=DEV, dtype=torch.int32),
+                                     torch.empty(S * d["f_ccr"].shape[1], device=DEV, dtype=torch.uint8),
+                                     torch.empty(S * d["f_crr"].shape[1], device=DEV, dtype=torch.uint8)]
             k = self.kvc
             bnd16, lut16, lut4, Df, Dc = nested_codebook()
             ext().fovea_set_luts(lut16.to(DEV, torch.float32), lut4.to(DEV, torch.float32), bnd16.to(DEV, torch.float32))
@@ -404,7 +731,7 @@ class PackedMercuriusEngine:
         self.reset()
 
     @torch.no_grad()
-    def set_fovea_read(self, read="designed", prefill=None, ir="fp16"):
+    def set_fovea_read(self, read="designed", prefill=None, ir="fp32"):
         """(re)configure the FoveaKV read (see __init__: fovea_read, fovea_prefill, fovea_ir): sinks, exact-tail rule,
         1 / rms storage and prefill; (re)allocates the exact sinks, the ring and the 1 / rms store and drops the
         captured graphs (capture() again). The codes are kept; the next prompt refills everything."""
@@ -450,8 +777,9 @@ class PackedMercuriusEngine:
         if self.x_off:
             c.update(exact_offload=True, x_slice=X_SLICE, x_ring=X_RING, x_hidden=X_HIDDEN, x_decode_fp32=X_DECODE_FP32,
                      prefill_order="segment-major", x_attn=X_ATTN)
-            if self.glance is not None:
-                c["glance"] = dict(self.glance)
+        if self.glance is not None:                   # (also kv foveakv: the code, mode, summaries -> state_io identity)
+            c["glance"] = {k: (sorted(v.items()) if isinstance(v, dict) else list(v) if isinstance(v, tuple) else v)
+                           for k, v in self.glance.items()}
         if self.kv == "foveakv":
             c.update(fovea_offload=self.f_off, fovea_gain=self.fovea_gain, fovea_read=self.fovea_read, fovea_prefill=self.fovea_prefill,
                      fovea_ir=self.fovea_ir, sinks=self.f_sinks, tail="block-retired" if self.f_rule else "sliding",
@@ -461,7 +789,7 @@ class PackedMercuriusEngine:
                      **({"d4_attn": D4_ATTN} if self.fovea_prefill == "dense4" else {}))
             if self.glance is not None:
                 c["glance"] = {k_: (v if not isinstance(v, dict) else {str(x): y for x, y in v.items()})
-                               for k_, v in self.glance.items()}
+                               for k_, v in {**self.glance, **(self.fovea or {})}.items()}
         return c
 
     def save_state(self, path):
@@ -474,12 +802,26 @@ class PackedMercuriusEngine:
         """restore a save_state directory in place (same checkpoint and engine options, else ValueError); the CUDA
         graphs are recaptured on the next decode step."""
         from . import state_io
+        self.fovea_cache_inval(0)
         return state_io.load_state(self, path)
 
+    def fovea_cache_inval(self, t0=0):
+        """fovea_cache: tokens at or after t0 leave the hot-row store (their refinement rows are rewritten)"""
+        for d in self.layers:
+            if "f_hc" in d:
+                ext().fovea_cache_inval(d["f_hc"], int(t0))
+
     def reset(self):
+        self.fovea_cache_inval(0)
+        if getattr(self, "mtp", None) is not None and self.mtp.get("fkv") is not None:
+            f = self.mtp["fkv"]
+            f.n = f.n_comp = 0
+            if hasattr(f, "raw0"):
+                f.raw0 = 0
         self.pos.zero_()
         self.fovea_on = False
         self.f_enc = 0                                    # compressed prefill: tokens encoded so far
+        self.g_t1 = None                                  # HGRT_GLANCE_EXACT_UNTIL: (row, f_enc) of a layout built in decode
         self.f_pfmode = None                              # how the current prompt was filled ("compressed" / "exact")
         self.x_read_B = 0                                 # exact_offload: cache bytes read by decode rows (host -> GPU)
         for d in self.layers:
@@ -612,14 +954,23 @@ class PackedMercuriusEngine:
         cos, sin = (f(torch.cat([ang, ang], -1)).to(BF16)[:, None] for f in (torch.cos, torch.sin))
         k = self._rms(k.reshape(M * G, D), m["kn"]).view(M, G, D)
         k = torch.cat([self._rope(k[..., :rd], cos, sin), k[..., rd:]], -1)
-        m["K"].index_copy_(0, pos, k)
-        m["Vc"].index_copy_(0, pos, v.reshape(M, G, D))
+        fkv = m["fkv"]
+        if fkv is not None:                        # positions are written in order; drafts past pos0 are rewritten
+            _fkv_truncate(fkv, pos0)
+            _fkv_append(fkv, k, v.reshape(M, G, D))
+        else:
+            m["K"].index_copy_(0, pos, k)
+            m["Vc"].index_copy_(0, pos, v.reshape(M, G, D))
         if fill_only:                              # prefill: only the cache entries are needed
             return None
         q = self._rms(qg[..., :D].reshape(M * Hh, D), m["qn"]).view(M, Hh, D)
         q = torch.cat([self._rope(q[..., :rd], cos, sin), q[..., rd:]], -1)
         att = m["att"][:M]
-        ext().gqa_attn(q.float().contiguous(), m["K"], m["Vc"], pos, M, NS, D ** -0.5, self.pm, self.pl, self.pacc, att)
+        if fkv is not None:                        # only the last row's output is used (draft logits, next hidden)
+            att.zero_()
+            att[M - 1].copy_(fkv.attend(q[M - 1].float()).view(Hh, D))
+        else:
+            ext().gqa_attn(q.float().contiguous(), m["K"], m["Vc"], pos, M, NS, D ** -0.5, self.pm, self.pl, self.pacc, att)
         m["b_o"][:M].copy_(att.to(BF16).reshape(M, -1) * torch.sigmoid(qg[..., D:].reshape(M, -1)))
         z = m["o"](m["b_o"][:M], M, z, res=z, ldr=self.H)
         self._rms(z, m["ln2"], x)
@@ -674,6 +1025,13 @@ class PackedMercuriusEngine:
         attention as fp32 GEMMs (_pf_attn). -> self.pf["hn"][:M]."""
         pf = self.pf
         h, x = pf["h"][:M], pf["x"][:M]
+        pf["enc2"] = None
+        if (GLANCE_PF_RULE == "row" and self.glance is not None and getattr(self, "f_pfmode", None) == "compressed"
+                and self.fovea_prefill != "dense4" and pf.get("c0", 0) >= PF_CHUNK):
+            # HGRT_GLANCE_PF_RULE row: the chunk's tokens retiring before its last row (npg(c0 + M - 1) 128), encoded
+            # per MLA layer once mla_prep has written them to the ring (_pf_layer)
+            hi2 = max(self.f_enc, max(0, (pf["c0"] + M - 128) // 128) * 128)
+            pf["enc2"], self.f_enc = (self.f_enc, hi2), hi2
         ext().emb_q4(pf["toks"], self.emb.codes, self.emb.scales, h, M)
         for d in self.layers:
             self._pf_layer(d, h, x, M)
@@ -716,11 +1074,14 @@ class PackedMercuriusEngine:
                             self.f_halve], d["k_eps"])
             if self.rope_mscale2 != 1.0:                           # YaRN attention factor (on q_rope only)
                 pf["qr"][:M].mul_(self.rope_mscale2)
-            if self.glance is not None and (not comp or pf["c0"] == 0) and \
+            if self.glance is not None and (not comp or pf["c0"] == 0 or
+                                            (self._g_split() and pf["c0"] < GLANCE_EXACT_UNTIL)) and \
                     (not self.x_off or pf["c0"] == 0 or self.glance["cluster"] == "prompt"):
                 # clustering metric: the prefill split's queries (compressed / dense4: the first chunk; exact cache with
                 # glance: glance["cluster"])
                 self._glance_moments(d, pf["qr"][:M], ql, pf["pos"][:M])
+            if comp and self.glance is not None and pf.get("enc2") is not None:   # HGRT_GLANCE_PF_RULE row
+                self._glance_retire(d, pf["enc2"][0], pf["enc2"][1], pf["enc2"][1] // 128)
             if comp and self.fovea_prefill == "dense4":
                 self._pf_dense4_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
             elif comp and self.glance is not None:
@@ -778,6 +1139,8 @@ class PackedMercuriusEngine:
         """tokens to encode before the chunk starting at c0: [encoded so far, nc(c0)); -> (lo, hi, positions)."""
         blk = self.kvc["block"]
         nc = max(0, (c0 - blk) // blk * blk)
+        if self.glance is not None and self._g_split() and c0 < GLANCE_EXACT_UNTIL:
+            nc = 0                                               # rows below the split read exactly: nothing retires
         lo, hi = self.f_enc, max(self.f_enc, nc)
         self.f_enc = hi
         # fovea_encode: row m encodes token pos_m - window, its block taken from the ring
@@ -794,6 +1157,8 @@ class PackedMercuriusEngine:
     def _pf_fovea_retire(self, d, enc):
         lo, hi, pos = enc
         if hi > lo:
+            if "f_hc" in d:
+                ext().fovea_cache_inval(d["f_hc"], int(lo))
             k = self.kvc
             ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]] + self._f_rp(d, "f_ccr"),
                                [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]] + self._f_rp(d, "f_crr"),
@@ -1070,7 +1435,12 @@ class PackedMercuriusEngine:
 
     @staticmethod
     def _d4_merge(acc, L, o, l):
-        """acc, L (fp32): running output and log-sum-exp; o, l: one more part -> merged in place"""
+        """acc, L (fp32): running output and log-sum-exp; o, l: one more part -> merged in place. HGRT_D4_MERGE "torch"
+        (default): the elementwise ops below; "fused": one kernel (csrc/d4_merge.cu), the same fp32 operations in the
+        same order (bit-identical; measured +0.4-0.6 % on a 128K extension, within noise)."""
+        if D4_MERGE == "fused" and o.dtype == torch.float32 and acc.is_contiguous() and o.is_contiguous() \
+                and L.is_contiguous() and l.is_contiguous():
+            return _merge_ext().d4_merge(acc, L, o, l)
         m = torch.maximum(L, l)
         a, b = torch.exp(L - m), torch.exp(l - m)
         Ln = m + torch.log(a + b)
@@ -1096,10 +1466,12 @@ class PackedMercuriusEngine:
         dt = D4_DTYPE
         if self.glance is not None and not hasattr(self, "d4_l4"):
             from . import glance_mla as gm
-            self.d4_l4 = gm.cb6()[2].float().to(DEV).contiguous()
+            self.d4_l4 = gm.codebook(self.fovea["code"])[2].float().to(DEV).contiguous()
         qp = prep_q(qr.reshape(M * Hh, 64), ql.reshape(M * Hh, r), dt, "fp16" if dt == torch.float16 else "split")
         RW = d["f_ring_c"].shape[0]
         e_idx = torch.arange(nc, c0 + M, device=DEV) % RW                             # exact part, causal
+        if nc and D4_STREAMS > 1:
+            return self._pf_dense4_mla_streams(d, qp, e_idx, M, c0, nc, olat)
         acc, L = mla_attn(qp, d["f_ring_c"][e_idx].to(dt), d["f_ring_r"][e_idx].to(dt),
                           d["f_ir"][nc:c0 + M].float().contiguous(), scale, Hh, G, qoff=c0 - nc)
         if nc:
@@ -1109,19 +1481,85 @@ class PackedMercuriusEngine:
             S = self._d4_slice_len(d, nc)
             for s0 in range(0, nc, S):
                 s1 = min(nc, s0 + S)
-                n = s1 - s0
-                Yr, Yc, tok = self._d4_levels(d, s0, s1, gains)
-                Yr = Yr @ R64h                                                           # back from the rotated domain
-                Yc = (Yc.view(n, r // 128, 128) @ Rh).view(n, r)
-                K = torch.empty(1, n, E, device=DEV, dtype=dt)
-                V = torch.empty(n, r, device=DEV, dtype=dt)
-                ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], self._d4_ones(nc), skr, skc, sv, 1.0, K, V)
-                del Yr, Yc
-                o, l = mla_attn(qp, K[0, :, 64:], K[0, :, :64], d["f_ir"][tok.long()].float().contiguous(), scale, Hh,
-                                G, causal=False, v=V)
+                K, V, irs = self._d4_slice_kv(d, s0, s1, gains, Rh, R64h, skr, skc, sv, nc)
+                o, l = mla_attn(qp, K[0, :, 64:], K[0, :, :64], irs, scale, Hh, G, causal=False, v=V)
                 del K, V
                 self._d4_merge(acc, L, o, l)
                 del o, l
+        olat.copy_(acc.view(M, Hh, r))
+
+    def _d4_slice_kv(self, d, s0, s1, gains, Rh, R64h, skr, skc, sv, nc):
+        """dense4 "mla": the keys [k_rope | k_lat] (1, n, 64 + r) and values (n, r) of coded slots s0 .. s1 - 1 and their
+        1 / rms (n, G) fp32"""
+        n, r, dt = s1 - s0, d["r"], D4_DTYPE
+        Yr, Yc, tok = self._d4_levels(d, s0, s1, gains)
+        Yr = Yr @ R64h                                                           # back from the rotated domain
+        Yc = (Yc.view(n, r // 128, 128) @ Rh).view(n, r)
+        K = torch.empty(1, n, 64 + r, device=DEV, dtype=dt)
+        V = torch.empty(n, r, device=DEV, dtype=dt)
+        ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], self._d4_ones(nc), skr, skc, sv, 1.0, K, V)
+        return K, V, d["f_ir"][tok.long()].float().contiguous()
+
+    def _pf_dense4_mla_streams(self, d, qp, e_idx, M, c0, nc, olat):
+        """_pf_dense4_mla with up to D4_STREAMS attention calls in flight on side streams (exact part, slices): the same
+        calls on the same inputs, merged in the same order (exact part first, then slice by slice) -> bit-identical. Keys /
+        values of a slice are built on the main stream, attended on a side stream, merged on the main stream."""
+        from .mla_fa import mla_attn
+        Hh, G, r = d["Hh"], d["G"], d["r"]
+        scale, dt = d["D"] ** -0.5, D4_DTYPE
+        main = torch.cuda.current_stream()
+        while len(_D4_SIDE) < D4_STREAMS:
+            _D4_SIDE.append(torch.cuda.Stream())
+        skr, skc, sv = self._d4_shrink()
+        Rh, R64h = self.f_R.half(), self.f_R64.half()
+        gains = self._pf_fovea_gains(d, nc) if self.glance is None else None
+        S = self._d4_slice_len(d, nc)                                  # before any slice is allocated (as the path above)
+        free = torch.cuda.mem_get_info()[0]
+        per = S * ((64 + r) * 2 + r * 2 + G * 4) + M * Hh * (r + 1) * 4      # K, V, 1 / rms, partial output of a slice
+        depth = max(1, min(D4_STREAMS, int(free * 0.5 // per)))
+        Ce, Re = d["f_ring_c"][e_idx].to(dt), d["f_ring_r"][e_idx].to(dt)
+        ire = d["f_ir"][nc:c0 + M].float().contiguous()
+        jobs = [("x", None)] + [("s", (s0, min(nc, s0 + S))) for s0 in range(0, nc, S)]
+        fly, acc, L = [], None, None
+
+        def launch(i, job):
+            st = _D4_SIDE[i % depth]
+            if job[0] == "x":
+                ins = (Ce, Re, ire)
+            else:
+                K, V, irs = self._d4_slice_kv(d, job[1][0], job[1][1], gains, Rh, R64h, skr, skc, sv, nc)
+                ins = (K, V, irs)
+            ready = torch.cuda.Event()
+            ready.record(main)
+            st.wait_event(ready)
+            with torch.cuda.stream(st):
+                if job[0] == "x":
+                    o, l = mla_attn(qp, Ce, Re, ire, scale, Hh, G, qoff=c0 - nc)
+                else:
+                    K, V, irs = ins
+                    o, l = mla_attn(qp, K[0, :, 64:], K[0, :, :64], irs, scale, Hh, G, causal=False, v=V)
+            for t in ins + (o, l):
+                t.record_stream(st)
+            done = torch.cuda.Event()
+            done.record(st)
+            fly.append((done, ins, o, l))
+
+        def retire():
+            nonlocal acc, L
+            done, ins, o, l = fly.pop(0)
+            main.wait_event(done)
+            o.record_stream(main); l.record_stream(main)
+            if acc is None:
+                acc, L = o, l
+            else:
+                self._d4_merge(acc, L, o, l)
+
+        for i, job in enumerate(jobs):
+            if len(fly) >= depth:
+                retire()
+            launch(i, job)
+        while fly:
+            retire()
         olat.copy_(acc.view(M, Hh, r))
 
     def _pf_dense4_attn(self, d, qr, ql, M, c0, olat):
@@ -1136,7 +1574,7 @@ class PackedMercuriusEngine:
         eff = torch.ops.aten._scaled_dot_product_efficient_attention
         if self.glance is not None and not hasattr(self, "d4_l4"):
             from . import glance_mla as gm
-            self.d4_l4 = gm.cb6()[2].float().to(DEV).contiguous()
+            self.d4_l4 = gm.codebook(self.fovea["code"])[2].float().to(DEV).contiguous()
         # queries: per KV group its hg heads x M rows as rows (G, 1, hg M, 64 + r)
         q = torch.cat([qr, ql], -1).view(M, G, hg, E).permute(1, 2, 0, 3).reshape(G, 1, hg * M, E).to(dt)
         # exact part [nc, c0 + M) from the ring, causal
@@ -1199,6 +1637,7 @@ class PackedMercuriusEngine:
                     continue
                 d.pop("g_S", None)
                 d["g_clu"] = False                               # the clustered layout not built yet
+                self.g_t1 = None
                 d["g_nsum"].zero_()                              # no page summarised yet
                 if self.glance["mode"] == "memory":
                     self._glance_reset_cache(d)                  # a previous prompt's pages are not this one's
@@ -1232,7 +1671,7 @@ class PackedMercuriusEngine:
         t = [d["f_cc"], d["f_gc"], d["f_cr"], d["f_gr"], d["f_Mc"], d["f_Mr"], d["cod_c"].lo, d["cod_c"].span,
              d["cod_r"].lo, d["cod_r"].span, d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"]]
         if self.f_off:
-            t += [d["f_ccr"], d["f_crr"]]
+            t += [d["f_ccr"], d["f_crr"]] + self.f_stg + (d.get("f_hc", []) if self.f_stg else [])
         ext().fovea_codes_attn(q_rope, q_lat, q_rr, q_lr, self.posM, M, self.nsf, d["D"] ** -0.5, t, self.f_shr,
                                [self.f_sinks, k["window"], k["block"], self.f_gbits, self.f_rule, self.f_rule], k["hot_frac"], self.f_R, self.f_sc,
                                self.f_lse, self.f_lp, self.f_thr, self.pm, self.pl, self.f_pax, self.f_par, olat)
@@ -1614,7 +2053,7 @@ class PackedMercuriusEngine:
 
     # ------------------------------------------------------------------------------------------------ Glance read
     # Glance page selection + FoveaKV 2+2+2 (CB6), the training student's read (glance_mla, csrc/glance_ops.cu,
-    # docs/PORT_GLANCE_FOVEAKV.md). Kept apart from the 0.3.1 read: these methods run only with glance set.
+    # README, "Glance"). Kept apart from the 0.3.1 read: these methods run only with glance set.
     def _glance_layer(self, d, Tmax):
         """per MLA layer: the page layout map, page summaries (fp32 or 4-bit), page 0 exactly, and the codes: compute
         mode three 2-bit planes per token in VRAM; memory mode a VRAM fill ring of FILL pages plus pinned host page records
@@ -1626,17 +2065,22 @@ class PackedMercuriusEngine:
         u8 = lambda *sh: torch.zeros(*sh, device=DEV, dtype=torch.uint8)
         rows = Tmax if g["mode"] == "compute" else gm.FILL * 128
         d["g_cmod"] = 0 if g["mode"] == "compute" else rows
+        # the third plane p3 exists for CB6 only: CB4 (2+2) stores none (an empty tensor; the encoder skips it and the
+        # read never reaches tier 3), 1,152 B per token over the 8 layers less than the CB6-shaped store
+        n3 = 1 if self.fovea["code"] == "cb6" else 0
         d["g_cc"], d["g_rc"] = u8(rows, r // 4), u8(rows, 16)            # plane 1 (memory mode: the fill ring)
         if g["mode"] == "compute":
-            d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = u8(Tmax, r // 4), u8(Tmax, r // 4), u8(Tmax, 16), u8(Tmax, 16)
+            d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = u8(Tmax, r // 4), u8(Tmax * n3, r // 4), u8(Tmax, 16), u8(Tmax * n3, 16)
         else:
             # refinement planes token-indexed in pinned host memory, read by the kernels over PCIe (zero-copy), as the
             # FoveaKV GQA offload (third_party/foveakv/gpu/foveakv_gpu.py offload=True) keeps its residual planes
-            h8 = lambda *sh: torch.zeros(*sh, dtype=torch.uint8).pin_memory()
-            d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = h8(Tmax, r // 4), h8(Tmax, r // 4), h8(Tmax, 16), h8(Tmax, 16)
+            # (exact-size page locking: torch's pinned allocator rounds every block up to a power of two, and Tmax = L +
+            # 256 sits just above one, so these planes took up to 2x their bytes of page-locked host memory)
+            h8 = lambda *sh: pinned_exact(*sh, dtype=torch.uint8)
+            d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = h8(Tmax, r // 4), h8(Tmax * n3, r // 4), h8(Tmax, 16), h8(Tmax * n3, 16)
             d["f_gc"] = torch.zeros(rows, r // 128, device=DEV, dtype=d["f_gc"].dtype)     # gain codes: the fill ring
             d["f_gr"] = torch.zeros(rows, device=DEV, dtype=d["f_gr"].dtype)
-            d["g_hrec"] = torch.zeros(NP, gm.rec_bytes(r), dtype=torch.uint8).pin_memory()  # plane-1 page records
+            d["g_hrec"] = pinned_exact(NP, gm.rec_bytes(r), dtype=torch.uint8)   # plane-1 page records
             d["g_pcie"] = torch.zeros(4, device=DEV, dtype=torch.int64)    # fetch, refine, write bytes
         d["g_tmap"] = torch.arange(NP * 128, device=DEV, dtype=torch.int32)
         Da = 64 + r
@@ -1663,12 +2107,12 @@ class PackedMercuriusEngine:
         self.g_plist, self.g_npsel = z(M * NP, dt=torch.int32), z(M, dt=torch.int32)
         self.g_nslot, self.g_cnt = z(M, dt=torch.int32), z(M, dt=torch.int32)
         self.g_qmb, self.g_thr = z(M * 16 * NP), z(M * 4)    # thresholds + tie slots (4 per row)
-        gm.set_luts(DEV)
+        gm.set_luts(DEV, self.fovea["code"])
         self.g_glut128, self.g_glut64 = gm.gain_table(128, dev=DEV), gm.gain_table(64, dev=DEV)
-        sk, sv = gm.shrinkage(k["shrink"])
+        sk, sv = gm.shrinkage(k["shrink"], self.fovea["code"])
         self.g_shr = list(sk) + list(sv)
-        b = g["budgets"]
-        self.g_f = (b[4] if g["depth"] >= 4 else 0.0, b[6] if g["depth"] >= 6 else 0.0)
+        b, depth = self.fovea["budgets"], self.fovea["depth"]
+        self.g_f = (b[4] if depth >= 4 else 0.0, b[6] if depth >= 6 else 0.0)
         self.g_S0 = {}
         for d in self.layers:
             if d["kind"] == "mla" and 64 + d["r"] not in self.g_S0:
@@ -1699,11 +2143,20 @@ class PackedMercuriusEngine:
         -- the clustering metric (selector.cluster_map: M_g = the mean over the group's heads of S_h / n)."""
         if self.glance["pages"] != "clustered":
             return
+        if self._g_split():
+            sel = ((pos % 4 == 0) & (pos < GLANCE_EXACT_UNTIL)).nonzero()[:, 0]
+            if sel.numel():
+                st = d.get("g_qst")
+                if st is None:
+                    st = d["g_qst"] = torch.zeros(16, GLANCE_EXACT_UNTIL // 4, qr.shape[-1] + ql.shape[-1], device=DEV,
+                                                  dtype=torch.promote_types(qr.dtype, ql.dtype))
+                st[:, pos[sel] // 4] = torch.cat([qr[sel], ql[sel]], -1).transpose(0, 1).to(st.dtype)
+            return
         sel = (pos % 4 == 0).nonzero()[:, 0]
         n = sel.numel()
         if n == 0:
             return
-        qa = torch.cat([qr[sel], ql[sel]], -1).transpose(0, 1)                   # (16, n, Da)
+        qa = torch.cat([qr[sel], ql[sel]], -1).transpose(0, 1).contiguous()      # (16, n, Da), the selector's layout
         S = torch.einsum("hnd,hne->hde", qa, qa)                                  # per head, as the selector
         if "g_S" in d:
             d["g_S"] += S
@@ -1761,15 +2214,52 @@ class PackedMercuriusEngine:
     def _glance_decode(self, d, M, ql, qlr, olat):
         """in the decode graph, every row at once: encode the token leaving the window, summarise a page that became
         complete (memory mode: and flush its codes to the host), then the Glance + FoveaKV 2+2+2 read."""
+        k, mem = self.kvc, self.glance["mode"] == "memory"
+        RW = d["f_ring_c"].shape[0]
+        pre = getattr(self, "_g_pre", None)
+        if pre is not None and not d.get("g_clu", False):
+            # HGRT_GLANCE_EXACT_UNTIL (eager, _run): rows below the split read [0, row] exactly (cs = 0: no pages, no
+            # codes); at the first row at or past it the layout (from the rows below it), codes and summaries are built
+            # as a prompt boundary there would build them, then the remaining rows read through Glance as usual
+            p0, a = pre
+            assert p0 + M <= RW, ("the exact rows below the split must still be in the ring", p0, M, RW)
+            if a:
+                self._glance_moments(d, self.b_qr[:a], ql[:a], self.posM[:a])
+                self._glance_read(d, a, 0, ql[:a], qlr[:a], olat[:a], [0, 0])
+            if a == M:
+                return
+            t1 = p0 + a
+            self._glance_ring_cluster(d, max(0, (GLANCE_EXACT_UNTIL + 1 - 128) // 128))
+            hi = max(t1 - k["window"] + 1, self.f_enc)
+            self._glance_retire(d, self.f_enc, hi, max(0, (t1 + 1 - 128) // 128))
+            if mem:
+                self._glance_reset_cache(d)
+                d["g_pcie"].zero_()
+            self._g_trans = (t1, hi, self.f_enc)
+            if a:
+                return self._glance_decode_rows(d, M - a, a, ql[a:], qlr[a:], olat[a:])
+        self._glance_decode_rows(d, M, 0, ql, qlr, olat)
+
+    def _glance_decode_rows(self, d, M, a, ql, qlr, olat):
+        """decode rows a .. a + M - 1: encode the token leaving the window, summarise a page that became complete
+        (memory mode: flush its codes to the host), the Glance + FoveaKV read."""
         from . import glance_mla as gm
         gx, k, mem = gm.gext(), self.kvc, self.glance["mode"] == "memory"
         RW = d["f_ring_c"].shape[0]
-        a, b = self._glance_enc_args(d, d["f_ring_c"], d["f_ring_r"])
-        gx.glance_encode(a, b, self.posM, M, [k["window"], self.f_gbits], RW, d["g_cmod"])
+        posM = self.posM[a:a + M] if a else self.posM
+        ea, eb = self._glance_enc_args(d, d["f_ring_c"], d["f_ring_r"])
+        gx.glance_encode(ea, eb, posM, M, [k["window"], self.f_gbits], RW, d["g_cmod"])
         gx.glance_summarize(self._glance_sum_args(d, d["f_ring_c"], d["f_ring_r"]), [1, 0, 0, M, RW] + ([1] if mem else []))
         if mem:
-            gx.glance_flush([d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"], d["g_hrec"], d["g_pcie"], self.posM, d["g_nsum"]],
+            gx.glance_flush([d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"], d["g_hrec"], d["g_pcie"], posM, d["g_nsum"]],
                             [d["g_cmod"], M])
+        self._glance_read(d, M, a, ql, qlr, olat, [])
+
+    def _glance_read(self, d, M, a, ql, qlr, olat, extra):
+        """glance_attn of decode rows a .. a + M - 1; extra: [cs, 0] (cs = 0: the exact rows below the split)."""
+        from . import glance_mla as gm
+        gx, mem = gm.gext(), self.glance["mode"] == "memory"
+        posM = self.posM[a:a + M] if a else self.posM
         sel = [d["g_mu"], d["g_U"], d["g_lr"], self.g_est, self.g_blse, self.g_psc, d["g_p0c"], d["g_p0r"], self.g_cnt,
                self.f_lse, self.f_sc, self.pm, self.pl, self.f_pax, self.f_par, self.f_R, olat, d["g_sq"], d["g_ss"]]
         t = [d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"], d["f_gc"], d["f_gr"], self.g_glut128,
@@ -1780,8 +2270,8 @@ class PackedMercuriusEngine:
                     d["g_hrec"]]
             t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
         g = self.glance
-        gx.glance_attn([self.b_qr[:M], ql, self.b_qrr[:M], qlr], self.posM, M, self.nsf, sel, t,
-                       [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)], self.g_shr,
+        gx.glance_attn([self.b_qr[a:a + M], ql, self.b_qrr[a:a + M], qlr], posM, M, self.nsf, sel, t,
+                       [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)] + extra, self.g_shr,
                        [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]])
 
     # ---- Glance with the chunked compressed prefill (fovea_prefill "compressed"): a prompt row of the chunk at c0 reads
@@ -1822,6 +2312,9 @@ class PackedMercuriusEngine:
         """the clustered layout of pages 1 .. Pp - 1 from the exact keys still in the ring (the first chunk's tokens)."""
         from . import glance_mla as gm
         d["g_tmap"].copy_(torch.arange(d["g_tmap"].numel(), device=DEV, dtype=torch.int32))
+        if self._g_split() and "g_qst" in d:                      # every row below the split, summed at once
+            st = d["g_qst"]
+            d["g_S"], d["g_n"] = torch.einsum("hnd,hne->hde", st, st), st.shape[1]
         if self.glance["pages"] == "clustered" and "g_S" in d and Pp >= 3:
             s_ = d["g_S"] / max(d["g_n"], 1)
             Mg = s_.view(d["G"], 16 // d["G"], *s_.shape[1:]).mean(1)
@@ -1841,6 +2334,15 @@ class PackedMercuriusEngine:
         gx, k, mem = gm.gext(), self.kvc, self.glance["mode"] == "memory"
         RW = d["f_ring_c"].shape[0]
         tmp = self._glance_tmp_planes(d, RW) if mem else None
+        p0 = int(d["g_nsum"])
+        if mem and npg_to > p0 and lo > p0 * 128:
+            # tokens p0 * 128 .. lo - 1 were encoded by an earlier call (a prompt boundary, decode, a continued prompt)
+            # into the fill ring: their plane-1 / gain codes join this call's tmp rows for the page records
+            assert hi - p0 * 128 <= RW, (p0, lo, hi, RW)
+            t_ = torch.arange(p0 * 128, lo, device=DEV)
+            cc, _, _, rc, _, _, gc, gr = tmp
+            for dst, src in zip((cc, rc, gc, gr), (d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"])):
+                dst[t_ % RW] = src[t_ % d["g_cmod"]]
         if hi > lo:
             a, b = self._glance_enc_args(d, d["f_ring_c"], d["f_ring_r"], tmp)
             pos = torch.arange(lo, hi, device=DEV) + k["window"]
@@ -1856,6 +2358,8 @@ class PackedMercuriusEngine:
 
     def _glance_pf_retire(self, d, enc, c0):
         lo, hi, _ = enc
+        if self._g_split() and c0 < GLANCE_EXACT_UNTIL:            # exact rows: no layout, codes or summaries yet
+            return
         if c0 >= PF_CHUNK and not d.get("g_clu", False):            # the first chunk was the prefill split
             self._glance_ring_cluster(d, max(0, (PF_CHUNK + 1 - 128) // 128))
         self._glance_retire(d, lo, hi, hi // 128)
@@ -1867,6 +2371,16 @@ class PackedMercuriusEngine:
         k = self.kvc
         hi = P - k["window"] + 1
         npg = max(0, (P + 1 - 128) // 128)
+        if self._g_split() and P < GLANCE_EXACT_UNTIL and not any(d.get("g_clu", False) for d in self.layers
+                                                                  if d["kind"] == "mla"):
+            # the next rows read exactly: the layout, codes and summaries wait for the first row at the split (decode)
+            for d in self.layers:
+                if d["kind"] == "mla" and self.glance["mode"] == "memory":
+                    self._glance_reset_cache(d)
+                    d["g_pcie"].zero_()
+            self.g_pf = None
+            torch.cuda.synchronize()
+            return
         for d in self.layers:
             if d["kind"] != "mla":
                 continue
@@ -1889,59 +2403,214 @@ class PackedMercuriusEngine:
             self.g_pf = dict(R=R, est=z(R * 16 * NP), blse=z(R * 16), psc=z(R * NP), plist=z(R * NP, dt=torch.int32),
                              npsel=z(R, dt=torch.int32), nslot=z(R, dt=torch.int32), cnt=z(R, dt=torch.int32),
                              qmb=z(R * 16 * NP), thr=z(R * 4), sc=z(R * 16 * self.Tmax), lse=z(R * 16), rank=z(R * self.Tmax),
-                             pm=z(R * NS * 16), pl=z(R * NS * 16), pax=z(R * NS * 16 * rmax), par=z(R * NS * 16 * rmax))
+                             pm=z(R * self.nsb * 16), pl=z(R * self.nsb * 16), pax=z(R * self.nsb * 16 * rmax),
+                             par=z(R * self.nsb * 16 * rmax))
         return self.g_pf
 
-    def _glance_pf_blse(self, d, qr, ql, M, c0):
+    def _glance_pf_blse(self, d, qr, ql, M, c0, row=False):
         """base lse of every chunk row (GLANCE_PF_BLSE "batched"): page 0 (g_p0c / g_p0r) + the partial region
-        lo .. row (ring), scale / rms_g, fp32 IEEE dots (mla_fa) -> (M * 16,) rows m = i * 16 + h"""
+        lo .. row (ring), scale / rms_g, fp32 IEEE dots (mla_fa) -> (M * 16,) rows m = i * 16 + h. row
+        (HGRT_GLANCE_PF_RULE row): lo = npg(row) 128 of each row, one call per run of rows with the same npg."""
         from .mla_fa import mla_attn, prep_q
-        r = d["r"]
+        if row:
+            out, a = torch.empty(M * 16, device=DEV), 0
+            while a < M:
+                k = max(0, (c0 + a + 1 - 128) // 128)                         # npg of row c0 + a (>= 1: c0 >= PF_CHUNK)
+                b = min(M, 128 * (k + 2) - 1 - c0)                            # rows with this npg
+                out[a * 16:b * 16] = self._glance_pf_blse_lo(d, qr[a:b], ql[a:b], b - a, c0 + a, k * 128, mla_attn,
+                                                             prep_q)
+                a = b
+            return out
         lo = max(0, (c0 - 128) // 128) * 128
+        return self._glance_pf_blse_lo(d, qr, ql, M, c0, lo, mla_attn, prep_q)
+
+    def _glance_pf_blse_lo(self, d, qr, ql, M, c0, lo, mla_attn, prep_q):
+        r = d["r"]
         RW = d["f_ring_c"].shape[0]
         i_ = torch.arange(lo, c0 + M, device=DEV) % RW
         c = torch.cat([d["g_p0c"], d["f_ring_c"][i_]]).float()
         kr = torch.cat([d["g_p0r"], d["f_ring_r"][i_]]).float()
         ir = torch.cat([d["f_ir"][:128], d["f_ir"][lo:c0 + M]]).float().contiguous()
         return mla_attn(prep_q(qr.reshape(M * 16, 64), ql.reshape(M * 16, r), torch.float32), c, kr, ir,
-                        d["D"] ** -0.5, 16, d["G"], qoff=128 + c0 - lo)[1]
+                        d["D"] ** -0.5, 16, d["G"], qoff=128 + c0 - lo, lse_only=True)[1]
 
-    def _glance_pf_select(self, d, qr, ql, M, c0, blse):
+    def _glance_pf_select(self, d, qr, ql, M, c0, blse, row=False):
         """the chunk rows' Glance page selection (glance_select with the chunk-start rule, blse given) -> psel (M, npg)
-        bool over the complete layout pages (page 0 included)."""
+        bool over the complete layout pages (page 0 included). Page scores (GLANCE_PF_EST): "gemm" (default) every
+        row of the block at once as the training selector's page_est (_glance_pf_est); "kernel" glance_score_k per row.
+        row (HGRT_GLANCE_PF_RULE row): every row its own npg (glance_select cs = -1, the decode rule), npg = that of
+        the chunk's last row (scores of pages 1 .. npg - 1 for every row; each row ranks its own candidates)."""
         from . import glance_mla as gm
         g, NP = self.glance, self.g_NP
-        npg = max(0, (c0 - 128) // 128)
+        npg = max(0, (c0 + M - 128) // 128) if row else max(0, (c0 - 128) // 128)
         R = max(1, min(M, GLANCE_PF_SEL_BUDGET // (16 * NP * 4)))
         z = lambda *s_, dt=torch.float32: torch.zeros(*s_, dtype=dt, device=DEV)
         est, psc, bl = z(R * 16 * NP), z(R * NP), z(R * 16)
         plist, npsel, nslot, cnt = z(R * NP, dt=torch.int32), z(R, dt=torch.int32), z(R, dt=torch.int32), z(R, dt=torch.int32)
         psel = torch.zeros(M, npg, dtype=torch.bool, device=DEV)
         pos = self.pf["pos"]
+        gemm = GLANCE_PF_EST == "gemm" and npg >= 2
+        if int(g.get("share_rows", 0)) > 1 and npg >= 2:
+            if row:
+                raise ValueError("glance share_rows is a chunk-start-rule option (HGRT_GLANCE_PF_RULE chunk)")
+            return self._glance_pf_select_shared(d, qr, ql, M, npg, blse, int(g["share_rows"]))
         for a in range(0, M, R):
             b = min(M, a + R)
             bl[:(b - a) * 16].copy_(blse[a * 16:b * 16])
+            if gemm:
+                self._glance_pf_est(d, qr[a:b], ql[a:b], npg, est[:(b - a) * 16 * NP].view(b - a, 16, NP))
             gm.gext().glance_select([qr[a:b], ql[a:b]], pos[a:b], b - a, self.nsf,
                                     [d["g_mu"], d["g_U"], d["g_lr"], est, bl, psc, d["g_p0c"], d["g_p0r"], cnt,
                                      d["g_sq"], d["g_ss"]],
-                                    [d["f_ring_c"], d["f_ring_r"], d["f_ir"], plist, npsel, nslot], [NP, c0, 1],
+                                    [d["f_ring_c"], d["f_ring_r"], d["f_ir"], plist, npsel, nslot], [NP, -1 if row else c0, 1, int(gemm)],
                                     [d["D"] ** -0.5, g["summary_sigma"], g["keep"]])
             pl = plist[:(b - a) * NP].view(b - a, NP)[:, :npg].long()
             ok = torch.arange(npg, device=DEV)[None] < npsel[:b - a, None]
             psel[a:b].scatter_(1, torch.where(ok, pl, 0), ok)
         return psel
 
+    def _glance_pf_select_shared(self, d, qr, ql, M, npg, blse, Rs):
+        """OPTION share_rows (read-changing, default off): one page set per block of Rs consecutive chunk rows, as
+        Mercurius-Pipeline's selector.select_pages_shared (sum rule): per row and head the candidate masses
+        A = exp(est + ln 128) over pages 1 .. npg - 1 normalised by Z = exp(blse) + sum A, summed over the heads and the
+        block's rows; page 0 + the top m - 1 (m = min(npg, max(1, ceil(keep npg))), ties included). Every row of a
+        chunk has the same npg (the chunk-start rule), so the block's first row's candidates and budget are every
+        row's. -> psel (M, npg) bool."""
+        NP = self.g_NP
+        est = torch.empty(M, 16, NP, device=DEV)
+        Rr = max(1, min(M, GLANCE_PF_SEL_BUDGET // (16 * NP * 4)))
+        for a in range(0, M, Rr):
+            b = min(M, a + Rr)
+            self._glance_pf_est(d, qr[a:b], ql[a:b], npg, est[a:b])
+        E = est[:, :, :npg].permute(1, 0, 2)                                            # (H, M, npg)
+        pidx = torch.arange(npg, device=DEV)
+        lA = (E + math.log(128)).masked_fill(pidx[None, None] < 1, -math.inf)
+        logZ = torch.logaddexp(blse.view(M, 16).t(), torch.logsumexp(lA, -1))
+        psc = torch.logsumexp(lA - logZ[..., None], 0)                                  # (M, npg)
+        del est, E, lA
+        nb = -(-M // Rs)
+        if nb * Rs > M:
+            psc = torch.cat([psc, psc.new_full((nb * Rs - M, npg), -math.inf)], 0)
+        blk = torch.logsumexp(psc.view(nb, Rs, npg), 1)
+        blk[:, 0] = 3e38
+        m = min(npg, max(1, math.ceil(self.glance["keep"] * npg)))
+        thr = blk.sort(-1, descending=True).values[:, m - 1:m]
+        sel = (blk >= thr) & torch.isfinite(blk)
+        return sel.repeat_interleave(Rs, 0)[:M].contiguous()
+
+    def _glance_pf_est(self, d, qr, ql, npg, est):
+        """page scores of n prompt rows (one chunk: the same candidate pages 1 .. npg - 1 for every row) by GEMMs, as
+        Mercurius-Pipeline's selector.page_est (the training read): qs = scale [q_rope | q_lat] (fp32), per KV group
+        z = qs U^T (fp32 cuBLAS, no TF32), quad = sum_k lr_k z_k^2 + lr_rk (|qs|^2 - sum_k z_k^2), est = qs mu^T +
+        sigma / 2 quad -> est (n, 16, NP)[:, :, 1:npg]. 4-bit summaries are dequantized as glance_score_k reads them
+        ((nibble - 8) max(scale, 1e-30) = selector.quant_summary's values), EST_PAGES pages at a time (the working set
+        of one page block; the summaries stay 4-bit in memory)."""
+        n = qr.shape[0]
+        G, r = d["G"], d["r"]
+        Da, hg = 64 + r, 16 // G
+        qs = torch.cat([qr.float(), ql.float()], -1).mul_(d["D"] ** -0.5)              # (n, 16, Da), [rope | lat]
+        q4 = qs.view(n, G, hg, Da).permute(1, 2, 0, 3)                                   # (G, hg, n, Da)
+        qq = (q4 * q4).sum(-1)[..., None]                                                # (G, hg, n, 1)
+        sig = self.glance["summary_sigma"]
+        s4 = d["g_sq"].numel() > 0
+        tf32_was = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = bool(self.glance.get("est_tf32", False))   # OPTION (default off)
+        lr_all = d["g_lr"]
+        pb = GLANCE_PF_EST_PAGES
+        for p0 in range(1, npg, pb):
+            p1 = min(npg, p0 + pb)
+            if s4:
+                b_ = d["g_sq"][:, p0:p1]                                                 # (G, pb, 9, Da / 2) nibbles
+                nib = torch.stack([b_ & 15, b_ >> 4], -1).view(G, p1 - p0, 9, Da).float().sub_(8)
+                V = nib.mul_(d["g_ss"][:, p0:p1].float().clamp_min(1e-30)[..., None])   # (G, pb, 9, Da)
+                mu, U = V[:, :, 0], V[:, :, 1:]
+            else:
+                mu, U = d["g_mu"][:, p0:p1], d["g_U"][:, p0:p1]
+            lr = lr_all[:, p0:p1]                                                        # (G, pb, 9)
+            rk = lr.shape[-1] - 1
+            zz = torch.einsum("grnd,gpkd->grnpk", q4, U)
+            z2 = zz * zz
+            del zz
+            l_ = lr[:, None, None]
+            quad = (l_[..., :rk] * z2).sum(-1) + l_[..., rk] * (qq - z2.sum(-1))
+            del z2
+            e_ = torch.einsum("grnd,gpd->grnp", q4, mu) + sig / 2 * quad                # (G, hg, n, pb)
+            est[:, :, p0:p1] = e_.permute(2, 0, 1, 3).reshape(n, 16, p1 - p0)
+            del e_, quad
+        torch.backends.cuda.matmul.allow_tf32 = tf32_was
+
     def _glance_tk_store(self, d, T):
-        """the layer's codes in the training kernels' layout (glance_tk.kernels: chunk-major (nch, T, W / 4) 2-bit
-        planes, (nch, T) gain codes, per-chunk gain tables, rotated block means (nch, T / 128, W), the LUTs with
-        their shrinkage) for tokens < T (tokens >= the encoded count are never read coded). Memory mode: plane 1 and
-        the gains from the host page records (layout order, scattered to token order by g_tmap), the refinement
-        planes from their pinned token rows."""
+        """the layer's codes as a strided store of the training kernels (glance_tk.kernels.code_strides, MLAKV's interface:
+        K / V / KR fields, the LUTs with their shrinkage, per-chunk gain tables, rotated block means (nch, T / 128, W))
+        for tokens < T, read IN PLACE: compute mode the token-major planes (no copy); memory mode the host page records
+        of the layout pages copied to VRAM once (layout order, no scatter; plane 1 and the gains are found through the
+        token's layout slot, kv.cix) and the refinement planes of tokens < T (token order). Before 2026-12-25 every
+        chunk built chunk-major copies of all planes (and, in memory mode, token-order copies of the records first).
+        CB4: planes c | p2 and the 16-level refined table (no third plane: the kernels' NPL = 2); CB6: c | p2 | p3."""
+        from .glance_tk import kernels as GK
+        if getattr(self, "tk_store", TK_STORE) == "copy":
+            return self._glance_tk_store_copy(d, T)
+        r = d["r"]
+        nch, L = r // 128, r // 4
+        nb = -(-T // 128)
+        cb6 = self.fovea["code"] == "cb6"
+        gl = self._glance_tk_gluts(nch)
+        if self.glance["mode"] == "memory":
+            npg = min(T // 128, max(0, int(d["g_nsum"])))
+            RB = d["g_hrec"].shape[1]
+            rec = d["g_hrec"][:max(npg, 1)].to(DEV, non_blocking=True).view(-1)     # transient: this layer's call
+            g16 = rec[128 * (L + 16):].view(torch.int16)
+            cix = torch.zeros(T, device=DEV, dtype=torch.int32)
+            if npg:
+                cix[d["g_tmap"][:npg * 128].long()] = torch.arange(npg * 128, device=DEV, dtype=torch.int32)
+            h = lambda key: d[key][:T].to(DEV, non_blocking=True)
+            c2, r2 = h("g_c2"), h("g_r2")
+            c3, r3 = (h("g_c3"), h("g_r3")) if cb6 else (None, None)
+            lat = ((RB, L, 32), (RB // 2, nch, 1))
+            rop = ((RB, 16, 0), (RB // 2, 1, 0))
+            cc = _RecView(rec, cix, lat[0], 32, nch)
+            rc = _RecView(rec[128 * L:], cix, rop[0], 16, 1)
+            gc = _RecView(g16, cix, lat[1], 1, nch)
+            gr = _RecView(g16[128 * nch:], cix, rop[1], 1, 1)
+        else:
+            cix = None
+            Tm = d["g_cc"].shape[0]
+            cc = d["g_cc"].view(Tm, nch, 32).permute(1, 0, 2)                # views: (nch, rows, W / 4)
+            rc = d["g_rc"].view(Tm, 1, 16).permute(1, 0, 2)
+            gc, gr = d["f_gc"].t(), d["f_gr"][None]
+            c2, r2 = d["g_c2"], d["g_r2"]
+            c3, r3 = (d["g_c3"], d["g_r3"]) if cb6 else (None, None)
+            lat = ((128 * L, L, 32), (128 * nch, nch, 1))
+            rop = ((128 * 16, 16, 0), (128, 1, 0))
+        key = "g_tk_sd"                                                     # constant per layer and mode
+        if key not in d:
+            d[key] = GK.code_strides((*lat[0], *lat[1]), (*rop[0], *rop[1]), (128 * L, L, 32), (128 * 16, 16, 0), DEV)
+        tm = lambda x, w: None if x is None else x.view(x.shape[0], -1, w // 4).permute(1, 0, 2)   # token-major views
+        Mc = torch.zeros(nb, r, device=DEV)
+        Mr = torch.zeros(nb, 64, device=DEV)
+        k = min(nb, d["f_Mc"].shape[0])
+        Mc[:k], Mr[:k] = d["f_Mc"][:k].float(), d["f_Mr"][:k].float()
+        mu = (Mc.view(nb, nch, 128) @ self.f_R.t()).permute(1, 0, 2).contiguous()       # rotated block means
+        mur = (Mr @ self.f_R64.t())[None].contiguous()
+        kv = _TkStore(T, r, nch, cc, tm(c2, 128), tm(c3, 128), gc, gl[0], mu,
+                      rc, tm(r2, 64), tm(r3, 64), gr, gl[1], mur, self._glance_tk_luts())
+        kv.sd, kv.cix = d[key], cix
+        return kv
+
+    def _glance_tk_store_copy(self, d, T):
+        """HGRT_GLANCE_TK_STORE=copy (A/B reference of _glance_tk_store, the store before 2026-12-25): the layer's codes
+        COPIED into the training kernels' layout (glance_tk.kernels, MLAKV's fields: chunk-major
+        (nch, T, W / 4) 2-bit planes, (nch, T) gain codes, per-chunk gain tables, rotated block means (nch, T / 128, W),
+        the LUTs with their shrinkage) for tokens < T (tokens >= the encoded count are never read coded). CB4: planes
+        c | p2 and the 16-level refined table (no third plane: the kernels' NPL = 2); CB6: c | p2 | p3, [l4 | l6].
+        Memory mode: plane 1 and the gains from the host page records (layout order, scattered to token order by
+        g_tmap), the refinement planes from their pinned token rows."""
         from types import SimpleNamespace as NS
         from . import glance_mla as gm
         r = d["r"]
         nch, L = r // 128, r // 4
         nb = -(-T // 128)
+        cb6 = self.fovea["code"] == "cb6"
         if self.glance["mode"] == "memory":
             npg = min(T // 128, max(0, int(d["g_nsum"])))
             cc = torch.zeros(T, L, device=DEV, dtype=torch.uint8)
@@ -1958,61 +2627,100 @@ class PackedMercuriusEngine:
                 gr[tok] = gb[:, 128 * nch * 2:].contiguous().view(gr.dtype).reshape(-1)
                 del rec, gb
             h = lambda key: d[key][:T].to(DEV, non_blocking=True)
-            c2, c3, r2, r3 = h("g_c2"), h("g_c3"), h("g_r2"), h("g_r3")
+            c2, r2 = h("g_c2"), h("g_r2")
+            c3, r3 = (h("g_c3"), h("g_r3")) if cb6 else (None, None)
         else:
             cc, rc, gc, gr = d["g_cc"][:T], d["g_rc"][:T], d["f_gc"][:T], d["f_gr"][:T]
-            c2, c3, r2, r3 = d["g_c2"][:T], d["g_c3"][:T], d["g_r2"][:T], d["g_r3"][:T]
-        cm = lambda x, w: x.view(T, -1, w // 4).permute(1, 0, 2).contiguous()           # chunk-major planes
+            c2, r2 = d["g_c2"][:T], d["g_r2"][:T]
+            c3, r3 = (d["g_c3"][:T], d["g_r3"][:T]) if cb6 else (None, None)
+        cm = lambda x, w: None if x is None else x.view(T, -1, w // 4).permute(1, 0, 2).contiguous()   # chunk-major
         Mc = torch.zeros(nb, r, device=DEV)
         Mr = torch.zeros(nb, 64, device=DEV)
         k = min(nb, d["f_Mc"].shape[0])
         Mc[:k], Mr[:k] = d["f_Mc"][:k].float(), d["f_Mr"][:k].float()
         mu = (Mc.view(nb, nch, 128) @ self.f_R.t()).permute(1, 0, 2).contiguous()       # rotated block means
         mur = (Mr @ self.f_R64.t())[None].contiguous()
-        _, l2, l4, l6, _ = gm.cb6()
-        sk, sv = self.g_shr[:3], self.g_shr[3:]
-        lut = lambda x, f: (x.float() * f).to(DEV).contiguous()
-        kl = [lut(l2, sk[0]), lut(l4, sk[1]), lut(l6, sk[2])]
-        vl = [lut(l2, sv[0]), lut(l4, sv[1]), lut(l6, sv[2])]
-        glut = self.g_glut128[None].expand(nch, -1).contiguous()
-        X = NS(c=cm(cc, 128), g=gc.t().contiguous(), glut=glut, mu=mu)
-        XR = NS(c=cm(rc, 64), g=gr[None].contiguous(), glut=self.g_glut64[None].contiguous(), mu=mur)
-        K, KR = NS(X=X, p2=cm(c2, 128), p3=cm(c3, 128)), NS(X=XR, p2=cm(r2, 64), p3=cm(r3, 64))
-        klr, vlr = torch.cat([kl[1], kl[2]]).contiguous(), torch.cat([vl[1], vl[2]]).contiguous()
-        f4 = lambda x: [float(v) for v in x]
-        return NS(T=T, DL=r, DR=64, K=K, KR=KR,
-                  args_c=lambda: (X.c, X.g, X.glut, X.mu, XR.c, XR.g, XR.glut, XR.mu),
-                  args_ref=lambda: (X.c, K.p2, K.p3, X.g, X.glut, X.mu, XR.c, KR.p2, KR.p3, XR.g, XR.glut, XR.mu, klr,
-                                    vlr, klr),
-                  luts=lambda: (*f4(kl[0]), *f4(vl[0]), *f4(kl[0])))
+        return _TkStore(T, r, nch, cm(cc, 128), cm(c2, 128), cm(c3, 128), gc.t().contiguous(),
+                        self.g_glut128[None].expand(nch, -1).contiguous(), mu,
+                        cm(rc, 64), cm(r2, 64), cm(r3, 64), gr[None].contiguous(), self.g_glut64[None].contiguous(), mur,
+                        self._glance_tk_luts())
+
+    def _glance_tk_gluts(self, nch):
+        """per-chunk gain tables (nch, 1024) of the latent and (1, 1024) of the RoPE key (one table repeated: the
+        kernels index chunk ch's at ch * 1024), built once per latent rank."""
+        key = ("tk_glut", nch)
+        c = getattr(self, "_tk_glut", {})
+        if key not in c:
+            c[key] = (self.g_glut128[None].expand(nch, -1).contiguous(), self.g_glut64[None].contiguous())
+            self._tk_glut = c
+        return c[key]
+
+    def _glance_tk_luts(self):
+        """the code's LUTs with their shrinkage, as codec.codebook_luts: keys ((l2, l4[, l6]) x key factors), values
+        (x value factors); CB4 = FoveaKV's NestedCodebook(4, 2) (l4 its 16 levels), CB6 = NestedCodebook(6, 2)."""
+        from . import glance_mla as gm
+        key = ("tk_luts", self.fovea["code"], tuple(self.g_shr))
+        if getattr(self, "_tk_luts_key", None) != key:
+            _, l2, l4, l6, _ = gm.codebook(self.fovea["code"])
+            sk, sv = self.g_shr[:3], self.g_shr[3:]
+            n = 3 if self.fovea["code"] == "cb6" else 2
+            lv = (l2, l4, l6)[:n]
+            f = lambda x, s_: (x.float() * s_).to(DEV).contiguous()
+            self._tk_luts = (tuple(f(x, s_) for x, s_ in zip(lv, sk)), tuple(f(x, s_) for x, s_ in zip(lv, sv)))
+            self._tk_luts_key = key
+        return self._tk_luts
 
     def _glance_pf_attn_blk(self, d, qr, ql, qrr, qlr, M, c0, olat):
         """GLANCE_PF_READ "block": the chunk's rows through Mercurius-Pipeline's training read (glance_tk.kernels.mla_fwd,
-        block page path) with the chunk-start rule: Glance pages selected by glance_select (batched base lse), the
-        codes in the kernels' layout (_glance_tk_store), the exact region [npg * 128, row] rotated from the ring;
-        output rotated back per 128-channel chunk."""
+        block page path) with the chunk-start rule (HGRT_GLANCE_PF_RULE row: each row's own, ex["cs"] = -1): Glance
+        pages selected by glance_select (batched base lse), the codes in the kernels' layout (_glance_tk_store), the
+        exact region [npg * 128, row] rotated from the ring; output rotated back per 128-channel chunk."""
         from .glance_tk import kernels as GK
+        _glance_tk_cfg()
         r = d["r"]
-        npg = max(0, (c0 - 128) // 128)
-        lo = npg * 128
-        blse = self._glance_pf_blse(d, qr, ql, M, c0)
-        psel = self._glance_pf_select(d, qr, ql, M, c0, blse)
+        row = self.pf.get("enc2") is not None                     # HGRT_GLANCE_PF_RULE row (this chunk)
+        if row:                                                   # rows' own rule: exact from npg(row) 128 >= lo
+            npg, lo = max(0, (c0 + M - 128) // 128), max(0, (c0 + 1 - 128) // 128) * 128
+        else:                                                     # chunk-start rule
+            npg = max(0, (c0 - 128) // 128)
+            lo = npg * 128
+        blse = self._glance_pf_blse(d, qr, ql, M, c0, row)
+        psel = self._glance_pf_select(d, qr, ql, M, c0, blse, row)
         del blse
         T = -(-(c0 + M) // 128) * 128
         kv = self._glance_tk_store(d, T)
         RW = d["f_ring_c"].shape[0]
         i_ = torch.arange(lo, c0 + M, device=DEV) % RW
-        rot = lambda x, R_, w: (x.float().view(x.shape[0], -1, w) @ R_.t()).reshape(x.shape[0], -1).half().contiguous()
+        rot = lambda x, R_, w: (x.float().view(x.shape[0], -1, w) @ R_.t()).reshape(x.shape[0], -1)
+        xl, xr = rot(d["f_ring_c"][i_], self.f_R, 128), rot(d["f_ring_r"][i_], self.f_R64, 64)
         ex = dict(xs_l=torch.zeros(1, r, device=DEV, dtype=torch.float16),
                   xs_r=torch.zeros(1, 64, device=DEV, dtype=torch.float16),
-                  xx_l=rot(d["f_ring_c"][i_], self.f_R, 128), xx_r=rot(d["f_ring_r"][i_], self.f_R64, 64),
-                  x0=lo, qpos0=c0, sinks=0, rule="runtime", cs=c0)
-        ir = torch.zeros(T, d["G"], device=DEV)
-        ir[:c0 + M] = d["f_ir"][:c0 + M].float()
+                  xx_l=xl.half().contiguous(), xx_r=xr.half().contiguous(),
+                  x0=lo, qpos0=c0, sinks=0, rule="runtime", cs=-1 if row else c0)
+        q_lo = None
+        if GK.sel_x3():                 # HGRT_GLANCE_SEL_PREC x3 (default): lo parts of the exact rows and the queries
+            ex.update(xs_l_lo=ex["xs_l"], xs_r_lo=ex["xs_r"], xx_l_lo=GK.split_lo(xl, ex["xx_l"]),
+                      xx_r_lo=GK.split_lo(xr, ex["xx_r"]))
+            q_lo = (GK.split_lo(qlr, qlr.half()), GK.split_lo(qrr, qrr.half()))
+        del xl, xr
+        ir = d["f_ir"]                  # (Tmax, G) fp16 / fp32 in place: the kernels widen it to fp32 exactly (before
+                                        # 2026-12-25 a zero-padded fp32 copy of [0, T) per chunk; tokens >= c0 + M are
+                                        # never included, their loaded inv_r is masked)
         f4, f6 = self.g_f
         budgets, levels = ((f4, f6), (1, 2)) if f6 > 0 else (((f4,), (1,)) if f4 > 0 else ((), ()))
-        o, _, _ = GK.mla_fwd(qlr.half(), qrr.half(), kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
-                             tmap=d["g_tmap"][:npg * 128].contiguous())
+        rb = int(self.glance.get("share_rb", 0))
+        if rb:                                                      # OPTION share_rb: rows per block-pass program
+            from .glance_tk import pages_block as PB
+            cfg0 = dict(PB.CFG)
+            for md in range(4):
+                PB.CFG[md] = (rb, PB.BN, PB.WARPS, PB.STAGES)
+        try:
+            o, _, _ = GK.mla_fwd(qlr.half(), qrr.half(), kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
+                                 tmap=d["g_tmap"][:npg * 128].contiguous(), q_lo=q_lo)
+        finally:
+            if rb:
+                PB.CFG.clear()
+                PB.CFG.update(cfg0)
         olat.copy_((o.view(M, 16, r // 128, 128) @ self.f_R).view(M, 16, r))
 
     def _glance_pf_attn(self, d, qr, ql, M, c0, olat):
@@ -2026,6 +2734,8 @@ class PackedMercuriusEngine:
         qlr = (ql.view(M, 16, r // 128, 128) @ self.f_R.t()).reshape(M, 16, r).contiguous()
         pos = self.pf["pos"]
         lse_all = None
+        if self._g_split() and c0 < GLANCE_EXACT_UNTIL:            # rows below the split: [0, row] exactly (cs = 0)
+            c0 = 0
         npg = max(0, (c0 - 128) // 128)                           # glance_ops npg_cs: every row of the chunk
         if GLANCE_PF_READ == "block" and npg >= 2:
             return self._glance_pf_attn_blk(d, qr, ql, qrr, qlr, M, c0, olat)
@@ -2087,14 +2797,19 @@ class PackedMercuriusEngine:
             d["g_nsum"].copy_(n)
 
     @torch.no_grad()
-    def capture(self, ks=None):
+    def capture(self, ks=None, extra=0):
         """record the decode step (k = 0) and the verification blocks for k drafts as CUDA graphs (for the prompt's
-        exact attention and, with FoveaKV, the tiered decode). Default: every k from 0 to maxM - 1 (what k="auto" uses)."""
+        exact attention and, with FoveaKV, the tiered decode). Default: every k from 0 to maxM - 1 (what k="auto" uses).
+        extra: also capture and calibrate blocks up to `extra` drafts (prompt-lookup drafts, Session pld) without
+        changing the MTP depth policy's range (max(ks))."""
         if ks is None:
             ks = tuple(range(self.maxM)) if self.mtp is not None else (0,)
+        kmtp = max(ks)
+        if extra > kmtp:
+            ks = tuple(sorted(set(ks) | set(range(kmtp + 1, extra + 1))))
         assert max(ks) + 1 <= self.maxM, f"k = {max(ks)} drafts needs maxM >= {max(ks) + 1}"
         self._capture_ks = tuple(ks)
-        modes = (False, True) if self.kv == "foveakv" else (False,)
+        modes = [False, True] if self.kv == "foveakv" else [False]
         saved = self.fovea_on
         for on in modes:
             if not on and self.kv == "foveakv" and self.Pcap == 0:
@@ -2106,7 +2821,7 @@ class PackedMercuriusEngine:
         if self.mtp is not None and max(ks) > 0:                  # k="auto": verification costs measured now, so the
             from .spec_policy import DepthPolicy                  # first generate() does not pay for it
             self.calibrate_spec(max(ks))
-            self._policy = DepthPolicy(max(ks), _vcost_fn(self._vab))
+            self._policy = DepthPolicy(kmtp if kmtp > 0 else max(ks), _vcost_fn(self._vab))
 
     @torch.no_grad()
     def _run(self, toks, use_graph=True, slots=False):
@@ -2115,10 +2830,48 @@ class PackedMercuriusEngine:
             self._drop_arena_prefill()
         self.toks[:M].copy_(torch.tensor(toks, device=DEV))
         self.posM[:M].copy_(self.pos + torch.arange(M, device=DEV))
-        if use_graph and (M, slots, self.fovea_on) in self.graphs:
-            self.graphs[(M, slots, self.fovea_on)].replay()
-        else:
-            self._rows(M, slots)
+        self._g_pre = self._g_pre_rows(M)
+        try:
+            if self._g_pre is None and use_graph and (M, slots, self.fovea_on) in self.graphs:
+                self.graphs[(M, slots, self.fovea_on)].replay()
+            else:
+                self._rows(M, slots)
+        finally:
+            self._g_pre = None
+        tr, self._g_trans = getattr(self, "_g_trans", None), None
+        if tr is not None:                                       # the layout was built in this call at row tr[0]
+            self.f_enc, self.g_t1 = tr[1], (tr[0], tr[2])
+
+    def _g_split(self):
+        """HGRT_GLANCE_EXACT_UNTIL applies: Glance with the compressed prefill (rows below it read exactly)."""
+        return bool(GLANCE_EXACT_UNTIL) and self.glance is not None and self.kv == "foveakv" and \
+            self.fovea_prefill == "compressed" and not self.x_off
+
+    def _g_deferred(self):
+        """the rows read so far are all below the split: no layout, codes or summaries yet."""
+        return self._g_split() and not all(d.get("g_clu", False) for d in self.layers if d["kind"] == "mla")
+
+    def _g_pre_rows(self, M):
+        """(row 0's position, rows below the split) for a decode call while the layout waits for the split, else None.
+        After a call that built the layout, a next call starting before that row (speculative drafts rejected) finds
+        the layout, codes and summaries unbuilt again: the next row at the split rebuilds them from the kept rows."""
+        if not (self._g_split() and self.fovea_on):
+            return None
+        mla = [d for d in self.layers if d["kind"] == "mla"]
+        t1 = getattr(self, "g_t1", None)
+        if t1 is not None:
+            self.g_t1 = None
+            if int(self.pos) < t1[0]:
+                for d in mla:
+                    d["g_clu"] = False
+                    d["g_nsum"].zero_()
+                    if self.glance["mode"] == "memory":
+                        self._glance_reset_cache(d)
+                self.f_enc = t1[1]
+        if not self._g_deferred():
+            return None
+        p0 = int(self.pos)
+        return p0, min(M, max(0, GLANCE_EXACT_UNTIL - p0))
 
     @torch.no_grad()
     def step(self, token):
@@ -2300,6 +3053,29 @@ class PackedMercuriusEngine:
         saved = self.fovea_on
         self.fovea_on = self.kv == "foveakv"
         Ts = (64, self.Tmax - self.maxM - 8)
+        # Glance: the empty engine's page summaries are all zero, so every page scores the same and the selection's
+        # ties keep every page: the replay would read the whole cache per row (2026-12-24: 52.8 ms at M = 1 and +26 ms
+        # per row at 48K vs 30.5 / +8 for FoveaKV, so the policy hardly drafted). HGRT_GLANCE_CALIB=random (default):
+        # seeded random summaries for the calibration, so the selection keeps its designed fraction; zeroed afterwards
+        # (the empty engine's values). "zero": the old behaviour. A cost model only: the tokens do not depend on it.
+        gsum = []
+        if self.glance is not None and os.environ.get("HGRT_GLANCE_CALIB", "random") == "random":
+            gen = torch.Generator(device=DEV).manual_seed(0)
+            for d in self.layers:
+                if d["kind"] != "mla":
+                    continue
+                for key in ("g_mu", "g_U", "g_lr", "g_sq", "g_ss"):
+                    x = d[key]
+                    if x.numel() == 0 or x is getattr(self, "_E", None):
+                        continue
+                    if x.dtype == torch.uint8:
+                        x.copy_(torch.randint(0, 256, x.shape, device=DEV, generator=gen, dtype=torch.uint8))
+                    elif key == "g_ss":
+                        x.copy_(0.05 + 0.05 * torch.rand(x.shape, device=DEV, generator=gen))
+                    else:
+                        x.copy_(torch.randn(x.shape, device=DEV, generator=gen).abs() if key == "g_lr"
+                                else torch.randn(x.shape, device=DEV, generator=gen))
+                    gsum.append(x)
         cost = {}
         for M in range(1, kmax + 2):
             g = self._graph(M, M > 1)
@@ -2312,6 +3088,8 @@ class PackedMercuriusEngine:
                     g.replay()
                 torch.cuda.synchronize(); cost[(M, T)] = (now() - t0) / reps
         self.fovea_on = saved
+        for x in gsum:
+            x.zero_()
         self.reset()
         self._vab = {M: (cost[(M, Ts[0])], (cost[(M, Ts[1])] - cost[(M, Ts[0])]) / (Ts[1] - Ts[0])) for M in range(1, kmax + 2)}
         return self._vab

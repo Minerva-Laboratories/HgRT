@@ -22,5 +22,4 @@ build.ninja
 
 # local logs and scratch
 *.log
-!results/**/*.log
 nohup.out

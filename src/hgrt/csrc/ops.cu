@@ -192,10 +192,11 @@ __global__ void attn_post_k(const float* __restrict__ o, const __nv_bfloat16* __
   y[i] = __float2bfloat16(bf(o[i]) / (1.f + __expf(-gg)));
 }
 
-// ---- dense bf16 decode attention, GQA group G = 4, head_dim 256, length read from the GPU (graph-capturable).
+// ---- dense bf16 decode attention, GQA group G = 4 or 8 (template), head_dim 256, length read from the GPU (graph-capturable).
 // Split-K: grid (NS, Hkv), 4 warps per block, a lane holds 8 dims; online softmax per warp, merged per block, then
 // combine_k merges the NS partials. K/V layout (Hkv, Tcap, D) bf16; q (Hkv*G, D) fp32 unscaled; out (Hkv*G, D) fp32.
-constexpr int AG = 4, AD = 256, AW = 4;
+constexpr int AD = 256, AW = 4;
+template <int AG>
 __global__ void __launch_bounds__(AW * 32) dense_split_k(const float* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
                                                          const __nv_bfloat16* __restrict__ vb, const long* __restrict__ pos,
                                                          const int* __restrict__ off, float* __restrict__ pm,
@@ -290,8 +291,10 @@ void dense_attn(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, torch::Tens
                 double scale) {
   const int Hkv = token_major ? kb.size(1) : kb.size(0), NS = pm.size(0);
   const long hstride = token_major ? AD : kb.size(1) * AD, tstride = token_major ? (long)Hkv * AD : AD;
-  TORCH_CHECK(kb.size(2) == AD && q.size(0) == Hkv * AG, "dense_attn: D 256, G 4");
-  dense_split_k<<<dim3(NS, Hkv), AW * 32, 0, c10::cuda::getCurrentCUDAStream()>>>(
+  const int AG = q.size(0) / Hkv;
+  TORCH_CHECK(kb.size(2) == AD && q.size(0) == Hkv * AG && (AG == 4 || AG == 8), "dense_attn: D 256, G 4 or 8");
+  auto split = AG == 8 ? dense_split_k<8> : dense_split_k<4>;
+  split<<<dim3(NS, Hkv), AW * 32, 0, c10::cuda::getCurrentCUDAStream()>>>(
       q.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(kb.data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(vb.data_ptr()), pos.data_ptr<long>(),
       off.has_value() ? off->data_ptr<int>() : nullptr, pm.data_ptr<float>(), pl.data_ptr<float>(), pacc.data_ptr<float>(),

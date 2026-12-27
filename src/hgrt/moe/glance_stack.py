@@ -1,0 +1,364 @@
+"""The final Glance read (HgRT glance_mla's GLANCE defaults) over the GQA stack's FoveaKV 2+2 pages, for the MoE engine.
+
+Against hgrt.stack.StackCache (the older public SparsePage read: rank 2, sigma 0.5, Quest cap, max over the GQA group,
+contiguous pages) this class changes only the page selection and the page layout; FoveaKV codes, the paged pass, the
+exact window and the combine are StackCache's own:
+
+  summaries   per page and KV head: mean, rank-8 covariance (subspace iteration, Gram-Schmidt at every rank) and the
+              isotropic remainder, from the raw keys (SparsePage-work summaries.summarize(rk=8, bounds=False, gs=True)),
+              fp32 (GLANCE summary_bits 32)
+  estimate    est_g(p) = qs.mu + sigma/2 (sum_r lam_r (qs.U_r)^2 + nu (|qs|^2 - sum_r (qs.U_r)^2)), sigma = 1, no cap
+  selection   the 'sum' rule of glance_ops.cu: logZ_g = logaddexp(base_g, lse_p(est_g + ln 128)), base_g = the exact
+              logits' lse over page 0 + the raw tail; psc(p) = lse_g(est_g(p) + ln 128 - logZ_g) over the KV head's
+              query heads; page 0 + the top ceil(keep npg) - 1 (StackCache's select kernel on psc)
+  layout      clustered pages (GLANCE pages="clustered"; SparsePage-work clustered.py): retired tokens (older than the raw
+              tail; page 0 excluded) are grouped per KV head into balanced clusters of 128 in the query metric
+              E[q q^T]^(1/2) of the prefill queries (every 4th, the group's heads), segment by segment: cluster_win
+              tokens whenever that many are retired, and at the end of each prefill call the rest (the open window's
+              compressed part, any length >= 2 pages; as the HgRT port: a prompt shorter than one window is clustered too). A segment is re-encoded in cluster
+              order, so each cluster is one stored page; keys are post-RoPE, so attention does not depend on storage
+              order. Tokens are held (host, bf16) until clustered. Segments never straddle a pinned position (the
+              session's system-prompt boundary); a rollback strictly inside a segment is refused (kvstore.load raises).
+
+Options: heads "sum" (default) | "max" (the SparsePage paper's group rule); cluster_win 0 = contiguous pages;
+sbits 32 | 4 (s4 summaries); mem: memory mode (the paper's second runtime mode) -- every code plane in pinned host
+memory, the GPU holds the summaries, block means, page 0, the raw window and an LRU cache of mem_cache x the kept set
+per KV head; the kept pages that miss it are fetched zero-copy inside the decode graph (glance_ops page_cache =
+glance_cache_k, fetch_planes), then the unchanged pass kernel reads the slots (page ids remapped to slot ids)."""
+import math
+
+import torch
+
+from .. import glance_mla as gm
+from ..stack import BLK, D, G, V2, StackCache, fg
+
+RK, SIG = 8, 1.0
+LN128 = math.log(BLK)
+_INIT = {}
+
+
+def _orth_gs(A):
+    cols = []
+    for j in range(A.shape[-1]):
+        v = A[..., j]
+        if cols:
+            Q = torch.stack(cols, -1)
+            for _ in range(2):
+                v = v - (Q @ (Q.transpose(1, 2) @ v[..., None]))[..., 0]
+        cols.append(v / v.norm(dim=-1, keepdim=True).clamp_min(1e-30))
+    return torch.stack(cols, -1)
+
+
+def summarize(k, rk=RK, iters=6):
+    """k (P*128, Hkv, D) raw keys of whole pages -> mu (Hkv, P, D), U (Hkv, P, rk, D), lamres (Hkv, P, rk + 1), fp32
+    (SparsePage-work summaries.summarize(k, rk, bounds=False, gs=True), the final score's summaries)"""
+    T, Hkv, Dk = k.shape
+    P = T // BLK
+    x = k.float().view(P, BLK, Hkv, Dk).permute(2, 0, 1, 3)
+    mu = x.mean(2)
+    X = (x - mu[:, :, None]).reshape(-1, BLK, Dk)
+    key = (X.shape[0], Dk, rk, str(X.device))
+    if key not in _INIT:
+        g = torch.Generator(device=X.device).manual_seed(0)
+        _INIT[key] = _orth_gs(torch.randn(X.shape[0], Dk, rk, device=X.device, generator=g))
+    U = _INIT[key]
+    for _ in range(iters):
+        U = _orth_gs(X.transpose(1, 2) @ (X @ U) / BLK)
+    XU = X @ U
+    lam, tr = (XU * XU).sum(1) / BLK, (X * X).sum((1, 2)) / BLK
+    res = ((tr - lam.sum(-1)) / (Dk - rk)).clamp_min(0)
+    return mu, U.transpose(1, 2).reshape(Hkv, P, rk, Dk), torch.cat([lam, res[:, None]], -1).view(Hkv, P, rk + 1)
+
+
+class GlanceStack(StackCache):
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, heads="sum", cluster_win=16384, offload=False, sbits=32,
+                 mem=False, mem_cache=1.5):
+        assert V2, "the Glance stack runs on FoveaKV codec v2"
+        assert heads in ("sum", "max"), heads
+        super().__init__(Hkv, Tmax, device, rho=rho, cov=True, bound=False, sig=SIG, offload=offload)
+        npg = self.cap // BLK
+        self.heads, self.cluster_win = heads, cluster_win
+        assert sbits in (32, 4), sbits
+        self.sbits = sbits
+        if sbits == 32:                                                  # GLANCE summary_bits 32
+            self.U = torch.zeros(Hkv, npg, RK, D, device=device)
+            self.smu = torch.zeros(Hkv, npg, D, device=device)
+        else:                                                            # "s4": mu and U_1..8 as 4-bit symmetric codes
+            self.U = self.smu = None                                     # per vector, fp16 absmax scale (glance qsym)
+            self.sq = torch.zeros(Hkv, npg, RK + 1, D // 2, dtype=torch.uint8, device=device)
+            self.ss = torch.zeros(Hkv, npg, RK + 1, dtype=torch.float16, device=device)
+        self.lamres = torch.zeros(Hkv, npg, RK + 1, device=device)
+        self.kmx = self.kmn = torch.zeros(1, 1, D, dtype=torch.float16, device=device)   # no cap: never read
+        self.mem, self.mem_cache = mem, mem_cache
+        if mem:                           # memory mode: every code plane in pinned host memory (written by _encode)
+            pin = lambda t: torch.zeros(t.shape, dtype=t.dtype).pin_memory()
+            for nm in ("khi", "vhi", "klo", "vlo", "kg8", "vg8"):
+                setattr(self, nm, pin(getattr(self, nm)))
+            torch.cuda.empty_cache()
+        self.S_all = [torch.zeros(Hkv, D, D, device=device), 0]   # sum of q q^T over the prefill queries (every 4th)
+        self.reset_glance()
+        self.name = f"glance rho={rho:g} {heads} rank{RK} sigma{SIG:g} s{sbits} " + (f"clustered/{cluster_win}" if cluster_win
+                                                                             else "contiguous")
+
+    # ---------------------------------------------------------------------------------------- writes
+    def _encode(self, a, b, kx, vx, hold=True):
+        fg.GainShape._encode(self, a, b, kx, vx)                         # FoveaKV codes (positional)
+        mu, U, lr = summarize(kx)
+        p0, p1 = a // BLK, b // BLK
+        self.lamres[:, p0:p1] = lr
+        if self.sbits == 32:
+            self.smu[:, p0:p1], self.U[:, p0:p1] = mu, U
+        else:
+            vec = torch.cat([mu[:, :, None], U], 2)                      # (Hkv, P, 9, D)
+            sc = (vec.abs().amax(-1, keepdim=True) / 7).half()
+            c = (torch.round(vec / sc.float().clamp_min(1e-30)).clamp(-7, 7) + 8).to(torch.uint8)
+            self.sq[:, p0:p1] = c[..., 0::2] | (c[..., 1::2] << 4)       # channel 2j: low nibble, 2j + 1: high
+            self.ss[:, p0:p1] = sc[..., 0]
+        if hold and self.cluster_win:
+            if b > self.cl_start:                                         # tokens not yet clustered: held (host bf16)
+                s0 = max(a, self.cl_start)
+                self.held.append((s0, kx[s0 - a:].to("cpu", torch.bfloat16), vx[s0 - a:].to("cpu", torch.bfloat16)))
+            self._maybe_cluster()                                         # (not from the re-encode itself)
+        elif self.mem:
+            self._mem_invalidate()                                        # re-encoded pages: cached copies are stale
+
+    def reset_glance(self):
+        self.held = []                    # [(first position, k (n, Hkv, D) bf16 host, v)] from cl_start on
+        self.cl_start = BLK               # first position not yet clustered (page 0 is never a candidate)
+        self.segs = []                    # clustered segments [(s, e)]: stored in cluster order
+        self.pins = set()                 # segments never straddle these positions (rollback targets kept legal)
+        self.perm = {}                    # segment start -> (Hkv, e - s) storage order (diagnostics)
+        self.S_all[0].zero_()
+        self.S_all[1] = 0
+
+    def observe_q(self, q, c0):
+        """prefill queries (Hq, T, D) post-RoPE at positions c0 ..: every 4th position's q q^T summed over each KV
+        head's group (Glance's clustering metric: the group's mean of E[q q^T] over the prefill's every-4th queries)"""
+        if not self.cluster_win:
+            return
+        T = q.shape[1]
+        keep = torch.arange((-c0) % 4, T, 4, device=q.device)
+        if len(keep) == 0:
+            return
+        x = q[:, keep].float().reshape(self.Hkv, -1, D)
+        self.S_all[0] += x.transpose(1, 2) @ x
+        self.S_all[1] += x.shape[1]
+
+    def end_prefill(self):
+        """after a prefill call: the retired remainder (the open window's compressed part) is clustered too, whatever its
+        length (>= MIN_SEG = 2 pages; one page has nothing to regroup). Without this a prompt shorter than one window
+        would keep contiguous pages (gap found by the HgRT port, 2026-12-26)."""
+        if self.cluster_win:
+            self._maybe_cluster(force=True)
+
+    MIN_SEG = 2 * BLK
+
+    def _held(self, s0, e):
+        ks, vs = [], []
+        for a, k, v in self.held:
+            lo, hi = max(a, s0), min(a + len(k), e)
+            if hi > lo:
+                ks.append(k[lo - a:hi - a]); vs.append(v[lo - a:hi - a])
+        k, v = torch.cat(ks), torch.cat(vs)
+        assert len(k) == e - s0, (s0, e, len(k))
+        return k.to(self.dev).float(), v.to(self.dev).float()
+
+    def _drop_held(self, e):
+        out = []
+        for a, k, v in self.held:
+            if a + len(k) <= e:
+                continue
+            if a < e:
+                k, v, a = k[e - a:], v[e - a:], e
+            out.append((a, k, v))
+        self.held = out
+
+    def _maybe_cluster(self, force=False):
+        W = self.cluster_win
+        while True:
+            ready = min(self.raw0, self.n_comp) // BLK * BLK               # retired from the raw tail, encoded
+            avail = ready - self.cl_start
+            if avail >= W:
+                e = self.cl_start + W
+            elif force and avail >= self.MIN_SEG:
+                e = ready
+            else:
+                return
+            e = min([e] + [p for p in self.pins if self.cl_start < p < e])
+            s0 = self.cl_start
+            P = (e - s0) // BLK
+            if P >= 2:
+                kx, vx = self._held(s0, e)
+                n = self.S_all[1]
+                perm = []
+                for h in range(self.Hkv):
+                    if n > 0:
+                        ev, EV = torch.linalg.eigh((self.S_all[0][h] / n).double().cpu())
+                        QM = (EV @ torch.diag(ev.clamp_min(0).sqrt()) @ EV.T).float().to(self.dev)
+                    else:
+                        QM = torch.eye(D, device=self.dev)
+                    lab = gm.balanced_kmeans_lean(kx[:, h] @ QM, P, BLK, **gm.KMEANS)
+                    perm.append(torch.argsort(lab, stable=True))
+                perm = torch.stack(perm)                                  # (Hkv, e - s0)
+                hidx = torch.arange(self.Hkv, device=self.dev)[None]
+                self._encode(s0, e, kx[perm.t(), hidx], vx[perm.t(), hidx], hold=False)
+                self.perm[s0] = perm.cpu()
+                self.segs.append((s0, e))
+            self._drop_held(e)
+            self.cl_start = e
+
+    def rollback_ok(self, n):
+        """can the cache be cut back to n tokens? not strictly inside a clustered segment (stored permuted)"""
+        return all(not (s0 < n < e) for s0, e in self.segs)
+
+    def rolled_back(self, n):
+        """after a cut to n: segments past n are gone (their positions are re-appended positionally)"""
+        if self.mem:
+            self._mem_invalidate()
+        self.segs = [(s0, e) for s0, e in self.segs if e <= n]
+        self.perm = {s0: p for s0, p in self.perm.items() if any(s0 == a for a, _ in self.segs)}
+        if self.cl_start > n:
+            self.cl_start = max([BLK] + [e for _, e in self.segs])
+        self.held = [(a, k[:max(0, n - a)], v[:max(0, n - a)]) for a, k, v in self.held if a < n]
+
+    def pin_contiguous(self, n):
+        """segments never straddle position n (a rollback to n, e.g. the shared system prompt, stays legal)"""
+        self.pins.add(n)
+
+    # ---------------------------------------------------------------------------------------- memory mode
+    PLANES = ("khi", "klo", "vhi", "vlo", "kg8", "vg8", "kmu", "vmu")
+
+    def graph_setup(self, ns_win=4):
+        super().graph_setup(ns_win)
+        if self.mem:
+            self._mem_setup()
+
+    def _mem_setup(self):
+        """per KV head: C = mem_cache x the largest kept set slots of every plane, LRU tables (glance_cache_k)"""
+        npg_cap = self.cap // BLK
+        m_max = min(npg_cap, max(1, math.ceil(self.rho * npg_cap)))
+        C = self.C = min(npg_cap, max(m_max + 1, math.ceil(self.mem_cache * m_max)))
+        dev, H = self.dev, self.Hkv
+        self.slot = {}
+        for nm in self.PLANES:
+            t = getattr(self, nm)                                         # (Hkv, cap, ...) or means (Hkv, npg, D)
+            rows = C if nm.endswith("mu") else C * BLK
+            self.slot[nm] = torch.zeros((H, rows) + tuple(t.shape[2:]), dtype=t.dtype, device=dev)
+        i32 = lambda *s_, v=0: torch.full(s_, v, dtype=torch.int32, device=dev)
+        self.page_slot, self.slot_page, self.slot_stamp = i32(H, npg_cap, v=-1), i32(H, C, v=-1), i32(H, C, v=-1)
+        self.pused, self.stepc = i32(H, npg_cap), i32(H, 1)
+        self.lru_key = torch.zeros(H, C, device=dev)
+        self.miss, self.nmiss = i32(H, 2 * npg_cap), i32(H, 1)
+        self.pcie = torch.zeros(4, dtype=torch.int64, device=dev)        # [0]: fetched page bytes (all heads)
+        self.np_dev = i32(1)
+        self.slot_sel = i32(H, m_max)
+        self.rb = []
+        for nm in self.PLANES:
+            t = self.slot[nm]
+            per = t[0].numel() // (C if nm.endswith("mu") else C) * t.element_size()   # bytes per page (one head)
+            self.rb.append(per)
+        self.rec_bytes = sum(self.rb)
+        gs = self._gs_args(1, 1, self.k16, self.v16)
+        gs.update({nm: self.slot[nm] for nm in self.PLANES})
+        self.gs_mem = gs
+
+    def _mem_invalidate(self):
+        if getattr(self, "page_slot", None) is not None:
+            self.page_slot.fill_(-1); self.slot_page.fill_(-1); self.slot_stamp.fill_(-1); self.pused.zero_()
+
+    def _mem_fetch(self, n_dev):
+        """selected pages (self._sel[:, :npsel]) -> resident slots (misses fetched zero-copy), slot ids in slot_sel"""
+        ex = gm.gext()
+        npg_cap = self.cap // BLK
+        torch.floor_divide(n_dev, BLK, out=self.np_dev) if n_dev.dtype == torch.int32 else \
+            self.np_dev.copy_(n_dev // BLK)
+        for h in range(self.Hkv):
+            ex.page_cache(self._sel[h], self.np_dev, npg_cap, self.page_slot[h], self.slot_page[h], self.slot_stamp[h],
+                          self.pused[h], self.stepc[h], self.lru_key[h], self.miss[h], self.nmiss[h], self.rec_bytes,
+                          self.pcie)
+            ex.fetch_planes([getattr(self, nm)[h] for nm in self.PLANES], [self.slot[nm][h] for nm in self.PLANES],
+                            self.rb, self.miss[h], self.nmiss[h], 64)
+        m = self.slot_sel.shape[1]
+        self.slot_sel.copy_(self.page_slot.gather(1, self._sel[:, :m].long()).clamp_min(0).int())
+
+    def mem_stats(self):
+        """fetched bytes so far (all heads): the PCIe page traffic"""
+        return int(self.pcie[0]) if self.mem and hasattr(self, "pcie") else 0
+
+    # ---------------------------------------------------------------------------------------- scores
+    def _psc(self, q, npg_live, base_fn):
+        """q (Hq, D) post-RoPE unscaled -> page scores (Hkv, npg_cap) into self._scores (-inf past npg and at page 0)"""
+        npg_cap = self._scores.shape[1]
+        qs = (q.float() * self.scale).view(self.Hkv, G, D)
+        mu_, U_ = self._summ()
+        y = torch.einsum("hgd,hprd->hgpr", qs, U_)
+        y2 = y * y
+        lam, nu = self.lamres[..., :RK], self.lamres[..., RK]
+        qn2 = (qs * qs).sum(-1)
+        est = torch.einsum("hgd,hpd->hgp", qs, mu_) + SIG / 2 * (
+            (lam[:, None] * y2).sum(-1) + nu[:, None] * (qn2[..., None] - y2.sum(-1)))
+        valid = torch.arange(npg_cap, device=self.dev)[None, None] < npg_live
+        valid = valid & (torch.arange(npg_cap, device=self.dev) > 0)[None, None]
+        est = torch.where(valid, est, torch.full_like(est, -math.inf))
+        if self.heads == "max":
+            sc = est.amax(1)
+        else:
+            e = est + LN128
+            logZ = torch.logaddexp(base_fn(qs), torch.logsumexp(e, -1))       # (Hkv, G)
+            sc = torch.logsumexp(e - logZ[..., None], 1)
+        self._scores.copy_(torch.where(valid[:, 0], sc, torch.full_like(sc, -math.inf)))
+        return self._scores
+
+    def _summ(self):
+        """(mu, U) as read by the score: fp32, or the s4 codes dequantised"""
+        if self.sbits == 32:
+            return self.smu, self.U
+        c = torch.stack([self.sq & 15, self.sq >> 4], -1).flatten(-2).float() - 8      # (Hkv, P, 9, D)
+        vec = c * self.ss.float()[..., None]
+        return vec[:, :, 0], vec[:, :, 1:]
+
+    def _base_eager(self, qs):
+        kt, _ = self._tail_v2()                                          # page 0 + raw tail (n - raw0 tokens)
+        return torch.logsumexp(torch.einsum("hgd,thd->hgt", qs, kt.float()), -1)
+
+    def page_scores(self, q):
+        return self._psc(q, self._npg(), self._base_eager)[:, :self._npg()].clone()
+
+    def _score(self, re, qr, qs, npg):                                   # StackCache.attend_kernel's scoring
+        self._psc(qs.view(self.Hkv * G, D) / self.scale, npg, self._base_eager)
+
+    def graph_attend(self, q, k, v, pos):
+        idx = pos - self.ncomp_dev.long()
+        self.kraw.index_copy_(0, idx, k.to(torch.bfloat16))
+        self.vraw.index_copy_(0, idx, v.to(torch.bfloat16))
+        from sparsepage.ext import ext as sparsepage_ext
+        re = sparsepage_ext(D)
+        npg_cap = self.cap // BLK
+        qs_ = (q.float() * self.scale).view(self.Hkv, G, D)
+        qr = (qs_ @ self.Rt).contiguous()
+        nraw = pos + 1 - self.ncomp_dev.long()                           # raw tail length (device)
+
+        def base(qs):
+            R = self.kraw.shape[0]
+            lw = torch.einsum("hgd,thd->hgt", qs, self.kraw.float())
+            lw = lw.masked_fill((torch.arange(R, device=self.dev) >= nraw)[None, None], -math.inf)
+            l0 = torch.einsum("hgd,thd->hgt", qs, self.kfirst.float())
+            return torch.logsumexp(torch.cat([l0, lw], -1), -1)
+
+        self._psc(q, self.npg_dev, base)
+        re.select(self._scores, npg_cap, self.m_max, self._sel, self.npg_dev, float(self.rho), self.ntok_dev)
+        if self.mem:
+            self._mem_fetch(self.ntok_dev)
+            fg.run_pass(1, qr, self.Hkv, self.C * BLK, 0, self.m_max * BLK, None, self.tpb_g, 0, self.p1_g,
+                        pages=self.slot_sel, n_dev=self.ntok_dev, **self.gs_mem)
+        else:
+            fg.run_pass(1, qr, self.Hkv, self.cap, 0, self.m_max * BLK, None, self.tpb_g, 0, self.p1_g, pages=self._sel,
+                        n_dev=self.ntok_dev, **self.gs_g)
+        from ..kernels import ops
+        ns = self.ns_win
+        qf = q.float().contiguous()                                      # (Hq, D) fp32: dense_attn's q (MoE q is bf16)
+        ops().dense_attn(qf, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True, self.scale)
+        ops().dense_attn(qf, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
+                         self.scale)
+        re.combine(*self.p1_g, self.nb1_g, *self.p2_g, 2 * ns, self.R, self.out_g)
+        return self.out_g

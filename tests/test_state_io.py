@@ -11,7 +11,7 @@ import torch
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 ckpt = pytest.mark.skipif(not os.environ.get("HGRT_MERCURIUS05"), reason="set HGRT_MERCURIUS05 to a mercurius-packed-v1 dir")
-READS = {"fovea": {}, "glance-compute": {"glance": {"mode": "compute", "summary_bits": 4}},
+READS = {"fovea": {"glance": False}, "glance-compute": {"glance": {"mode": "compute", "summary_bits": 4}},
          "glance-memory": {"glance": {"mode": "memory", "summary_bits": 4}}}
 
 
@@ -107,4 +107,37 @@ def test_load_refuses_mismatch(tmp_path):
     with pytest.raises(ValueError, match="format"):
         e.load_state(str(tmp_path / "s"))
     del e
+    _free()
+
+
+@cuda
+@ckpt
+def test_save_load_mtp_fovea(tmp_path):
+    """the MTP head's FoveaKV cache (mtp_kv "foveakv", the server's) is saved: after a load, speculative decoding (k=3)
+    gives the same tokens and the same draft acceptance as without the round trip."""
+    from hgrt.mercurius_packed import PackedMercuriusEngine
+    from hgrt.serve.session import Session
+    G = dict(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence_penalty=0.0)
+
+    def eng():
+        e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, kv="foveakv", mtp=True,
+                                  fovea_prefill="dense4", mtp_kv="foveakv", glance=False)
+        e.capture(ks=(0, 1, 2, 3))
+        return e
+    e = eng()
+    s = Session(e, branch_mb=0)
+    p = _prompt(2600)
+    lg = s.feed(p).clone()
+    e.save_state(str(tmp_path / "m"))
+    hn = e.hn[:1].clone()
+    ta, _, sta = s.decode(lg.clone(), G, 40, set(), k=3)
+    del s, e
+    _free()
+    e = eng()
+    s = Session(e, branch_mb=0)
+    e.load_state(str(tmp_path / "m"))
+    s.tokens, s.f_enc, s.last_hn = list(p), e.f_enc, hn
+    tb, _, stb = s.decode(lg.clone(), G, 40, set(), k=3)
+    assert ta == tb and sta == stb, (sta, stb)
+    del s, e
     _free()

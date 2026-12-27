@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.join(os.path.dirname(os.path.abspath(__f
 from hgrt.mercurius_engine import (CONV, DEV, DKH, FF, HD, HID, NG, NH, NK, NV, RD, VALD, MercuriusEngine, pad16)
 from hgrt.mercurius_kernels import ext
 
-OUT = os.environ.get("HGRT_MERCURIUS_DIR", "/mnt/ext/hgrt-kernels/mercurius")
+OUT = os.environ.get("HGRT_MERCURIUS_DIR", os.path.expanduser("~/.cache/hgrt/mercurius"))
 torch.manual_seed(0)
 torch.set_grad_enabled(False)
 FAILS = []

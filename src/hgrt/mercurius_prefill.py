@@ -60,7 +60,7 @@ class Prefill:
         # expanded MLA form for prefill (448-wide keys instead of 720): the per-head query maps Q_EXP_h and the key
         # up-projection on the rotated latent, from the same converter as the GGUF (fold_attention), fp16
         import os
-        ex = torch.load(os.environ.get("MERC_PREFILL_EXTRA", os.path.join(os.environ.get("HGRT_MERCURIUS_DIR", "/mnt/ext/hgrt-kernels/mercurius"), "prefill_extra.pt")))
+        ex = torch.load(os.environ.get("MERC_PREFILL_EXTRA", os.path.join(os.environ.get("HGRT_MERCURIUS_DIR", os.path.expanduser("~/.cache/hgrt/mercurius")), "prefill_extra.pt")))
         self.qexp = {i: v["q_exp"].to(DEV, torch.bfloat16).transpose(1, 2).contiguous() for i, v in ex.items()}  # (H,256,448)
         self.kup = {i: v["k_up"].to(DEV, torch.bfloat16) for i, v in ex.items()}                                 # (960, r)
 

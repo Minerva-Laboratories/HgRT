@@ -44,6 +44,11 @@ MLA_KEYS = {"kr": "tok", "c": "tok", "ir": "tok", "xh": "tok", "x_ring_r": None,
             "g_miss": None, "g_nmiss": None, "g_pcie": None}
 ENGINE_KEYS = ("pos", "pick", "logits", "hn", "posM", "toks")
 MTP_KEYS = {"K": "tok", "Vc": "tok", "pos": None}
+# the MTP head's FoveaKV cache (mtp_kv "foveakv"): codes / gains by token and block means by block along dim 1, the raw
+# tail whole; its lengths n / n_comp in the flags
+MTP_FKV_KEYS = {"khi": "tok1", "vhi": "tok1", "klo": "tok1", "vlo": "tok1", "kg16": "tok1", "vg16": "tok1",
+                "kg8": "tok1", "vg8": "tok1", "kmu": "blk1", "vmu": "blk1", "kraw": None, "vraw": None,
+                "kfirst": None, "vfirst": None}              # codec v2: the exact first block
 
 
 def _ckpt_hash(path):
@@ -77,7 +82,14 @@ def _entries(e):
                 out += [(f"l{i}.{k}.lo", cod.lo, None), (f"l{i}.{k}.span", cod.span, None)]
     out += [(f"e.{k}", getattr(e, k), None) for k in ENGINE_KEYS]
     if e.mtp is not None:
-        out += [(f"mtp.{k}", e.mtp[k], t) for k, t in MTP_KEYS.items()]
+        c = e.mtp.get("fkv")
+        if c is None:
+            out += [(f"mtp.{k}", e.mtp[k], t) for k, t in MTP_KEYS.items()]
+        else:
+            for k, t in MTP_FKV_KEYS.items():
+                v = getattr(c, k, None)
+                if isinstance(v, torch.Tensor) and v.numel() and (t is None or (v.dim() > 1 and v.shape[1] >= c.cap // 128)):
+                    out.append((f"mtp.fkv.{k}", v, t))
     return out
 
 
@@ -89,8 +101,10 @@ def _trimmed(t, trim, n, Tmax):
         return t[:min(t.shape[0], nt)]
     if trim == "blk" and t.shape[0] >= -(-Tmax // 128):
         return t[:min(t.shape[0], nb)]
-    if trim == "page1" and t.dim() > 1 and t.shape[1] >= -(-Tmax // 128):
+    if trim in ("page1", "blk1") and t.dim() > 1 and t.shape[1] >= -(-Tmax // 128):
         return t[:, :min(t.shape[1], nb)]
+    if trim == "tok1" and t.dim() > 1 and t.shape[1] >= Tmax:
+        return t[:, :min(t.shape[1], nt)]
     return t
 
 
@@ -98,6 +112,9 @@ def _flags(e):
     f = {k: getattr(e, k) for k in ("fovea_on", "f_enc", "f_pfmode", "Pcap", "x_hidden_used") if hasattr(e, k)}
     f["g_clu"] = {str(i): bool(d["g_clu"]) for i, d in enumerate(e.layers) if "g_clu" in d}
     f["x_read_B"] = getattr(e, "x_read_B", 0)
+    c = e.mtp.get("fkv") if getattr(e, "mtp", None) is not None else None
+    if c is not None:
+        f["mtp_fkv_n"] = [int(c.n), int(c.n_comp), int(getattr(c, "raw0", c.n_comp))]
     return f
 
 
@@ -185,7 +202,7 @@ def load_state(e, path):
             shape = tuple(h["shape"])
             dst = t
             if trim is not None or shape != tuple(t.shape):
-                if trim == "page1":
+                if trim in ("page1", "tok1", "blk1"):
                     dst = t[:, :shape[1]]
                 else:
                     dst = t[:shape[0]]
@@ -196,6 +213,12 @@ def load_state(e, path):
             nb = a1 - a0
             if not dst.is_cuda and dst.is_contiguous():
                 f.readinto(memoryview(_bytes_view(dst).numpy()))
+                continue
+            if not dst.is_cuda and not dst.is_contiguous():   # host dim-1 slice (pinned planes): row by row
+                for j in range(dst.shape[0]):
+                    rb = dst[j]
+                    f.readinto(memoryview(stage[:rb.numel() * rb.element_size()].numpy()))
+                    rb.copy_(stage[:rb.numel() * rb.element_size()].view(rb.dtype).view(rb.shape))
                 continue
             if not dst.is_contiguous():                   # page1 slice: row by row
                 for j in range(dst.shape[0]):
@@ -216,6 +239,11 @@ def load_state(e, path):
             setattr(e, k, fl[k])
     for i, v in fl.get("g_clu", {}).items():
         e.layers[int(i)]["g_clu"] = v
+    if "mtp_fkv_n" in fl:
+        f = e.mtp["fkv"]
+        f.n, f.n_comp = fl["mtp_fkv_n"][:2]
+        if hasattr(f, "raw0"):
+            f.raw0 = fl["mtp_fkv_n"][2]
     e.graphs = {}                                         # recaptured on the next decode step
     torch.cuda.synchronize()
     return {"bytes": man["bytes"], "tokens": n, "seconds": round(time.time() - t0, 3)}

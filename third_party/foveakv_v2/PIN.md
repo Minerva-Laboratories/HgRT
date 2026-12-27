@@ -1,0 +1,12 @@
+# FoveaKV codec v2 (pinned copy)
+
+A pinned copy of the FoveaKV GPU cache (codec v2): `gpu/foveakv_gpu.py`, `gpu/kernels.cu`, `gpu/__init__.py`,
+`foveakv/{__init__,quant,rotate}.py`, copied from the FoveaKV sources (2026-12-22). One local change: the kernel extension is loaded through
+`hgrt.ext_load` when available (a current prebuilt .so is imported without the JIT lock).
+
+Selected with `HGRT_FOVEAKV_CODEC=v2` (the default); `v1` = the `third_party/foveakv` submodule.
+What differs from v1: GQA group 4..8 (`FOVEAKV_GQA_GROUP`, kernels padded to 8 virtual heads), fixed 10-bit log gain grid
+(int16 codes, one shared table), exact regions = first 128 + last 128 tokens, and the read is the reference formulation
+(keys-only pass A, selection, fine pass marking -inf, values pass B from the stored logits; no subtract-and-add).
+
+License: Apache-2.0, the same as FoveaKV (`LICENSE` and `NOTICE` beside this file).

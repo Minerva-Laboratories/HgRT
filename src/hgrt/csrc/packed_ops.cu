@@ -955,6 +955,151 @@ __global__ void fovea_select_k(const float* __restrict__ lp, const long* __restr
   if (threadIdx.x == 0) thr[M + m] = __int_as_float(cut);
 }
 
+// ---- fovea_select_k over many blocks (v2 launcher): the same radix select (integer histogram counts: the identical k-th
+// largest key) and the same tie cut (the need-th tie in ascending position), split over SELB blocks per row.
+// Scratch (unsigned, per row): [0, 256) histogram, 256 prefix, 257 mask, 258 k, 259 kk, [260, 260 + SELB) ties per
+// block, [260 + SELB, 260 + 2 SELB) tokens above per block.
+constexpr int SELB = 40, SELW = 260 + 2 * SELB;
+__device__ __forceinline__ void fv_sel_range(const long* npos, int m, int sinks, int window, int rule, double hot_frac,
+                                             int& lo_s, int& hi_s, long& kk) {
+  const int t = (int)npos[m];
+  lo_s = sinks; hi_s = fv_exact_from(t, window, rule) - 1;
+  const int ncomp = max(0, hi_s - lo_s + 1);
+  kk = min((long)ceil(hot_frac * ((double)t + 1.0)), (long)ncomp);
+}
+
+__global__ void fovea_sel_init_k(const long* __restrict__ npos, int sinks, int window, int rule, double hot_frac,
+                                 unsigned* __restrict__ w) {
+  const int m = blockIdx.x;
+  unsigned* W = w + m * SELW;
+  int lo_s, hi_s; long kk;
+  fv_sel_range(npos, m, sinks, window, rule, hot_frac, lo_s, hi_s, kk);
+  for (int i = threadIdx.x; i < SELW; i += blockDim.x) W[i] = 0u;
+  if (threadIdx.x == 0) { W[258] = (unsigned)max(kk, 0L); W[259] = (unsigned)max(kk, 0L); }
+}
+
+__global__ void fovea_sel_hist_k(const float* __restrict__ lp, const long* __restrict__ npos, int Tmax, int sinks, int window,
+                                 int rule, double hot_frac, int sh, unsigned* __restrict__ w) {
+  const int m = blockIdx.y;
+  unsigned* W = w + m * SELW;
+  int lo_s, hi_s; long kk;
+  fv_sel_range(npos, m, sinks, window, rule, hot_frac, lo_s, hi_s, kk);
+  if (kk <= 0) return;
+  __shared__ unsigned hist[256];
+  for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
+  __syncthreads();
+  const unsigned prefix = W[256], mask = W[257];
+  lp += (size_t)m * Tmax;
+  for (int s = lo_s + blockIdx.x * blockDim.x + threadIdx.x; s <= hi_s; s += gridDim.x * blockDim.x) {
+    const unsigned key = fkey(lp[s]);
+    if ((key & mask) == prefix) atomicAdd(&hist[(key >> sh) & 255u], 1u);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < 256; i += blockDim.x)
+    if (hist[i]) atomicAdd(&W[i], hist[i]);
+}
+
+__global__ void fovea_sel_pick_k(int sh, unsigned* __restrict__ w) {   // one warp per row: as fovea_select_k's step
+  const int m = blockIdx.x, l = threadIdx.x;
+  unsigned* W = w + m * SELW;
+  const unsigned k = W[258];
+  if (W[259] == 0u) return;
+  unsigned c[8], sum = 0u;
+#pragma unroll
+  for (int j = 0; j < 8; j++) { c[j] = W[255 - 8 * l - j]; sum += c[j]; }
+  unsigned inc = sum;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) { const unsigned v = __shfl_up_sync(0xffffffff, inc, o); if (l >= o) inc += v; }
+  const unsigned hit = __ballot_sync(0xffffffff, inc >= k);
+  unsigned sb = 0u, sk = 0u;
+  if (l == __ffs(hit) - 1) {
+    unsigned above = inc - sum;
+    int j = 0;
+    while (above + c[j] < k) { above += c[j]; j++; }
+    sb = 255u - 8u * l - j; sk = k - above;
+  }
+  __syncwarp();
+#pragma unroll
+  for (int j = 0; j < 8; j++) W[8 * l + j] = 0u;                    // histogram cleared for the next pass
+  if (l == __ffs(hit) - 1) { W[256] |= sb << sh; W[257] |= 255u << sh; W[258] = sk; }
+}
+
+// per block (a contiguous slice of comp): tokens above the threshold and ties
+__global__ void fovea_sel_count_k(const float* __restrict__ lp, const long* __restrict__ npos, int Tmax, int sinks, int window,
+                                  int rule, double hot_frac, unsigned* __restrict__ w) {
+  const int m = blockIdx.y, b = blockIdx.x;
+  unsigned* W = w + m * SELW;
+  if (W[259] == 0u) return;
+  int lo_s, hi_s; long kk;
+  fv_sel_range(npos, m, sinks, window, rule, hot_frac, lo_s, hi_s, kk);
+  const float th = kfloat(W[256]);
+  const int n = hi_s - lo_s + 1, per = (n + SELB - 1) / SELB, a = lo_s + b * per, e = min(hi_s + 1, a + per);
+  lp += (size_t)m * Tmax;
+  unsigned gt = 0u, tie = 0u;
+  for (int s = a + threadIdx.x; s < e; s += blockDim.x) { const float v = lp[s]; gt += v > th; tie += v == th; }
+  gt = __reduce_add_sync(0xffffffff, gt); tie = __reduce_add_sync(0xffffffff, tie);
+  __shared__ unsigned g2[32], t2[32];
+  if ((threadIdx.x & 31) == 0) { g2[threadIdx.x >> 5] = gt; t2[threadIdx.x >> 5] = tie; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned G = 0u, Tt = 0u;
+    for (int i = 0; i < (int)blockDim.x / 32; i++) { G += g2[i]; Tt += t2[i]; }
+    W[260 + b] = Tt; W[260 + SELB + b] = G;
+  }
+}
+
+// threshold and tie cut -> thr (as fovea_select_k writes them)
+__global__ void fovea_sel_final_k(const float* __restrict__ lp, const long* __restrict__ npos, int Tmax, int sinks, int window,
+                                  int rule, double hot_frac, int exact, const unsigned* __restrict__ w, float* __restrict__ thr) {
+  const int m = blockIdx.x, M = gridDim.x;
+  const unsigned* W = w + m * SELW;
+  if (W[259] == 0u) { if (threadIdx.x == 0) { thr[m] = INFINITY; thr[M + m] = __int_as_float(INT_MAX); } return; }
+  const float th = kfloat(W[256]);
+  if (threadIdx.x == 0) thr[m] = th;
+  if (!exact) { if (threadIdx.x == 0) thr[M + m] = __int_as_float(INT_MAX); return; }
+  int lo_s, hi_s; long kk;
+  fv_sel_range(npos, m, sinks, window, rule, hot_frac, lo_s, hi_s, kk);
+  unsigned cgt = 0u;
+  for (int b = 0; b < SELB; b++) cgt += W[260 + SELB + b];
+  const unsigned need = (unsigned)kk - cgt;                 // >= 1
+  unsigned base = 0u; int b = 0;
+  while (b < SELB - 1 && base + W[260 + b] < need) { base += W[260 + b]; b++; }
+  const int n = hi_s - lo_s + 1, per = (n + SELB - 1) / SELB, a = lo_s + b * per, e = min(hi_s + 1, a + per);
+  __shared__ unsigned wsum[32], sbase;
+  __shared__ int cut;
+  if (threadIdx.x == 0) { sbase = base; cut = hi_s; }
+  __syncthreads();
+  lp += (size_t)m * Tmax;
+  const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  for (int c0 = a; c0 < e; c0 += blockDim.x) {
+    const int s = c0 + threadIdx.x;
+    const bool tie = s < e && lp[s] == th;
+    const unsigned bb = __ballot_sync(0xffffffff, tie);
+    if (lane == 0) wsum[wi] = __popc(bb);
+    __syncthreads();
+    unsigned off = 0u, tot = 0u;
+    for (int j = 0; j < nw; j++) { off += j < wi ? wsum[j] : 0u; tot += wsum[j]; }
+    const unsigned rank = sbase + off + __popc(bb & ((1u << lane) - 1u)) + 1u;
+    if (tie && rank == need) cut = s;
+    __syncthreads();
+    if (threadIdx.x == 0) sbase += tot;
+    __syncthreads();
+    if (sbase >= need) break;
+  }
+  if (threadIdx.x == 0) thr[M + m] = __int_as_float(cut);
+}
+
+static void fovea_select_mb(const float* lp, const long* npos, int M, int Tmax, int sinks, int window, int rule, double hot_frac,
+                            int exact, unsigned* w, float* thr, cudaStream_t st) {
+  fovea_sel_init_k<<<M, 128, 0, st>>>(npos, sinks, window, rule, hot_frac, w);
+  for (int sh = 24; sh >= 0; sh -= 8) {
+    fovea_sel_hist_k<<<dim3(SELB, M), 512, 0, st>>>(lp, npos, Tmax, sinks, window, rule, hot_frac, sh, w);
+    fovea_sel_pick_k<<<M, 32, 0, st>>>(sh, w);
+  }
+  if (exact) fovea_sel_count_k<<<dim3(SELB, M), 512, 0, st>>>(lp, npos, Tmax, sinks, window, rule, hot_frac, w);
+  fovea_sel_final_k<<<M, 1024, 0, st>>>(lp, npos, Tmax, sinks, window, rule, hot_frac, exact, w, thr);
+}
+
 // ---- unrounded Q4_0 / Q8_0 GEMV (llama.cpp / GGUF numerics: w = (q - 8) d exactly, d fp16): the scale factors out of
 // each group, y += d (sum q x - 8 sum x), so a weight costs one FMA per row. Same structure and bit identity across M.
 __device__ __forceinline__ float nibf(uint32_t w, int i) {          // nibble -> float, exact, no I2F
@@ -1291,6 +1436,13 @@ struct FoveaCodes {
   // for hot tokens only) the refinement 2-bit plane, each pair-packed: 32-bit word k of a plane covers nibble words 2k
   // (bits 4i..4i+1 of nibble i) and 2k+1 (bits 4i+2..4i+3); fv_join rebuilds the 4-bit nibble word.
   const uint8_t* ccr; const uint8_t* crr; int off;
+  // stage (optional): VRAM staging buffers; the hot tokens' refinement rows are gathered there (fovea_stage_k) after the
+  // selection, and pass 2 reads them from VRAM (same bytes, same layout: bit-identical by construction).
+  uint8_t* stc; uint8_t* str; int lcb, lrb;                                     // lcb / lrb: refinement bytes per token
+  // cache (optional, with stage): per layer, a bounded VRAM store of hot refinement rows kept across calls (S slots;
+  // smap[token] = slot or -1, own[slot] = token or -1, a free-slot stack fre / top). Rows not hot any more are evicted,
+  // new hot rows come from host (and enter the store while slots last), the rest from the store: same bytes.
+  int* smap; int* own; int* fre; int* top; uint8_t* rc; uint8_t* rr; int S;
   float sfk, sfv, sck, scv, srf, src_;                                           // shrinkage: fine / coarse, key / value, rope
 };
 __device__ __forceinline__ uint32_t fv_join_c(uint32_t c, int odd) { return odd ? (c & 0xCCCCCCCCu) : ((c & 0x33333333u) << 2); }
@@ -1636,6 +1788,104 @@ __global__ void fovea_codes_merge_k(const float* __restrict__ pm, const float* _
   }
 }
 
+// ---- FoveaKV hot refinement staging: after fovea_select_k, copy the refinement rows (ccr: lcb bytes, crr: lrb bytes per
+// token, pinned host) of every token that is hot in any row into the VRAM staging buffers at the same row offsets. One warp
+// per 32 tokens: the hot test is the passes' (lp > th or (lp == th and position <= tie cut), per row), then whole rows are
+// copied with coalesced 4-byte reads in ascending token order. The passes never read refinement rows of exact tokens (tier
+// 0), so staging a superset is harmless; every row a pass reads as hot is staged (the same test on the same lp / thr).
+// With the cache (F.S > 0): rows already in the store are copied from VRAM; misses from host, and into a free slot.
+__device__ __forceinline__ bool fv_hot_any(const float* __restrict__ lp, const float* __restrict__ thr, const long* __restrict__ npos,
+                                           int M, int Tmax, long t) {
+  bool hot = false;
+  for (int m = 0; m < M; m++) {
+    if (t > npos[m]) continue;
+    const float l = lp[(size_t)m * Tmax + t], th = thr[m];
+    hot |= l > th || (l == th && t <= __float_as_int(thr[M + m]));
+  }
+  return hot;
+}
+
+__global__ void fovea_evict_k(const float* __restrict__ lp, const float* __restrict__ thr, const long* __restrict__ npos, int M,
+                              int Tmax, int* __restrict__ smap, int* __restrict__ own, int* __restrict__ fre, int* __restrict__ top, int S) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= S) return;
+  const int t = own[i];
+  if (t < 0 || fv_hot_any(lp, thr, npos, M, Tmax, t)) return;
+  smap[t] = -1; own[i] = -1;
+  fre[atomicAdd(top, 1)] = i;
+}
+
+// tokens at or after t0 leave the store (their rows are rewritten: rollback, reset, prefill)
+__global__ void fovea_inval_k(long t0, int* __restrict__ smap, int* __restrict__ own, int* __restrict__ fre, int* __restrict__ top, int S) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= S) return;
+  const int t = own[i];
+  if (t < 0 || t < t0) return;
+  smap[t] = -1; own[i] = -1;
+  fre[atomicAdd(top, 1)] = i;
+}
+
+__global__ void fovea_stage_k(const float* __restrict__ lp, const float* __restrict__ thr, const long* __restrict__ npos, int M,
+                              int Tmax, const uint32_t* __restrict__ ccr, const uint32_t* __restrict__ crr, uint32_t* __restrict__ stc,
+                              uint32_t* __restrict__ str, int lcw, int lrw, int* __restrict__ smap, int* __restrict__ own,
+                              const int* __restrict__ fre, int* __restrict__ top, uint32_t* __restrict__ rc, uint32_t* __restrict__ rr) {
+  long T = 0;
+  for (int m = 0; m < M; m++) T = max(T, npos[m] + 1);
+  const int lane = threadIdx.x & 31;
+  const long t = ((long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 32 + lane;
+  const bool hot = t < T && fv_hot_any(lp, thr, npos, M, Tmax, t);
+  unsigned b = __ballot_sync(0xffffffffu, hot);
+  const long tw = t - lane;
+  while (b) {
+    const int k = __ffs(b) - 1; b &= b - 1;
+    const size_t s = (size_t)(tw + k);
+    int sl = -1, nw = 0;
+    if (smap != nullptr && lane == 0) {
+      sl = smap[s];
+      if (sl < 0) {                               // a miss: take a free slot if any
+        const int o = atomicSub(top, 1);
+        if (o > 0) { sl = fre[o - 1]; nw = 1; } else { atomicAdd(top, 1); }
+      }
+    }
+    sl = __shfl_sync(0xffffffffu, sl, 0); nw = __shfl_sync(0xffffffffu, nw, 0);
+    const bool hit = sl >= 0 && !nw;
+    const uint32_t* sc_ = hit ? rc + (size_t)sl * lcw : ccr + s * lcw;
+    const uint32_t* sr_ = hit ? rr + (size_t)sl * lrw : crr + s * lrw;
+    for (int w = lane; w < lcw; w += 32) {
+      const uint32_t v = hit ? sc_[w] : __ldg(sc_ + w);
+      stc[s * lcw + w] = v;
+      if (nw) rc[(size_t)sl * lcw + w] = v;
+    }
+    if (lane < lrw) {
+      const uint32_t v = hit ? sr_[lane] : __ldg(sr_ + lane);
+      str[s * lrw + lane] = v;
+      if (nw) rr[(size_t)sl * lrw + lane] = v;
+    }
+    if (nw && lane == 0) { smap[s] = sl; own[sl] = (int)s; }
+  }
+}
+
+static void fovea_stage(FoveaCodes& F, int M, torch::Tensor& npos, torch::Tensor& lp, torch::Tensor& thr, int Tmax, cudaStream_t st) {
+  if (!F.off || F.stc == nullptr) return;
+  if (F.S > 0)
+    fovea_evict_k<<<(F.S + 255) / 256, 256, 0, st>>>(lp.data_ptr<float>(), thr.data_ptr<float>(), npos.data_ptr<long>(), M, Tmax,
+                                                     F.smap, F.own, F.fre, F.top, F.S);
+  const int warps = 8, blocks = (Tmax + 32 * warps - 1) / (32 * warps);
+  fovea_stage_k<<<blocks, 32 * warps, 0, st>>>(lp.data_ptr<float>(), thr.data_ptr<float>(), npos.data_ptr<long>(), M, Tmax,
+      reinterpret_cast<const uint32_t*>(F.ccr), reinterpret_cast<const uint32_t*>(F.crr), reinterpret_cast<uint32_t*>(F.stc),
+      reinterpret_cast<uint32_t*>(F.str), F.lcb / 4, F.lrb / 4, F.S > 0 ? F.smap : nullptr, F.own, F.fre, F.top,
+      reinterpret_cast<uint32_t*>(F.rc), reinterpret_cast<uint32_t*>(F.rr));
+  F.ccr = F.stc; F.crr = F.str;                  // pass 2 reads the staged rows
+}
+
+// cache tensors: [smap (Tmax int32), own (S int32), fre (S int32), top (1 int32), rows_c (S * lcb u8), rows_r (S * lrb u8)]
+void fovea_cache_inval(std::vector<torch::Tensor> c, int64_t t0) {
+  TORCH_CHECK(c.size() == 6, "fovea_cache_inval: cache tensors");
+  const int S = c[1].numel();
+  fovea_inval_k<<<(S + 255) / 256, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(t0, c[0].data_ptr<int>(), c[1].data_ptr<int>(),
+      c[2].data_ptr<int>(), c[3].data_ptr<int>(), S);
+}
+
 template <int AR>
 static void fovea_codes_launch(torch::Tensor& qr, torch::Tensor& ql, torch::Tensor& qrr, torch::Tensor& qlr, torch::Tensor& npos,
                                int M, int ns, double scale, FoveaCodes& F, double hot_frac, torch::Tensor& R, torch::Tensor& sc,
@@ -1657,11 +1907,631 @@ static void fovea_codes_launch(torch::Tensor& qr, torch::Tensor& ql, torch::Tens
                                           F.sinks, F.window, F.rule, lp.data_ptr<float>());
   fovea_select_k<<<M, 1024, 0, st>>>(lp.data_ptr<float>(), npos.data_ptr<long>(), Tmax, F.sinks, F.window, F.rule, hot_frac,
                                      F.exactk, thr.data_ptr<float>());
+  fovea_stage(F, M, npos, lp, thr, Tmax, st);
   fovea_codes_k<AR, 2, CH><<<dim3(ns, M), 16 * 32, RED, st>>>(qr.data_ptr<float>(), ql.data_ptr<float>(), qrr.data_ptr<float>(),
       qlr.data_ptr<float>(), npos.data_ptr<long>(), (float)scale, F, lp.data_ptr<float>(), thr.data_ptr<float>(), sc.data_ptr<float>(), Tmax,
       ns, pm.data_ptr<float>(), pl.data_ptr<float>(), pax.data_ptr<float>(), par.data_ptr<float>());
   fovea_codes_merge_k<AR><<<dim3(AH, M), 256, 0, st>>>(pm.data_ptr<float>(), pl.data_ptr<float>(), pax.data_ptr<float>(),
       par.data_ptr<float>(), npos.data_ptr<long>(), CH, ns, R.data_ptr<float>(), out.data_ptr<float>());
+}
+
+// ---- fovea_codes_k, version 2 (the default with the refinement planes offloaded, fovea_codes_version): the same
+// arithmetic per row, head and token as fovea_codes_k -- the same decode, the same tensor-core products with the same
+// K split and fixed-order partial sums, the same online softmax per 16-token chunk in the same chunk order -- so the
+// scores and the output are bit-identical; only the schedule differs. v1 runs one 16-token chunk per step with ~4 block
+// barriers and an fp32 decode of the chunk into shared memory before any product; its time is latency (1 block / SM,
+// 16 warps). v2 runs G chunks per round (the block's chunks j .. j + G - 1, in order):
+//   - the round's raw data (coarse plane words, the refinement words of the hot tokens from pinned host, block means)
+//     arrive by cp.async one round ahead into a double buffer; gain / 1 / rms / ranking codes by register prefetch;
+//   - B fragments are decoded from the plane words in registers where they are used (lut level x gain, then the
+//     same hi / lo split), no fp32 copy of the chunk; the G chunks' products are independent chains (ILP);
+//   - 2 barriers per round in pass 1, 3 in pass 2 (vs ~4 per chunk);
+//   - pass 2 recomputes scores only for the 8-token tiles that hold a hot token (v1: the whole chunk); every other score
+//     is pass 1's (the products are per column, so a coarse token's score in a recomputed tile was pass 1's anyway).
+// Chunks with exactly read tokens (sinks, the exact tail), and a block's chunks that do not fill a round, run v1's chunk
+// body unchanged (the "slow" chunks: at most the first and the last round of a block).
+__device__ __forceinline__ void fv_cp16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void fv_cp_commit() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void fv_cp_wait_all() { asm volatile("cp.async.wait_all;"); }
+
+template <int AR> struct FV2L {
+  static constexpr int NH = AR / 128, KL = AR / 16, KS = KL + ARD / 16, NSTEP = (KS + 7) / 8, NT = AR / 128;
+  static constexpr int G = AR > 512 ? 3 : 4, RH = 16, MCH = AR + ARD, LC = AR / 64;   // LC: 16-byte latent pieces / token
+  static constexpr int SZ_CW = G * 16 * KS * 4, SZ_MC = G * MCH * 2, SZ_SG = G * 16 * (NH + 1) * 4, SZ_IR = G * 16 * 4 * 4,
+      SZ_TR = G * 16 * 4;
+  static constexpr int O_CW = 0, O_RW = O_CW + 2 * SZ_CW, O_MC = O_RW + 2 * SZ_CW, O_SG = O_MC + 2 * SZ_MC,
+      O_IR = O_SG + 2 * SZ_SG, O_TR = O_IR + 2 * SZ_IR, O_RED = O_TR + 3 * SZ_TR, O_SP = O_RED + G * 8 * 16 * RH * 4,
+      O_SAL = O_SP + G * 16 * RH * 4, FAST = O_SAL + G * 16 * 4;
+  static constexpr int S_SV = 0, S_SVR = S_SV + 16 * (AR + 8) * 4, S_RED = S_SVR + 16 * (ARD + 8) * 4,
+      S_SGC = S_RED + (9 * 16 * 24 + 16) * 4, S_SGR = S_SGC + 16 * NH * 4, S_SIR = S_SGR + 16 * 4, S_TIER = S_SIR + 16 * AH * 4,
+      S_SMC = S_TIER + 16 * 4, S_SMR = S_SMC + AR * 2, SLOW = S_SMR + ARD * 2;
+  static constexpr int SMEM = FAST > SLOW ? FAST : SLOW;
+};
+
+template <int AR, int PASS>
+__global__ void __launch_bounds__(16 * 32) fovea_codes2_k(const float* __restrict__ qr, const float* __restrict__ ql,
+    const float* __restrict__ qrr, const float* __restrict__ qlr, const long* __restrict__ npos, float scale, FoveaCodes F,
+    const float* __restrict__ lp, const float* __restrict__ thr, float* __restrict__ sc_out, int Tmax, int ns,
+    float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pax, float* __restrict__ par) {
+  using L = FV2L<AR>;
+  constexpr int CH = 16, NH = L::NH, KL = L::KL, KS = L::KS, NSTEP = L::NSTEP, NT = L::NT, G = L::G, RH = L::RH,
+      MCH = L::MCH, LC = L::LC;
+  const int m = blockIdx.y, t = (int)npos[m], n = t + 1, xf = fv_exact_from(t, F.window, F.rule);
+  const int bx = blockIdx.x;
+  if (bx * CH >= n) return;
+  qr += (size_t)m * AH * ARD; qrr += (size_t)m * AH * ARD; ql += (size_t)m * AH * AR; qlr += (size_t)m * AH * AR;
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ float slut[20];                     // 16 + 4 levels
+  if (threadIdx.x < 20) slut[threadIdx.x] = threadIdx.x < 16 ? c_lut16[threadIdx.x] : c_lut4[threadIdx.x - 16];
+  const int tid = threadIdx.x, lane = tid & 31, h = tid >> 5;
+  float qv[AR / 32], qk[2];
+#pragma unroll
+  for (int e = 0; e < AR / 32; e++) qv[e] = ql[h * AR + lane + 32 * e];
+#pragma unroll
+  for (int e = 0; e < 2; e++) qk[e] = qr[h * ARD + lane + 32 * e];
+  const int fg = lane >> 2, f4 = lane & 3, ks = h >> 1, ntl = h & 1;
+  uint32_t qah[NSTEP][4], qal[NSTEP][4];
+#pragma unroll
+  for (int i = 0; i < NSTEP; i++) {
+    const int st = ks + 8 * i;
+    if (st < KS) {
+      const float* q0 = st < KL ? qlr + fg * AR + 16 * st : qrr + fg * ARD + 16 * (st - KL);
+      const int hs = st < KL ? 8 * AR : 8 * ARD;
+      split_bf2(q0[2 * f4], q0[2 * f4 + 1], qah[i][0], qal[i][0]);
+      split_bf2(q0[hs + 2 * f4], q0[hs + 2 * f4 + 1], qah[i][1], qal[i][1]);
+      split_bf2(q0[2 * f4 + 8], q0[2 * f4 + 9], qah[i][2], qal[i][2]);
+      split_bf2(q0[hs + 2 * f4 + 8], q0[hs + 2 * f4 + 9], qah[i][3], qal[i][3]);
+    }
+  }
+  const float th = PASS == 2 ? thr[m] : 0.f;
+  const int tcut = PASS == 2 ? __float_as_int(thr[gridDim.y + m]) : 0;
+  float rm = -INFINITY, rl = 0.f, ax[AR / 32], arm[NT][4];
+#pragma unroll
+  for (int j = 0; j < NT; j++) { arm[j][0] = 0.f; arm[j][1] = 0.f; arm[j][2] = 0.f; arm[j][3] = 0.f; }
+#pragma unroll
+  for (int e = 0; e < AR / 32; e++) ax[e] = 0.f;
+  const uint32_t* CC = reinterpret_cast<const uint32_t*>(F.cc);
+  const uint32_t* CR = reinterpret_cast<const uint32_t*>(F.cr);
+
+  // ---------------------------------------------------------------- slow chunks: v1's chunk body (loads not prefetched)
+  constexpr int PT_ = 16 * 32, WPT = AR / 8, NWC = (CH * WPT + PT_ - 1) / PT_, RHS = 24;
+  float (*sv)[AR + 8] = reinterpret_cast<float (*)[AR + 8]>(smem + L::S_SV);
+  float (*svr)[ARD + 8] = reinterpret_cast<float (*)[ARD + 8]>(smem + L::S_SVR);
+  float* red = reinterpret_cast<float*>(smem + L::S_RED);
+  float (*sgc)[NH] = reinterpret_cast<float (*)[NH]>(smem + L::S_SGC);
+  float* sgr = reinterpret_cast<float*>(smem + L::S_SGR);
+  float (*sir)[AH] = reinterpret_cast<float (*)[AH]>(smem + L::S_SIR);
+  int* tier = reinterpret_cast<int*>(smem + L::S_TIER);
+  __half2* smc = reinterpret_cast<__half2*>(smem + L::S_SMC);
+  __half2* smr = reinterpret_cast<__half2*>(smem + L::S_SMR);
+  float* sp = red + 8 * 16 * RHS;
+  float* sal = sp + 16 * RHS;
+  uint32_t cw[NWC], rw = 0, mcw = 0, mrw = 0;
+  int gcb = 0, grb = 0;
+  float irv = 0.f, lpv = 0.f;
+  auto load = [&](int c0) {
+    const int cn = min(CH, n - c0), cb = c0 / F.block;
+#pragma unroll
+    for (int k = 0; k < NWC; k++) {
+      const int wi = tid + k * PT_;
+      if (F.off) cw[k] = wi < cn * WPT ? fv_join_c(__ldg(CC + (((size_t)c0 * WPT + wi) >> 1)), wi & 1) : 0u;
+      else cw[k] = wi < cn * WPT ? __ldg(CC + (size_t)c0 * WPT + wi) : 0u;
+    }
+    if (F.off) rw = tid < cn * 8 ? fv_join_c(__ldg(CR + (((size_t)c0 * 8 + tid) >> 1)), tid & 1) : 0u;
+    else rw = tid < cn * 8 ? __ldg(CR + (size_t)c0 * 8 + tid) : 0u;
+    if (tid < AR / 2) mcw = __ldg(reinterpret_cast<const uint32_t*>(F.Mc) + (size_t)cb * (AR / 2) + tid);
+    if (tid < ARD / 2) mrw = __ldg(reinterpret_cast<const uint32_t*>(F.Mr) + (size_t)cb * (ARD / 2) + tid);
+    if (tid < cn * NH) gcb = fv_gcode(F.gc, (size_t)c0 * NH + tid, F.g16);
+    if (tid < cn) {
+      grb = fv_gcode(F.gr, (size_t)c0 + tid, F.g16);
+      if (PASS == 2) lpv = __ldg(lp + (size_t)m * Tmax + c0 + tid);
+    }
+    if (tid < cn * AH) {
+      const size_t ii = (size_t)(c0 + tid / AH) * F.G + (tid % AH) / (AH / F.G);
+      irv = F.ir32 ? __ldg(reinterpret_cast<const float*>(F.ir) + ii) : __half2float(reinterpret_cast<const half*>(F.ir)[ii]);
+    }
+  };
+  auto slow = [&](int t0) {
+    load(t0);
+    const int tn = min(CH, n - t0);
+    const bool hasA = t0 < F.sinks || t0 + tn - 1 >= xf;
+    __syncthreads();
+    bool fine = false;
+    if (tid < tn) {
+      const int sidx = t0 + tid;
+      const bool A = sidx < F.sinks || sidx >= xf;
+      fine = !A && PASS == 2 && (lpv > th || (lpv == th && sidx <= tcut));
+      tier[tid] = A ? 0 : (fine ? 1 : 2);
+      sgr[tid] = fv_gain(grb, F.lor[0], F.spr[0], F.nbits, (float)ARD);
+    }
+    if (tid < tn * NH) sgc[tid / NH][tid % NH] = fv_gain(gcb, F.loc[tid % NH], F.spc[tid % NH], F.nbits, 128.f);
+    if (tid < tn * AH) sir[tid / AH][tid % AH] = irv;
+    if (tid < AR / 2) smc[tid] = *reinterpret_cast<__half2*>(&mcw);
+    if (tid < ARD / 2) smr[tid] = *reinterpret_cast<__half2*>(&mrw);
+    const int anyf = __syncthreads_or(fine);
+    const bool reuse = PASS == 2 && !hasA && !anyf;
+#pragma unroll
+    for (int k = 0; k < NWC; k++) {
+      const int wi = tid + k * PT_;
+      if (wi < tn * WPT) {
+        const int tt = wi / WPT, c0 = (wi % WPT) * 8, tr = tier[tt];
+        if (tr != 0) {
+          const float g = sgc[tt][c0 >> 7];
+          const int off = tr == 1 ? 0 : 16, sh = tr == 1 ? 0 : 2;
+          if (F.off && tr == 1)
+            cw[k] |= fv_join_r(reinterpret_cast<const uint32_t*>(F.ccr)[((size_t)t0 * WPT + wi) >> 1], wi & 1);
+          float4 v0, v1;
+          v0.x = slut[off + (((cw[k] >> 0) & 15) >> sh)] * g;  v0.y = slut[off + (((cw[k] >> 4) & 15) >> sh)] * g;
+          v0.z = slut[off + (((cw[k] >> 8) & 15) >> sh)] * g;  v0.w = slut[off + (((cw[k] >> 12) & 15) >> sh)] * g;
+          v1.x = slut[off + (((cw[k] >> 16) & 15) >> sh)] * g; v1.y = slut[off + (((cw[k] >> 20) & 15) >> sh)] * g;
+          v1.z = slut[off + (((cw[k] >> 24) & 15) >> sh)] * g; v1.w = slut[off + (((cw[k] >> 28) & 15) >> sh)] * g;
+          *reinterpret_cast<float4*>(&sv[tt][c0]) = v0;
+          *reinterpret_cast<float4*>(&sv[tt][c0 + 4]) = v1;
+        }
+      }
+    }
+    if (tid < tn * 8) {
+      const int tt = tid / 8, c0 = (tid % 8) * 8, tr = tier[tt];
+      if (tr != 0) {
+        const float g = sgr[tt];
+        const int off = tr == 1 ? 0 : 16, sh = tr == 1 ? 0 : 2;
+        if (F.off && tr == 1) rw |= fv_join_r(reinterpret_cast<const uint32_t*>(F.crr)[((size_t)t0 * 8 + tid) >> 1], tid & 1);
+#pragma unroll
+        for (int j = 0; j < 8; j++) svr[tt][c0 + j] = slut[off + (((rw >> (4 * j)) & 15) >> sh)] * g;
+      }
+    }
+    if (hasA) {
+      for (int i = tid; i < tn * AR; i += PT_) {
+        const int tt = i / AR, c = i % AR, sidx = t0 + tt;
+        if (tier[tt] == 0) {
+          const __nv_bfloat16* src = sidx < F.sinks ? F.sink_c + (size_t)sidx * AR : F.ring_c + (size_t)(sidx % F.RW) * AR;
+          sv[tt][c] = __bfloat162float(src[c]);
+        }
+      }
+      for (int i = tid; i < tn * ARD; i += PT_) {
+        const int tt = i / ARD, c = i % ARD, sidx = t0 + tt;
+        if (tier[tt] == 0) {
+          const __nv_bfloat16* src = sidx < F.sinks ? F.sink_r + (size_t)sidx * ARD : F.ring_r + (size_t)(sidx % F.RW) * ARD;
+          svr[tt][c] = __bfloat162float(src[c]);
+        }
+      }
+    }
+    __syncthreads();
+    float qm = 0.f;
+    if (!reuse) {
+#pragma unroll
+    for (int e = 0; e < AR / 32; e++) qm = fmaf(qv[e], __half2float(reinterpret_cast<const __half*>(smc)[lane + 32 * e]), qm);
+#pragma unroll
+    for (int e = 0; e < 2; e++) qm = fmaf(qk[e], __half2float(reinterpret_cast<const __half*>(smr)[lane + 32 * e]), qm);
+    qm = warp_sum(qm);
+    }
+    const int my = lane >> 1;
+    const bool valid = my < tn;
+    float dm;
+    if (reuse) {
+      dm = sc_out[((size_t)m * AH + h) * Tmax + t0 + my];
+    } else if (!hasA) {
+      const int tok = 8 * ntl + fg;
+      float c[4] = {0.f, 0.f, 0.f, 0.f}, d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int i = 0; i < NSTEP; i++) {
+        const int st = ks + 8 * i;
+        if (st < KS) {
+          const bool rope = st >= KL;
+          const float* row = rope ? &svr[tok][16 * (st - KL)] : &sv[tok][16 * st];
+          const float2 x0 = *reinterpret_cast<const float2*>(row + 2 * f4), x1 = *reinterpret_cast<const float2*>(row + 2 * f4 + 8);
+          uint32_t bh0, bl0, bh1, bl1;
+          split_bf2(x0.x, x0.y, bh0, bl0);
+          split_bf2(x1.x, x1.y, bh1, bl1);
+          if (rope) {
+            mma_bf16_16816(d, qal[i], bh0, bh1); mma_bf16_16816(d, qah[i], bl0, bl1); mma_bf16_16816(d, qah[i], bh0, bh1);
+          } else {
+            mma_bf16_16816(c, qal[i], bh0, bh1); mma_bf16_16816(c, qah[i], bl0, bl1); mma_bf16_16816(c, qah[i], bh0, bh1);
+          }
+        }
+      }
+      const int t0_ = 8 * ntl + 2 * f4;
+      const bool f0 = tier[t0_] == 1, f1 = tier[t0_ + 1] == 1;
+      const float k0 = f0 ? F.sfk : F.sck, k1 = f1 ? F.sfk : F.sck, r0 = f0 ? F.srf : F.src_, r1 = f1 ? F.srf : F.src_;
+      float* rd = red + (ks * 16 + fg) * RHS + t0_;
+      *reinterpret_cast<float2*>(rd) = make_float2(c[0] * k0 + d[0] * r0, c[1] * k1 + d[1] * r1);
+      *reinterpret_cast<float2*>(rd + 8 * RHS) = make_float2(c[2] * k0 + d[2] * r0, c[3] * k1 + d[3] * r1);
+      __syncthreads();
+      const float* rp = red + ((lane & 1) * 4 * 16 + h) * RHS + my;
+      float v = rp[0];
+#pragma unroll
+      for (int k = 1; k < 4; k++) v += rp[k * 16 * RHS];
+      dm = v + __shfl_xor_sync(0xffffffff, v, 1);
+    } else {
+      float s[CH];
+#pragma unroll
+      for (int tt = 0; tt < CH; tt++) {
+        s[tt] = 0.f;
+        if (tt >= tn) continue;
+        const int tr = tier[tt];
+        float dc = 0.f, dr = 0.f;
+        if (tr == 0) {
+#pragma unroll
+          for (int e = 0; e < AR / 32; e++) dc = fmaf(qv[e], sv[tt][lane + 32 * e], dc);
+#pragma unroll
+          for (int e = 0; e < 2; e++) dr = fmaf(qk[e], svr[tt][lane + 32 * e], dr);
+          s[tt] = dc + dr;
+        } else {
+#pragma unroll
+          for (int e = 0; e < AR / 32; e++) dc = fmaf(__ldg(qlr + h * AR + lane + 32 * e), sv[tt][lane + 32 * e], dc);
+#pragma unroll
+          for (int e = 0; e < 2; e++) dr = fmaf(__ldg(qrr + h * ARD + lane + 32 * e), svr[tt][lane + 32 * e], dr);
+          s[tt] = dc * (tr == 1 ? F.sfk : F.sck) + dr * (tr == 1 ? F.srf : F.src_);
+        }
+      }
+      dm = warp_sum16_t(s);
+    }
+    if (!reuse) {
+      if (tier[my] != 0) dm += qm;
+      dm *= scale * sir[my][h];
+    }
+    if (PASS == 1) {
+      if (!(lane & 1) && valid) sc_out[((size_t)m * AH + h) * Tmax + t0 + my] = dm;
+      return;
+    }
+    float mx = valid ? dm : -INFINITY;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+    const float nm = fmaxf(rm, mx), al = __expf(rm - nm);
+#pragma unroll
+    for (int e = 0; e < AR / 32; e++) ax[e] *= al;
+    const float pme = valid ? __expf(dm - nm) : 0.f;
+    const int tmy = tier[my];
+    float pv = (lane & 1) ? 0.f : pme, pc = ((lane & 1) || tmy == 0) ? 0.f : pme;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { pv += __shfl_xor_sync(0xffffffff, pv, o); pc += __shfl_xor_sync(0xffffffff, pc, o); }
+    rl = rl * al + pv;
+    if (!(lane & 1)) sp[h * RHS + my] = (!valid || tmy == 0) ? 0.f : pme * (tmy == 1 ? F.sfv : F.scv);
+    if (lane == 0) sal[h] = al;
+    if (hasA) {
+#pragma unroll
+      for (int tt = 0; tt < CH; tt++) {
+        const float p = __shfl_sync(0xffffffff, pme, 2 * tt);
+        if (tt < tn && tier[tt] == 0) {
+#pragma unroll
+          for (int e = 0; e < AR / 32; e++) ax[e] = fmaf(p, sv[tt][lane + 32 * e], ax[e]);
+        }
+      }
+    }
+#pragma unroll
+    for (int e = 0; e < AR / 32; e++) ax[e] = fmaf(pc, __half2float(reinterpret_cast<const __half*>(smc)[lane + 32 * e]), ax[e]);
+    __syncthreads();
+    {
+      const float a0 = sal[fg], a8 = sal[fg + 8];
+      uint32_t pah[4], pal[4];
+      const float* p0 = sp + fg * RHS + 2 * f4;
+      split_bf2(p0[0], p0[1], pah[0], pal[0]);
+      split_bf2(p0[8 * RHS], p0[8 * RHS + 1], pah[1], pal[1]);
+      split_bf2(p0[8], p0[9], pah[2], pal[2]);
+      split_bf2(p0[8 * RHS + 8], p0[8 * RHS + 9], pah[3], pal[3]);
+      const bool z = tn < CH;
+#pragma unroll
+      for (int j = 0; j < NT; j++) {
+        arm[j][0] *= a0; arm[j][1] *= a0; arm[j][2] *= a8; arm[j][3] *= a8;
+        const int cb = h * (AR / 16) + 8 * j + fg;
+        float x00 = sv[2 * f4][cb], x01 = sv[2 * f4 + 1][cb], x10 = sv[2 * f4 + 8][cb], x11 = sv[2 * f4 + 9][cb];
+        if (z) {
+          x00 = 2 * f4 < tn ? x00 : 0.f; x01 = 2 * f4 + 1 < tn ? x01 : 0.f;
+          x10 = 2 * f4 + 8 < tn ? x10 : 0.f; x11 = 2 * f4 + 9 < tn ? x11 : 0.f;
+        }
+        uint32_t bh0, bl0, bh1, bl1;
+        split_bf2(x00, x01, bh0, bl0);
+        split_bf2(x10, x11, bh1, bl1);
+        mma_bf16_16816(arm[j], pal, bh0, bh1); mma_bf16_16816(arm[j], pah, bl0, bl1); mma_bf16_16816(arm[j], pah, bh0, bh1);
+      }
+    }
+    rm = nm;
+  };
+
+  // ---------------------------------------------------------------- which chunks run fast
+  const int nC = (n + CH - 1) / CH, J = (nC - bx + ns - 1) / ns;          // the block's chunks: t0 = (bx + ns j) CH
+  const int s16 = (F.sinks + CH - 1) / CH;
+  const int j_lo = bx >= s16 ? 0 : min(J, (s16 - bx + ns - 1) / ns);        // first chunk without sinks
+  const int Q = xf / CH - 1;                                               // chunks ending before xf: bx + ns j <= Q
+  const int j_hi = (xf >= CH && Q >= bx) ? min(J, (Q - bx) / ns + 1) : 0;
+  const int nR = j_hi > j_lo ? (j_hi - j_lo) / G : 0;                      // full fast rounds
+  for (int j = 0; j < min(j_lo, J); j++) slow((bx + ns * j) * CH);
+
+  if (nR > 0) {
+    uint32_t* CWs = reinterpret_cast<uint32_t*>(smem + L::O_CW);     // [2][G][16][KS] coarse plane words
+    uint32_t* RWs = reinterpret_cast<uint32_t*>(smem + L::O_RW);     // [2][G][16][KS] refinement words (hot tokens)
+    __half* MCs = reinterpret_cast<__half*>(smem + L::O_MC);         // [2][G][AR + 64] block means
+    float* SGs = reinterpret_cast<float*>(smem + L::O_SG);           // [2][G][16][NH + 1] gains
+    float* IRs = reinterpret_cast<float*>(smem + L::O_IR);           // [2][G][16][4] 1 / rms per KV group
+    int* TRs = reinterpret_cast<int*>(smem + L::O_TR);               // [3][G][16] tier (1 hot, 2 coarse)
+    float* REDs = reinterpret_cast<float*>(smem + L::O_RED);         // [G][8][16][RH] K-split partial scores
+    float* SPs = reinterpret_cast<float*>(smem + L::O_SP);           // [G][16][RH] shrunk token weights
+    float* SALs = reinterpret_cast<float*>(smem + L::O_SAL);         // [G][16] rescale of the running max
+    const uint32_t* CCR = reinterpret_cast<const uint32_t*>(F.ccr);
+    const uint32_t* CRR = reinterpret_cast<const uint32_t*>(F.crr);
+    auto T0 = [&](int r, int g) { return (bx + ns * (j_lo + r * G + g)) * CH; };
+    auto tier_of = [&](float l, int s) { return (l > th || (l == th && s <= tcut)) ? 1 : 2; };
+    auto issue = [&](int r, int b) {             // round r's plane words (+ hot refinement words) and block means
+      for (int i = tid; i < G * 16 * (LC + 1); i += PT_) {
+        const int g = i / (16 * (LC + 1)), rem = i % (16 * (LC + 1)), tt = rem / (LC + 1), c = rem % (LC + 1);
+        const size_t s = (size_t)T0(r, g) + tt;
+        const int o = ((b * G + g) * 16 + tt) * KS + 4 * c;
+        fv_cp16(CWs + o, c < LC ? CC + s * KL + 4 * c : CR + s * 4);
+        if (PASS == 2 && TRs[((r % 3) * G + g) * 16 + tt] == 1)
+          fv_cp16(RWs + o, c < LC ? CCR + s * KL + 4 * c : CRR + s * 4);
+      }
+      for (int i = tid; i < G * (MCH / 8); i += PT_) {
+        const int g = i / (MCH / 8), c = i % (MCH / 8), cb = T0(r, g) / F.block;
+        fv_cp16(MCs + (b * G + g) * MCH + 8 * c, 8 * c < AR ? reinterpret_cast<const __half*>(F.Mc) + (size_t)cb * AR + 8 * c
+                                                            : reinterpret_cast<const __half*>(F.Mr) + (size_t)cb * ARD + (8 * c - AR));
+      }
+      fv_cp_commit();
+    };
+    int pg = 0;                                   // round r + 1's gain code and 1 / rms (one per thread)
+    float pir = 0.f, plp = 0.f;                   // plp: round r + 2's ranking key (pass 2)
+    auto fetch = [&](int r) {
+      if (tid < G * 16 * (NH + 1)) {
+        const int g = tid / (16 * (NH + 1)), rem = tid % (16 * (NH + 1)), tt = rem / (NH + 1), hd = rem % (NH + 1);
+        const size_t s = (size_t)T0(r, g) + tt;
+        pg = hd < NH ? fv_gcode(F.gc, s * NH + hd, F.g16) : fv_gcode(F.gr, s, F.g16);
+      }
+      if (tid < G * 16 * F.G) {
+        const int g = tid / (16 * F.G), rem = tid % (16 * F.G), tt = rem / F.G, gq = rem % F.G;
+        const size_t ii = ((size_t)T0(r, g) + tt) * F.G + gq;
+        pir = F.ir32 ? __ldg(reinterpret_cast<const float*>(F.ir) + ii) : __half2float(reinterpret_cast<const half*>(F.ir)[ii]);
+      }
+    };
+    auto stash = [&](int b) {
+      if (tid < G * 16 * (NH + 1)) {
+        const int g = tid / (16 * (NH + 1)), rem = tid % (16 * (NH + 1)), tt = rem / (NH + 1), hd = rem % (NH + 1);
+        SGs[((b * G + g) * 16 + tt) * (NH + 1) + hd] = hd < NH ? fv_gain(pg, F.loc[hd], F.spc[hd], F.nbits, 128.f)
+                                                               : fv_gain(pg, F.lor[0], F.spr[0], F.nbits, (float)ARD);
+      }
+      if (tid < G * 16 * F.G) {
+        const int g = tid / (16 * F.G), rem = tid % (16 * F.G), tt = rem / F.G, gq = rem % F.G;
+        IRs[((b * G + g) * 16 + tt) * 4 + gq] = pir;
+      }
+    };
+    __syncthreads();                              // the slow chunks' shared memory is free
+    if (PASS == 2 && tid < G * 16) {              // tiers of rounds 0 and 1
+      const int g = tid / 16, tt = tid % 16;
+      for (int r = 0; r < min(2, nR); r++) {
+        const int s = T0(r, g) + tt;
+        TRs[((r % 3) * G + g) * 16 + tt] = tier_of(__ldg(lp + (size_t)m * Tmax + s), s);
+      }
+    }
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    issue(0, 0);
+    const int tok = 8 * ntl + fg, my = lane >> 1, hg = h / (AH / F.G);
+    for (int r = 0; r < nR; r++) {
+      const int b = r & 1;
+      fv_cp_wait_all();
+      __syncthreads();                            // round r's data visible; the previous round's buffers free
+      if (r + 1 < nR) { issue(r + 1, b ^ 1); fetch(r + 1); }
+      if (PASS == 2 && r + 2 < nR && tid < G * 16) plp = __ldg(lp + (size_t)m * Tmax + T0(r + 2, tid / 16) + tid % 16);
+      const uint32_t* cwb = CWs + b * G * 16 * KS;
+      const uint32_t* rwb = RWs + b * G * 16 * KS;
+      const __half* mcb = MCs + b * G * MCH;
+      const float* sgb = SGs + b * G * 16 * (NH + 1);
+      const float* irb = IRs + b * G * 16 * 4;
+      const int* trb = TRs + (r % 3) * G * 16;
+      // the level of token tk's channel group (word st, shift s) in its tier
+      auto lev = [&](int g, int tk, int st, int s, int hd) {
+        const uint32_t w = cwb[(g * 16 + tk) * KS + st];
+        const float gg = sgb[(g * 16 + tk) * (NH + 1) + hd];
+        if (PASS == 2 && trb[g * 16 + tk] == 1)
+          return slut[(((w >> s) & 3u) << 2) | ((rwb[(g * 16 + tk) * KS + st] >> s) & 3u)] * gg;
+        return slut[16 + ((w >> s) & 3u)] * gg;
+      };
+      if (PASS == 1) {
+        float c[G][4], d[G][4];
+#pragma unroll
+        for (int g = 0; g < G; g++)
+#pragma unroll
+          for (int q = 0; q < 4; q++) { c[g][q] = 0.f; d[g][q] = 0.f; }
+#pragma unroll
+        for (int i = 0; i < NSTEP; i++) {
+          const int st = ks + 8 * i;
+          if (st < KS) {
+            const bool rope = st >= KL;
+            const int hd = rope ? NH : st >> 3, sh = 8 * f4;
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+              uint32_t bh0, bl0, bh1, bl1;
+              split_bf2(lev(g, tok, st, sh, hd), lev(g, tok, st, sh + 4, hd), bh0, bl0);
+              split_bf2(lev(g, tok, st, sh + 2, hd), lev(g, tok, st, sh + 6, hd), bh1, bl1);
+              if (rope) {
+                mma_bf16_16816(d[g], qal[i], bh0, bh1); mma_bf16_16816(d[g], qah[i], bl0, bl1); mma_bf16_16816(d[g], qah[i], bh0, bh1);
+              } else {
+                mma_bf16_16816(c[g], qal[i], bh0, bh1); mma_bf16_16816(c[g], qah[i], bl0, bl1); mma_bf16_16816(c[g], qah[i], bh0, bh1);
+              }
+            }
+          }
+        }
+        const int t0_ = 8 * ntl + 2 * f4;
+        const float k0 = F.sck, r0 = F.src_;
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          float* rd = REDs + ((g * 8 + ks) * 16 + fg) * RH + t0_;
+          *reinterpret_cast<float2*>(rd) = make_float2(c[g][0] * k0 + d[g][0] * r0, c[g][1] * k0 + d[g][1] * r0);
+          *reinterpret_cast<float2*>(rd + 8 * RH) = make_float2(c[g][2] * k0 + d[g][2] * r0, c[g][3] * k0 + d[g][3] * r0);
+        }
+        float qm[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          float q = 0.f;
+#pragma unroll
+          for (int e = 0; e < AR / 32; e++) q = fmaf(qv[e], __half2float(mcb[g * MCH + lane + 32 * e]), q);
+#pragma unroll
+          for (int e = 0; e < 2; e++) q = fmaf(qk[e], __half2float(mcb[g * MCH + AR + lane + 32 * e]), q);
+          qm[g] = warp_sum(q);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const float* rp = REDs + ((g * 8 + (lane & 1) * 4) * 16 + h) * RH + my;
+          float v = rp[0];
+#pragma unroll
+          for (int k = 1; k < 4; k++) v += rp[k * 16 * RH];
+          float dm = v + __shfl_xor_sync(0xffffffff, v, 1);
+          dm += qm[g];
+          dm *= scale * irb[(g * 16 + my) * 4 + hg];
+          if (!(lane & 1)) sc_out[((size_t)m * AH + h) * Tmax + T0(r, g) + my] = dm;
+        }
+      } else {
+        float dmv[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) dmv[g] = sc_out[((size_t)m * AH + h) * Tmax + T0(r, g) + my];
+        unsigned hot16 = 0;                       // per chunk: any hot token (bit g)
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const bool ht = lane < 16 && trb[g * 16 + lane] == 1;
+          const unsigned bal = __ballot_sync(0xffffffff, ht);
+          if (bal) hot16 |= 1u << g;
+          if (!(bal & (0xFFu << (8 * ntl)))) continue;     // this warp's token tile has no hot token
+          float c[4] = {0.f, 0.f, 0.f, 0.f}, d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+          for (int i = 0; i < NSTEP; i++) {
+            const int st = ks + 8 * i;
+            if (st < KS) {
+              const bool rope = st >= KL;
+              const int hd = rope ? NH : st >> 3, sh = 8 * f4;
+              uint32_t bh0, bl0, bh1, bl1;
+              split_bf2(lev(g, tok, st, sh, hd), lev(g, tok, st, sh + 4, hd), bh0, bl0);
+              split_bf2(lev(g, tok, st, sh + 2, hd), lev(g, tok, st, sh + 6, hd), bh1, bl1);
+              if (rope) {
+                mma_bf16_16816(d, qal[i], bh0, bh1); mma_bf16_16816(d, qah[i], bl0, bl1); mma_bf16_16816(d, qah[i], bh0, bh1);
+              } else {
+                mma_bf16_16816(c, qal[i], bh0, bh1); mma_bf16_16816(c, qah[i], bl0, bl1); mma_bf16_16816(c, qah[i], bh0, bh1);
+              }
+            }
+          }
+          const int t0_ = 8 * ntl + 2 * f4;
+          const bool f0 = trb[g * 16 + t0_] == 1, f1 = trb[g * 16 + t0_ + 1] == 1;
+          const float k0 = f0 ? F.sfk : F.sck, k1 = f1 ? F.sfk : F.sck, r0 = f0 ? F.srf : F.src_, r1 = f1 ? F.srf : F.src_;
+          float* rd = REDs + ((g * 8 + ks) * 16 + fg) * RH + t0_;
+          *reinterpret_cast<float2*>(rd) = make_float2(c[0] * k0 + d[0] * r0, c[1] * k1 + d[1] * r1);
+          *reinterpret_cast<float2*>(rd + 8 * RH) = make_float2(c[2] * k0 + d[2] * r0, c[3] * k1 + d[3] * r1);
+        }
+        __syncthreads();                          // partial scores of the hot tiles
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const int tmy = trb[g * 16 + my];
+          float dm = dmv[g];
+          if (hot16 & (1u << g)) {                // warp-uniform: this chunk's hot scores, as v1 recomputes them
+            float q = 0.f;
+#pragma unroll
+            for (int e = 0; e < AR / 32; e++) q = fmaf(qv[e], __half2float(mcb[g * MCH + lane + 32 * e]), q);
+#pragma unroll
+            for (int e = 0; e < 2; e++) q = fmaf(qk[e], __half2float(mcb[g * MCH + AR + lane + 32 * e]), q);
+            q = warp_sum(q);
+            const float* rp = REDs + ((g * 8 + (lane & 1) * 4) * 16 + h) * RH + my;
+            float v = rp[0];
+#pragma unroll
+            for (int k = 1; k < 4; k++) v += rp[k * 16 * RH];
+            float dh = v + __shfl_xor_sync(0xffffffff, v, 1);
+            dh += q;
+            dh *= scale * irb[(g * 16 + my) * 4 + hg];
+            if (tmy == 1) dm = dh;
+          }
+          float mx = dm;
+#pragma unroll
+          for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+          const float nm = fmaxf(rm, mx), al = __expf(rm - nm);
+#pragma unroll
+          for (int e = 0; e < AR / 32; e++) ax[e] *= al;
+          const float pme = __expf(dm - nm);
+          float pv = (lane & 1) ? 0.f : pme, pc = (lane & 1) ? 0.f : pme;
+#pragma unroll
+          for (int o = 16; o; o >>= 1) { pv += __shfl_xor_sync(0xffffffff, pv, o); pc += __shfl_xor_sync(0xffffffff, pc, o); }
+          rl = rl * al + pv;
+          if (!(lane & 1)) SPs[(g * 16 + h) * RH + my] = pme * (tmy == 1 ? F.sfv : F.scv);
+          if (lane == 0) SALs[g * 16 + h] = al;
+#pragma unroll
+          for (int e = 0; e < AR / 32; e++) ax[e] = fmaf(pc, __half2float(mcb[g * MCH + lane + 32 * e]), ax[e]);
+          rm = nm;
+        }
+        __syncthreads();                          // token weights and rescales of the round
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const float a0 = SALs[g * 16 + fg], a8 = SALs[g * 16 + fg + 8];
+          uint32_t pah[4], pal[4];
+          const float* p0 = SPs + (g * 16 + fg) * RH + 2 * f4;
+          split_bf2(p0[0], p0[1], pah[0], pal[0]);
+          split_bf2(p0[8 * RH], p0[8 * RH + 1], pah[1], pal[1]);
+          split_bf2(p0[8], p0[9], pah[2], pal[2]);
+          split_bf2(p0[8 * RH + 8], p0[8 * RH + 9], pah[3], pal[3]);
+#pragma unroll
+          for (int j = 0; j < NT; j++) {
+            arm[j][0] *= a0; arm[j][1] *= a0; arm[j][2] *= a8; arm[j][3] *= a8;
+            const int cb = h * (AR / 16) + 8 * j + fg, st = cb >> 4, s = 4 * (cb & 7) + 2 * ((cb >> 3) & 1), hd = cb >> 7;
+            uint32_t bh0, bl0, bh1, bl1;
+            split_bf2(lev(g, 2 * f4, st, s, hd), lev(g, 2 * f4 + 1, st, s, hd), bh0, bl0);
+            split_bf2(lev(g, 2 * f4 + 8, st, s, hd), lev(g, 2 * f4 + 9, st, s, hd), bh1, bl1);
+            mma_bf16_16816(arm[j], pal, bh0, bh1); mma_bf16_16816(arm[j], pah, bl0, bl1); mma_bf16_16816(arm[j], pah, bh0, bh1);
+          }
+        }
+      }
+      if (r + 1 < nR) stash(b ^ 1);
+      if (PASS == 2 && r + 2 < nR && tid < G * 16) TRs[(((r + 2) % 3) * G + tid / 16) * 16 + tid % 16] = tier_of(plp, T0(r + 2, tid / 16) + tid % 16);
+    }
+    fv_cp_wait_all();
+    __syncthreads();                              // before the slow chunks reuse the shared memory
+  }
+  for (int j = j_lo + G * nR; j < J; j++) slow((bx + ns * j) * CH);
+
+  if (PASS == 1) return;
+  const size_t o = ((size_t)m * ns + bx) * AH + h;
+  if (lane == 0) { pm[o] = rm; pl[o] = rl; }
+#pragma unroll
+  for (int e = 0; e < AR / 32; e++) pax[o * AR + lane + 32 * e] = ax[e];
+  const size_t ob = ((size_t)m * ns + bx) * AH;
+#pragma unroll
+  for (int j = 0; j < NT; j++) {
+    const int c = h * (AR / 16) + 8 * j + 2 * f4;
+    *reinterpret_cast<float2*>(par + (ob + fg) * AR + c) = make_float2(arm[j][0], arm[j][1]);
+    *reinterpret_cast<float2*>(par + (ob + fg + 8) * AR + c) = make_float2(arm[j][2], arm[j][3]);
+  }
+}
+
+static int g_fv_version = -1;                    // fovea_codes_attn kernel: 2 (default) or 1 (HGRT_FOVEA_KERNEL / setter)
+void fovea_codes_version(int64_t v) { g_fv_version = (int)v; }
+
+template <int AR>
+static void fovea_codes2_launch(torch::Tensor& qr, torch::Tensor& ql, torch::Tensor& qrr, torch::Tensor& qlr, torch::Tensor& npos,
+                                int M, int ns, double scale, FoveaCodes& F, double hot_frac, torch::Tensor& R, torch::Tensor& sc,
+                                torch::Tensor& lse, torch::Tensor& lp, torch::Tensor& thr, torch::Tensor& pm, torch::Tensor& pl,
+                                torch::Tensor& pax, torch::Tensor& par, torch::Tensor& out, int Tmax) {
+  constexpr int SM = FV2L<AR>::SMEM;
+  static bool attr = false;
+  if (!attr) {
+    cudaFuncSetAttribute(fovea_codes2_k<AR, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM);
+    cudaFuncSetAttribute(fovea_codes2_k<AR, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM);
+    attr = true;
+  }
+  auto st = c10::cuda::getCurrentCUDAStream();
+  fovea_codes2_k<AR, 1><<<dim3(ns, M), 16 * 32, SM, st>>>(qr.data_ptr<float>(), ql.data_ptr<float>(), qrr.data_ptr<float>(),
+      qlr.data_ptr<float>(), npos.data_ptr<long>(), (float)scale, F, nullptr, nullptr, sc.data_ptr<float>(), Tmax, ns,
+      nullptr, nullptr, nullptr, nullptr);
+  fovea_lse_k<<<dim3(AH, M), 256, 0, st>>>(sc.data_ptr<float>(), npos.data_ptr<long>(), Tmax, lse.data_ptr<float>());
+  fovea_lp_k<<<dim3(16, M), 256, 0, st>>>(sc.data_ptr<float>(), lse.data_ptr<float>(), npos.data_ptr<long>(), Tmax, AH,
+                                          F.sinks, F.window, F.rule, lp.data_ptr<float>());
+  if (pl.numel() >= (int64_t)M * SELW)            // many-block select (pl is free until pass 2): same thr bits
+    fovea_select_mb(lp.data_ptr<float>(), npos.data_ptr<long>(), M, Tmax, F.sinks, F.window, F.rule, hot_frac, F.exactk,
+                    reinterpret_cast<unsigned*>(pl.data_ptr<float>()), thr.data_ptr<float>(), st);
+  else
+  fovea_select_k<<<M, 1024, 0, st>>>(lp.data_ptr<float>(), npos.data_ptr<long>(), Tmax, F.sinks, F.window, F.rule, hot_frac,
+                                     F.exactk, thr.data_ptr<float>());
+  fovea_stage(F, M, npos, lp, thr, Tmax, st);
+  fovea_codes2_k<AR, 2><<<dim3(ns, M), 16 * 32, SM, st>>>(qr.data_ptr<float>(), ql.data_ptr<float>(), qrr.data_ptr<float>(),
+      qlr.data_ptr<float>(), npos.data_ptr<long>(), (float)scale, F, lp.data_ptr<float>(), thr.data_ptr<float>(), sc.data_ptr<float>(), Tmax,
+      ns, pm.data_ptr<float>(), pl.data_ptr<float>(), pax.data_ptr<float>(), par.data_ptr<float>());
+  fovea_codes_merge_k<AR><<<dim3(AH, M), 256, 0, st>>>(pm.data_ptr<float>(), pl.data_ptr<float>(), pax.data_ptr<float>(),
+      par.data_ptr<float>(), npos.data_ptr<long>(), 16, ns, R.data_ptr<float>(), out.data_ptr<float>());
 }
 
 // ---- MLA per-layer query / key preparation for M <= 4 rows in one launch (replaces ~30 small ops per row).
@@ -2002,7 +2872,7 @@ void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, tor
                       std::vector<torch::Tensor> t, std::vector<double> f, std::vector<int64_t> i, double hot_frac,
                       torch::Tensor R, torch::Tensor sc, torch::Tensor lse, torch::Tensor lp, torch::Tensor thr,
                       torch::Tensor pm, torch::Tensor pl, torch::Tensor pax, torch::Tensor par, torch::Tensor out) {
-  TORCH_CHECK((t.size() == 15 || t.size() == 17) && f.size() == 6 && i.size() >= 4 && i.size() <= 6, "fovea_codes_attn: argument lists");
+  TORCH_CHECK((t.size() == 15 || t.size() == 17 || t.size() == 19 || t.size() == 25) && f.size() == 6 && i.size() >= 4 && i.size() <= 6, "fovea_codes_attn: argument lists");
   FoveaCodes F;
   F.cc = t[0].data_ptr<uint8_t>(); F.gc = t[1].data_ptr(); F.cr = t[2].data_ptr<uint8_t>(); F.gr = t[3].data_ptr();
   F.g16 = t[1].element_size() == 2;
@@ -2017,14 +2887,39 @@ void fovea_codes_attn(torch::Tensor qr, torch::Tensor ql, torch::Tensor qrr, tor
   F.RW = t[12].size(0); F.G = t[14].size(1);
   F.sinks = i[0]; F.window = i[1]; F.block = i[2]; F.nbits = i[3]; F.rule = i.size() > 4 ? (int)i[4] : 0;
   F.exactk = i.size() > 5 ? (int)i[5] : 0;
-  F.off = t.size() == 17;                        // refinement planes offloaded: t[15] / t[16] (pinned host)
+  F.off = t.size() >= 17;                        // refinement planes offloaded: t[15] / t[16] (pinned host)
   F.ccr = F.off ? t[15].data_ptr<uint8_t>() : nullptr; F.crr = F.off ? t[16].data_ptr<uint8_t>() : nullptr;
+  F.stc = nullptr; F.str = nullptr; F.lcb = F.off ? (int)t[15].size(1) : 0; F.lrb = F.off ? (int)t[16].size(1) : 0;
+  F.smap = nullptr; F.own = nullptr; F.fre = nullptr; F.top = nullptr; F.rc = nullptr; F.rr = nullptr; F.S = 0;
+  if (t.size() == 25) {                          // + the hot-row store (t[19 .. 24], fovea_cache_inval's order)
+    F.S = t[20].numel();
+    TORCH_CHECK(t[19].scalar_type() == torch::kInt32 && t[19].numel() >= t[0].size(0) && t[21].numel() == F.S &&
+                t[22].numel() == 1 && t[23].numel() >= (int64_t)F.S * t[15].size(1) && t[24].numel() >= (int64_t)F.S * t[16].size(1),
+                "fovea_codes_attn: hot-row store");
+    F.smap = t[19].data_ptr<int>(); F.own = t[20].data_ptr<int>(); F.fre = t[21].data_ptr<int>(); F.top = t[22].data_ptr<int>();
+    F.rc = t[23].data_ptr<uint8_t>(); F.rr = t[24].data_ptr<uint8_t>();
+  }
+  if (t.size() >= 19) {                          // VRAM staging of the hot refinement rows (t[17] / t[18], flat uint8)
+    TORCH_CHECK(F.off && t[17].is_cuda() && t[18].is_cuda() && t[17].numel() >= (int64_t)t[0].size(0) * F.lcb &&
+                t[18].numel() >= (int64_t)t[0].size(0) * F.lrb && F.lcb % 4 == 0 && F.lrb % 4 == 0 && F.lrb <= 128,
+                "fovea_codes_attn: staging buffers (Tmax rows of the refinement widths)");
+    F.stc = t[17].data_ptr<uint8_t>(); F.str = t[18].data_ptr<uint8_t>();
+  }
   TORCH_CHECK(F.rule == 0 || (F.rule == 1 && F.window == F.block), "fovea_codes_attn: rule 0, or 1 with window = block");
   F.sfk = f[0]; F.sfv = f[1]; F.sck = f[2]; F.scv = f[3]; F.srf = f[4]; F.src_ = f[5];
   const int r = t[12].size(1), Tmax = t[0].size(0);
   TORCH_CHECK(F.block % 16 == 0 && F.block == 128, "fovea_codes_attn: 128-token blocks");
   TORCH_CHECK(sc.numel() >= M * AH * Tmax && lp.numel() >= M * Tmax && thr.numel() >= 2 * M && lse.numel() >= M * AH &&
               pm.numel() >= M * ns * AH && pax.numel() >= M * ns * AH * r && par.numel() >= M * ns * AH * r, "fovea_codes_attn: scratch");
+  if (g_fv_version < 0) g_fv_version = getenv("HGRT_FOVEA_KERNEL") ? atoi(getenv("HGRT_FOVEA_KERNEL")) : 2;
+  if (g_fv_version == 2 && F.off && F.G <= 4 && AH % F.G == 0) {   // v2: the offloaded layout (bit-identical to v1)
+    switch (r) {
+      case 384: fovea_codes2_launch<384>(qr, ql, qrr, qlr, npos, M, ns, scale, F, hot_frac, R, sc, lse, lp, thr, pm, pl, pax, par, out, Tmax); return;
+      case 512: fovea_codes2_launch<512>(qr, ql, qrr, qlr, npos, M, ns, scale, F, hot_frac, R, sc, lse, lp, thr, pm, pl, pax, par, out, Tmax); return;
+      case 640: fovea_codes2_launch<640>(qr, ql, qrr, qlr, npos, M, ns, scale, F, hot_frac, R, sc, lse, lp, thr, pm, pl, pax, par, out, Tmax); return;
+      default: break;
+    }
+  }
   switch (r) {
     case 384: fovea_codes_launch<384>(qr, ql, qrr, qlr, npos, M, ns, scale, F, hot_frac, R, sc, lse, lp, thr, pm, pl, pax, par, out, Tmax); break;
     case 512: fovea_codes_launch<512>(qr, ql, qrr, qlr, npos, M, ns, scale, F, hot_frac, R, sc, lse, lp, thr, pm, pl, pax, par, out, Tmax); break;
@@ -2492,6 +3387,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gqa_attn", &gqa_attn);
   m.def("fovea_codes_attn", &fovea_codes_attn);
   m.def("fovea_set_luts", &fovea_set_luts);
+  m.def("fovea_cache_inval", &fovea_cache_inval);
+  m.def("fovea_codes_version", &fovea_codes_version);
   m.def("mla_prep", &mla_prep);
   m.def("mla_out", &mla_out);
   m.def("fovea_encode", &fovea_encode);

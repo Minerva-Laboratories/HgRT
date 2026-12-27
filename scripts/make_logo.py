@@ -145,8 +145,7 @@ def chrome():
     env = os.environ.get("HGRT_CHROME")
     if env:
         return env
-    found = sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))
-                   + glob.glob("/mnt/ext/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))
+    found = sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell")))
     return found[-1] if found else "google-chrome"
 
 

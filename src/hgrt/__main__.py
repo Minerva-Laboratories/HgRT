@@ -1,6 +1,6 @@
 """python -m hgrt <command>
 
-  generate   --prompt TEXT [--model Qwen/Qwen3.5-9B] [--plan g512] [--decode stack10] [--max-new 64]
+  generate   --prompt TEXT [--model Qwen/Qwen3.5-9B] [--plan g512] [--decode glance20 (the final read; stack10 = the older one)] [--max-new 64]
   fit-maps   --model ... --cuts 16 24                        (DepthSkip maps for generation, cached in HGRT_MAPS_DIR)
   decide-fit --ckpt runs/<run>/model.pt --out maps.pt [--cut 24] [--calib states.jsonl]
   decide     --ckpt runs/<run>/model.pt [--maps maps.pt] [--host 127.0.0.1] [--port 8000]"""
@@ -14,7 +14,7 @@ def main():
     g.add_argument("--prompt", required=True)
     g.add_argument("--model", default="Qwen/Qwen3.5-9B")
     g.add_argument("--plan", default="g512")
-    g.add_argument("--decode", default="stack10")
+    g.add_argument("--decode", default="glance20")
     g.add_argument("--max-new", type=int, default=64)
     f = sub.add_parser("fit-maps")
     f.add_argument("--model", default="Qwen/Qwen3.5-9B")

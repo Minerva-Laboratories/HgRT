@@ -140,5 +140,5 @@ def test_glance_select_equals_glance_attn_selection():
         tok = int(e.pick[0])
     assert len(res) == 260 * 8 and all(a == b and same and ns for a, b, same, ns in res)
     assert min(r[0] for r in res) >= 2
-    del e
+    e = None                     # (not del: e is referenced in a nested scope; Cython-compiled tests)
     _free()

@@ -55,9 +55,11 @@ def _fwd_k(qh_ptr, ql_ptr, qr_ptr, c_ptr, kr_ptr, v_ptr, ir_ptr, o_ptr, lse_ptr,
            M, Tk, qoff, scale, s_ct, s_krt, s_vt,
            H: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr, DR: tl.constexpr, BM: tl.constexpr,
            BN: tl.constexpr, SPLIT: tl.constexpr, PREC: tl.constexpr, CVT: tl.constexpr = False,
-           SEPV: tl.constexpr = False, CAUSAL: tl.constexpr = True, HOIST: tl.constexpr = False, z0=0):
+           SEPV: tl.constexpr = False, CAUSAL: tl.constexpr = True, HOIST: tl.constexpr = False, z0=0,
+           LSE_ONLY: tl.constexpr = False):
     """One program per BM (row, head) pairs: online softmax over the visible tokens, o_lat (M, DL) fp32 and the
-    row log-sum-exp (natural log, of the scaled logits)."""
+    row log-sum-exp (natural log, of the scaled logits). LSE_ONLY: the log-sum-exp alone (no P V, no o_lat; the same
+    m / l arithmetic, so the same lse)."""
     NC: tl.constexpr = DL // 128
     pid = tl.program_id(0)
     offs_m = pid * BM + tl.arange(0, BM)
@@ -103,25 +105,31 @@ def _fwd_k(qh_ptr, ql_ptr, qr_ptr, c_ptr, kr_ptr, v_ptr, ir_ptr, o_ptr, lse_ptr,
         p = tl.exp2(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
-        if CVT:
-            pc = p.to(tl.float16)
-        else:
-            pc = p.to(c_ptr.dtype.element_ty)
-        new = ()
-        for ch in tl.static_range(NC):
-            if SEPV:
-                vv = tl.load(v_ptr + tok[:, None] * s_vt + ch * 128 + offs_c[None, :], mask=okt[:, None], other=0.0)
-                if CVT:
-                    vv = vv.to(tl.float16)
-                new = new + (acc[ch] * alpha[:, None] + tl.dot(pc, vv, input_precision=PREC),)
+        if not LSE_ONLY:
+            if CVT:
+                pc = p.to(tl.float16)
             else:
-                new = new + (acc[ch] * alpha[:, None] + tl.dot(pc, cs[ch], input_precision=PREC),)
-        acc = new
-    inv_l = 1.0 / l_i
-    for ch in tl.static_range(NC):
-        tl.store(o_ptr + offs_m[:, None] * DL + ch * 128 + offs_c[None, :], acc[ch] * inv_l[:, None],
-                 mask=okm[:, None])
+                pc = p.to(c_ptr.dtype.element_ty)
+            new = ()
+            for ch in tl.static_range(NC):
+                if SEPV:
+                    vv = tl.load(v_ptr + tok[:, None] * s_vt + ch * 128 + offs_c[None, :], mask=okt[:, None],
+                                 other=0.0)
+                    if CVT:
+                        vv = vv.to(tl.float16)
+                    new = new + (acc[ch] * alpha[:, None] + tl.dot(pc, vv, input_precision=PREC),)
+                else:
+                    new = new + (acc[ch] * alpha[:, None] + tl.dot(pc, cs[ch], input_precision=PREC),)
+            acc = new
+    if not LSE_ONLY:
+        inv_l = 1.0 / l_i
+        for ch in tl.static_range(NC):
+            tl.store(o_ptr + offs_m[:, None] * DL + ch * 128 + offs_c[None, :], acc[ch] * inv_l[:, None],
+                     mask=okm[:, None])
     tl.store(lse_ptr + offs_m, (m_i + tl.log2(l_i)) / LOG2E, mask=okm)
+
+
+CFG_OVERRIDE = None    # (BM, num_warps, num_stages) for benchmarks (BN stays 64: the softmax tiles, part of the result)
 
 
 def _cfg(dtype, Tk=0):
@@ -155,25 +163,27 @@ def prep_q(qr, ql, cdt, mode="fp16"):
     return hi.contiguous(), lo, qr.to(cdt).contiguous(), False, 1.0
 
 
-def mla_attn(qp, c, kr, ir, scale, H, G, qoff=0, causal=True, v=None):
+def mla_attn(qp, c, kr, ir, scale, H, G, qoff=0, causal=True, v=None, lse_only=False):
     """qp = prep_q(..) for M = rows x H (row m = i H + h); c (Tk, DL) latent keys, kr (Tk, DR) RoPE keys (16-bit, last
     dim contiguous), ir (Tk, G) fp32 contiguous (1 / rms per group), v (Tk, DL) values (None: c). causal: row i at
     relative position qoff + i reads keys 0 .. min(qoff + i, Tk - 1); else every key. -> (o_lat (M, DL) fp32,
-    lse (M,) fp32, natural log)."""
+    lse (M,) fp32, natural log). lse_only: (None, lse), the same lse without the P V work."""
     qh, qlo, qr, cvt, mult = qp
     M, DL = qh.shape
     DR = qr.shape[1]
     Tk = c.shape[0]
     assert DL % 128 == 0 and kr.shape[0] == Tk and ir.shape == (Tk, G) and ir.is_contiguous() and c.stride(1) == 1 \
         and kr.stride(1) == 1 and (v is None or (v.shape == c.shape and v.stride(1) == 1 and v.dtype == c.dtype))
-    o = torch.empty(M, DL, dtype=torch.float32, device=qh.device)
+    o = torch.empty(1 if lse_only else M, DL, dtype=torch.float32, device=qh.device)
     lse = torch.empty(M, dtype=torch.float32, device=qh.device)
     BM, BN, nw, ns = _cfg(c.dtype, Tk=Tk)
     if v is not None and DL >= 640:                 # the separate value tile: 64-row blocks exceed 99 KB at rank 640
         BM = 32
+    if CFG_OVERRIDE is not None and c.dtype != torch.float32:
+        BM, nw, ns = CFG_OVERRIDE
     split = qlo is not None
     prec = "ieee" if c.dtype == torch.float32 else "tf32"
-    key = (DL, BM, split, cvt, v is not None, bool(causal), c.dtype)
+    key = (DL, BM, split, cvt, v is not None, bool(causal), c.dtype, bool(lse_only))
     hoists = [False] if _NOHOIST.get(key) else [True, False]
     for hoist in hoists:                            # hoisted queries where the variant fits shared memory
         try:
@@ -181,13 +191,13 @@ def mla_attn(qp, c, kr, ir, scale, H, G, qoff=0, causal=True, v=None):
                                           qoff, scale * mult, c.stride(0), kr.stride(0),
                                           (c if v is None else v).stride(0), H=H, NG=G, DL=DL, DR=DR, BM=BM, BN=BN,
                                           SPLIT=split, PREC=prec, CVT=cvt, SEPV=v is not None, CAUSAL=bool(causal),
-                                          HOIST=hoist, num_warps=nw, num_stages=ns)
+                                          HOIST=hoist, LSE_ONLY=bool(lse_only), num_warps=nw, num_stages=ns)
             break
         except triton.runtime.errors.OutOfResources:
             if not hoist:
                 raise
             _NOHOIST[key] = True
-    return o, lse
+    return (None if lse_only else o), lse
 
 
 _NOHOIST = {}

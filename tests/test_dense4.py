@@ -3,7 +3,6 @@ exact rows as the designed read (0 sinks, block-retired tail, the chunk's own to
 
 The engine check compares each chunk's attention output, layer by layer, with an fp32 torch reference that decodes the
 codes on its own (glance_mla.levels / the FoveaKV torch levels) and attends causally with the same exact-row rule.
-experiments/mercurius05/dense4_parity.py adds NLL against the exact and compressed prefills on real text.
 """
 import gc
 import os
@@ -155,7 +154,7 @@ def test_dense4_prefill_matches_torch_reference(read, attn, monkeypatch):
     from hgrt import mercurius_packed as mp
     from hgrt.mercurius_packed import PackedMercuriusEngine
     monkeypatch.setattr(mp, "D4_ATTN", attn)
-    gl = {"mode": read.split("-")[1], "summary_bits": 4} if read.startswith("glance") else None
+    gl = {"mode": read.split("-")[1], "summary_bits": 4} if read.startswith("glance") else False
     e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, glance=gl, fovea_prefill="dense4", mtp=False)
     g = torch.Generator().manual_seed(1)
     prompt = torch.randint(1000, 50000, (2600,), generator=g).tolist()
@@ -170,6 +169,6 @@ def test_dense4_prefill_matches_torch_reference(read, attn, monkeypatch):
         toks.append(int(e.pick[0]))
         e.step(toks[-1])
     assert all(0 <= t < e.V for t in toks)
-    del e
+    e = None                     # (not del: e is referenced in a nested scope; Cython-compiled tests)
     gc.collect()
     torch.cuda.empty_cache()

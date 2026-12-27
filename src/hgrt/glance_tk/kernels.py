@@ -1,11 +1,9 @@
-"""[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/kernels.py at 52eec8a (feat/compressed-prefill).
-Changes for HgRT's compressed prefill, marked "HgRT": a chunk-start retirement rule (runtime arg cs >= 0: every row
-of the call reads the pages / exact region of position cs, the llama.cpp profile v3 chunk rule; cs = -1: the row's own
-position, the source behaviour) in _elem / band_k / band_counts; the codec import is HgRT's shim (glance_tk/codec.py).
-Ported from Pipeline 9222be6 (fix/block-determinism): DETERMINISTIC, the refinement lists sorted per unit and the
-backward's pairs placed by a stable sort, so the block read is bit-identical run to run.]
+"""[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/kernels.py
+at perf/glance-kernels 50afcc1, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
+Never fork kernel changes here.]
 
-Glance + FoveaKV 2+2+2 training read for Mercurius MLA attention: Triton forward and backward kernels.
+Glance + FoveaKV nested-code training read for Mercurius MLA attention (CB4 2+2, the default, or CB6 2+2+2):
+Triton forward and backward kernels.
 
 Ported from FoveaKV-paper-work (branch work, commit a942963): tools/glance_mla_triton.py (kernels and host code), with
 the helpers it reused from tools/glance_train_triton.py (inverse_index), tools/glance_mem_triton.py (int8 stochastic-
@@ -18,7 +16,11 @@ band_counts). The design is the paper repo's MLA_KERNELS_2026-12-07.md. Changes 
     subset), one histogram and two boundary bins per unit (bnd2_k), exact boundary resolution on the host. A depth
     cap removes the levels above it and does not change the sets below it. `levels` maps refinement levels to
     refined reads (1 = 4 bits: c + p2, 2 = 6 bits: c + p2 + p3), so the nestings [2, 2, 2], [2, 2] and [2, 4] use
-    the same kernels; one compiled variant serves every cap and nesting.
+    the same kernels; one compiled variant serves every cap and nesting of a codebook.
+  * the codebook of the codes (codec.CODEBOOKS): CB4 (NestedCodebook(4, 2), the default; 2 planes, refined read 1 =
+    the 16 fine levels, no third plane stored or read) or CB6 (NestedCodebook(6, 2); 3 planes). The page / band passes
+    read the 2-bit plane through the codebook's coarse LUT only; the refinement kernels take the plane count as
+    constexpr NPL (2 / 3), so a CB6 read compiles to the same code as before the CB4 option.
   * a token map for the page kernels (Glance's clustered pages: layout page p holds tokens tmap[128 p : 128 p + 128]).
   * the number of exact sinks is a parameter (constexpr SINKS, 0..128).
   * the exact recent tokens follow a window rule (constexpr TAIL, codec.exact_from): 1 = the native runtime's
@@ -113,9 +115,114 @@ ATOM_SEM = "relaxed"
 # (PG_IMPL "block": the output / dq rows are owned by one program, no fp32 atomics) forward and backward are bit for bit
 # the same run to run. The rows path (pg_k) keeps its fp32 output / gradient atomics. False = before (unordered).
 DETERMINISTIC = os.environ.get("GLANCE_DETERMINISTIC", "1") != "0"
+# The refinement (2026-12-20, the reference formulation): every token is read once, at the precision it was selected
+# for: the page / band passes skip the listed tokens (bitmap, _listed), ref_fwd_k reads them refined with its own
+# running max, and the two parts merge by the standard softmax combine (_fwd_out). Before, the refinement was a
+# correction of the coarse read (lse = lse_c + log1p(corr), corr = sum over the listed tokens of p_r - p_c): when the
+# listed tokens held most of the coarse mass, 1 + corr was a small difference of fp32 / fp16 terms (errors up to 7x,
+# NaN at 1 + corr <= 0), and 0.5-49 % of the units needed the exact re-read.
+
+
+# Selection precision (2026-12-25). The selection passes (0 stats lse_c, 1 rank histogram, 2 refinement lists) of the
+# page and band kernels ranked from fp16 tensor-core logits: fp16 rotated queries x fp16 decoded keys (2^-11 relative
+# per operand), while the reference (reference.mla_reference) ranks fp32 queries against the code levels. The code
+# levels are fp16 by definition (codec: (mu + gain lut).half()), so the coded keys are exact in the kernels; the
+# queries (fp32 in the training wrapper) and the exact rows (fp32 rotated) are not. Near the top-n_k boundary two
+# tokens whose rank gap is below the queries' rounding can swap (the CB4 default {4: 0.10}: layer test gradients up to
+# 1.2e-2 off; budget 1.0 tight). "x3": those passes add the 2^11-scaled fp16 lo parts (x = hi + lo / 2^11) of the
+# queries (against the fp16 coded keys: q.k = qh.k + ql.k / 2^11, one more dot) and, for the exact rows, of both
+# operands (hi.hi + (hi.lo + lo.hi) / 2^11): fp32-level logits, so the rank, bins, boundary candidates and lse_c follow
+# the reference's scores. The output / gradient passes (3, 4) and the refined reads are unchanged. "fp16" = before.
+SEL_PREC = os.environ.get("GLANCE_SEL_PREC", "x3")
+# Band tiles (band_k SKIPC): a token tile with no coded (row, token) element skips the code decode and coded dots, one
+# with no exact element the exact loads and dots (the band's window tiles are all exact, page 0's tiles all one kind):
+# the same values. False = both parts of every tile (before 2026-12-25).
+BAND_SKIPC = os.environ.get("GLANCE_BAND_SKIPC", "0") != "0"
+# The refinement read (ref_fwd_k HOLDV): the refined values of a tile's NC latent chunks are kept from the score loop
+# instead of decoded again for P V (the same values; more registers). False = decoded twice (before 2026-12-25).
+REF_HOLDV = os.environ.get("GLANCE_REF_HOLDV", "0") != "0"
+# Combine guard redo (_fwd_out): "rows" = only the rows holding a unit outside [REF_DEN_LO, REF_DEN_HI] are read again
+# (their refinement units, row blocks and band blocks; the other rows keep their first combine, which the full redo
+# recomputes to the same values: the passes are deterministic per row); "all" = every row again (before 2026-12-25).
+# "rows" needs PG_IMPL "block" (the rows path falls back to "all").
+GUARD_REDO = os.environ.get("GLANCE_GUARD_REDO", "rows")
+# List statistics of mla_fwd (state[2][3]: need, per_level, listed). True: python ints (three host syncs per call,
+# before 2026-12-25 always). False: the same counts as 0-d device tensors (int() / += of them syncs only where a caller
+# reads them; inference callers that never read them keep the GPU queue full).
+LIST_STATS = os.environ.get("GLANCE_LIST_STATS", "1") != "0"
+LO_SC = 2048.0                             # lo parts are scaled by 2^11 (kept in fp16's normal range)
+# Chunk-start retirement rule (OPTION, ex["cs"] >= 0; absent or -1 = every row its own position, the training read):
+# every row of the call reads the pages and the exact region of position cs (npg = max(0, (cs - 128) // 128) complete
+# pages through the selection, [npg * 128, row] exactly), as HgRT's compressed prefill (llama.cpp profile v3 chunk
+# rule; before 2026-12-25 HgRT patched it into its vendored copy). The caller's selection must use the same npg for
+# every row (selector.select_pages with npg of cs; base_lse over page 0 and [npg * 128, row]) and the exact buffers
+# start at npg * 128. Read in _elem, band_k (window start), band_counts and _unit_set; a runtime argument (no
+# recompile).
+
+
+# Pass timing (profiling only): GLANCE_PASS_TIMES=1 (or PASS_TIMES = [] at run time) records CUDA events around every
+# page / band pass, the segment decodes, the refinement read and the list build of mla_fwd; pass_times() sums them per
+# name (it synchronises; nothing inside mla_fwd does). None = off (no events).
+PASS_TIMES = [] if os.environ.get("GLANCE_PASS_TIMES", "0") != "0" else None
+
+
+class _Span:
+    __slots__ = ("name", "e0")
+
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        if PASS_TIMES is not None:
+            self.e0 = torch.cuda.Event(enable_timing=True)
+            self.e0.record()
+        return self
+
+    def __exit__(self, *exc):
+        if PASS_TIMES is not None:
+            e1 = torch.cuda.Event(enable_timing=True)
+            e1.record()
+            PASS_TIMES.append((self.name, self.e0, e1))
+
+
+def pass_times(reset=True):
+    """{span name: (total ms, count)} of the recorded spans (synchronises), then cleared (reset)."""
+    if not PASS_TIMES:
+        return {}
+    torch.cuda.synchronize()
+    out = {}
+    for name, a, b in PASS_TIMES:
+        t, c = out.get(name, (0.0, 0))
+        out[name] = (t + a.elapsed_time(b), c + 1)
+    if reset:
+        PASS_TIMES.clear()
+    return out
+
+
+def sel_x3():
+    if SEL_PREC not in ("x3", "fp16"):
+        raise ValueError(f"GLANCE_SEL_PREC must be 'x3' or 'fp16', got {SEL_PREC!r}")
+    return SEL_PREC == "x3"
+
+
+def split_lo(x, hi):
+    """lo part of the fp32 tensor x whose fp16 hi part is hi: ((x - hi) * 2^11) in fp16 (host side)."""
+    return ((x.float() - hi.float()) * LO_SC).half()
 
 
 # ------------------------------------------------------------------------------------------------ shared helpers
+@triton.jit
+def _lo16(x, hi):
+    """lo part of the fp32 tile x with fp16 hi part hi: ((x - hi) * 2^11) in fp16 (x = hi + lo / 2^11)."""
+    return ((x - hi.to(tl.float32)) * 2048.0).to(tl.float16)
+
+
+@triton.jit
+def _dot3c(ah, al, bh, bl):
+    """The x3 correction of a b^T (a (M, K), b (N, K) as fp16 hi + 2^11-scaled lo): (ah bl^T + al bh^T) / 2^11."""
+    return (tl.dot(ah, tl.trans(bl)) + tl.dot(al, tl.trans(bh))) * (1.0 / 2048.0)
+
+
 def mix_seed(*parts):
     """Per-launch stochastic-rounding seed from (step, layer, segment, kernel tag, ...): a 64-bit mix folded to 31
     bits, so (seed, counter) pairs do not repeat across writes of the same element."""
@@ -263,7 +370,7 @@ def _elem(ipos, t, p0role, T, SINKS: tl.constexpr, TAIL: tl.constexpr = 1, cs=-1
     TAIL 1 (runtime) every token from npg * 128 on (the whole partial region: the runtime's unretired tail), TAIL 0
     (sliding) the 128 most recent."""
     npg = tl.maximum((ipos + 1 - 128) // 128, 0)
-    if cs >= 0:                                     # HgRT: chunk-start rule, the pages of position cs for every row
+    if cs >= 0:                                     # chunk-start rule (ex['cs']): the pages of position cs for every row
         npg = tl.maximum((cs - 128) // 128, 0) + 0 * ipos
     live = (t[None, :] <= ipos[:, None]) & (t[None, :] < T)
     if p0role:
@@ -302,7 +409,7 @@ def band_counts(qpos0, n, psel, dev, sinks=0, rule="runtime", cs=-1):
     excluded here, counted with the band) x 128 + page 0's coded tokens + the window region's coded tokens."""
     i = qpos0 + torch.arange(n, device=dev)
     npg = ((i + 1 - 128) // 128).clamp_min(0)
-    if cs >= 0:                                     # HgRT: chunk-start rule
+    if cs >= 0:                                     # chunk-start rule (ex['cs'])
         npg = torch.full_like(i, max(0, (cs - 128) // 128))
     if rule == "runtime":           # the whole partial region is exact; page 0 is coded once retired (npg >= 1)
         p0 = (torch.clamp(npg * 128, max=128) - sinks).clamp_min(0)                       # sinks <= t < min(128, npg*128)
@@ -326,14 +433,27 @@ def band_counts(qpos0, n, psel, dev, sinks=0, rule="runtime", cs=-1):
 # hoisted with all NC chunks live). pg_dkv_k / band_dkv_k hold the decoded tile across row blocks when it fits the
 # shared memory (HOLD), else re-decode it per row block (_hold_launch); both give the same arithmetic.
 @triton.jit
-def _codes(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, W: tl.constexpr, CM: tl.constexpr = CD):
+def _codes(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, W: tl.constexpr, CM: tl.constexpr = CD,
+           SD: tl.constexpr = False, sd_ptr=None, sdo=0, x=None):
     """Coarse code fields of tokens tok (BN,) in chunk ch of a chunk-major code store (nch, T, W/4) of W-wide chunks:
-    mu (BN, W) fp32, gain (BN, 1) fp32, 2-bit code (BN, W) int32 (masked tokens: all zero)."""
+    mu (BN, W) fp32, gain (BN, 1) fp32, 2-bit code (BN, W) int32 (masked tokens: all zero).
+    SD (strided store, code_strides): the code bytes of index x (BN,) (the token, or its slot in a page-record store)
+    at (x // 128) cP + (x % 128) cT + ch cC, its gain code at (x // 128) gP + (x % 128) gT + ch gC, with
+    [cP, cT, cC, gP, gT, gC] = sd[sdo : sdo + 6]; the same bytes as the chunk-major store holds."""
     dd = tl.arange(0, W)
     m2 = okt[:, None]
-    byte = tl.load(c_ptr + (ch * T + tok[:, None]) * (W // 4) + (dd // 4)[None, :], mask=m2, other=0, cache_modifier=CM)
+    if SD:
+        xb = x // 128
+        xr = x % 128
+        co = xb * tl.load(sd_ptr + sdo) + xr * tl.load(sd_ptr + sdo + 1) + ch * tl.load(sd_ptr + sdo + 2)
+        go = xb * tl.load(sd_ptr + sdo + 3) + xr * tl.load(sd_ptr + sdo + 4) + ch * tl.load(sd_ptr + sdo + 5)
+        byte = tl.load(c_ptr + co[:, None] + (dd // 4)[None, :], mask=m2, other=0, cache_modifier=CM)
+        gi = tl.load(g_ptr + go, mask=okt, other=0, cache_modifier=CM).to(tl.int32)
+    else:
+        byte = tl.load(c_ptr + (ch * T + tok[:, None]) * (W // 4) + (dd // 4)[None, :], mask=m2, other=0,
+                       cache_modifier=CM)
+        gi = tl.load(g_ptr + ch * T + tok, mask=okt, other=0, cache_modifier=CM).to(tl.int32)
     code = ((byte >> ((dd % 4) * 2).to(tl.uint8)[None, :]) & 3).to(tl.int32)
-    gi = tl.load(g_ptr + ch * T + tok, mask=okt, other=0, cache_modifier=CM).to(tl.int32)
     gain = tl.load(glut_ptr + ch * GN_C + gi, mask=okt, other=0.0, cache_modifier=CM)
     mu = tl.load(mu_ptr + (ch * npg + tok[:, None] // PAGE_C) * W + dd[None, :], mask=m2, other=0.0,
                  cache_modifier=CM).to(tl.float32)
@@ -346,25 +466,39 @@ def _lv(code, L0, L1, L2, L3):
 
 
 @triton.jit
-def _dec(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, L0, L1, L2, L3, W: tl.constexpr, CM: tl.constexpr = CD):
+def _dec(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, L0, L1, L2, L3, W: tl.constexpr, CM: tl.constexpr = CD,
+         SD: tl.constexpr = False, sd_ptr=None, sdo=0, x=None):
     """Coarse fp16 read (shrink LUT L0..L3) of chunk ch of tokens tok: (BN, W)."""
-    mu, gn, cd = _codes(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, W, CM)
+    mu, gn, cd = _codes(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, W, CM, SD, sd_ptr, sdo, x)
     return (mu + gn * _lv(cd, L0, L1, L2, L3)).to(tl.float16)
 
 
 @triton.jit
-def _ref_idx(c_ptr, p2_ptr, p3_ptr, tok, okt, lev, T, ch, W: tl.constexpr, CM: tl.constexpr = CD):
-    """Index into the combined refined table [l4 (16) | l6 (64)] for level lev (1: 4-bit, 2: 6-bit) of tokens tok,
-    chunk ch (BN, W)."""
+def _ref_idx(c_ptr, p2_ptr, p3_ptr, tok, okt, lev, T, ch, W: tl.constexpr, NPL: tl.constexpr,
+             CM: tl.constexpr = CD, SD: tl.constexpr = False, sd_ptr=None, sdo=0, x=None):
+    """Index into the refined table lr of tokens tok, chunk ch (BN, W). NPL = 3 (CB6): lr = [l4 (16) | l6 (64)],
+    level lev 1 = 4-bit (i6 >> 2), 2 = 6-bit (16 + i6). NPL = 2 (CB4): lr = l4 (the 16 fine levels), index
+    i4 = c << 2 | p2 (level 1, the only refined read; p3_ptr is not read)."""
     dd = tl.arange(0, W)
     m2 = okt[:, None]
-    base = (ch * T + tok[:, None]) * (W // 4) + (dd // 4)[None, :]
+    if SD:                              # plane 1 at index x (_codes), refinement planes by token at sd[sdo + 6 : + 9]
+        cb = ((x // 128) * tl.load(sd_ptr + sdo) + (x % 128) * tl.load(sd_ptr + sdo + 1)
+              + ch * tl.load(sd_ptr + sdo + 2))[:, None] + (dd // 4)[None, :]
+        base = ((tok // 128) * tl.load(sd_ptr + sdo + 6) + (tok % 128) * tl.load(sd_ptr + sdo + 7)
+                + ch * tl.load(sd_ptr + sdo + 8))[:, None] + (dd // 4)[None, :]
+    else:
+        base = (ch * T + tok[:, None]) * (W // 4) + (dd // 4)[None, :]
+        cb = base
     sh = ((dd % 4) * 2).to(tl.uint8)[None, :]
-    c = ((tl.load(c_ptr + base, mask=m2, other=0, cache_modifier=CM) >> sh) & 3).to(tl.int32)
+    c = ((tl.load(c_ptr + cb, mask=m2, other=0, cache_modifier=CM) >> sh) & 3).to(tl.int32)
     a2 = ((tl.load(p2_ptr + base, mask=m2, other=0, cache_modifier=CM) >> sh) & 3).to(tl.int32)
-    a3 = ((tl.load(p3_ptr + base, mask=m2, other=0, cache_modifier=CM) >> sh) & 3).to(tl.int32)
-    i6 = (c << 4) | (a2 << 2) | a3
-    return tl.where(lev[:, None] == 2, 16 + i6, i6 >> 2)
+    if NPL == 3:
+        a3 = ((tl.load(p3_ptr + base, mask=m2, other=0, cache_modifier=CM) >> sh) & 3).to(tl.int32)
+        i6 = (c << 4) | (a2 << 2) | a3
+        ix = tl.where(lev[:, None] == 2, 16 + i6, i6 >> 2)
+    else:
+        ix = (c << 2) | a2
+    return ix
 
 
 @triton.jit
@@ -438,6 +572,15 @@ def _unit_vec(v, RS: tl.constexpr, BM: tl.constexpr):
 
 
 @triton.jit
+def _listed(xm_ptr, uid, tok, okt, XW):
+    """(BM, BN) bool: token tok[j] is in the refinement list of unit uid[i] (xm: (units, XW) int32 bitmap of the
+    listed tokens). The page / band passes leave these tokens to the refinement kernels: each token is read once, at
+    the precision it was selected for (no coarse read subtracted again)."""
+    w = tl.load(xm_ptr + uid[:, None] * XW + (tok[None, :] >> 5), mask=okt[None, :], other=0)
+    return ((w >> (tok[None, :] & 31)) & 1) != 0
+
+
+@triton.jit
 def _mmT(a, b, USE_DOT: tl.constexpr):
     """a (M, K) @ b (N, K)^T -> (M, N) fp32; tensor cores when M >= 16, else (one head per unit) fp32 products."""
     if USE_DOT:
@@ -491,15 +634,19 @@ def _put_ng(dir_ptr, tok, okt, x, NG: tl.constexpr):
 @triton.jit
 def pg_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr, tmap_ptr, ptr_ptr, rows_ptr, slot_ptr,
          lse_ptr, dd_ptr, pm_ptr, pl_ptr, hist_ptr, bnd_ptr, lptr_ptr, lfill_ptr, ltok_ptr, llev_ptr, cptr_ptr,
-         cfill_ptr, ctok_ptr, cval_ptr, cpos_ptr, o_ptr, o2_ptr,
-         n, T, npg, P, MAXS, scale, inv_w, ln4, lnrs, K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3,
+         cfill_ptr, ctok_ptr, cval_ptr, cpos_ptr, o_ptr, o2_ptr, xm_ptr, lu_ptr,
+         n, T, npg, P, MAXS, scale, inv_w, ln4, lnrs, K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3, XW,
+         qlo_ptr, qrlo_ptr,
          H: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr, DR: tl.constexpr, BR: tl.constexpr,
          BN: tl.constexpr, MODE: tl.constexpr, HS: tl.constexpr, RS: tl.constexpr, AGG: tl.constexpr = 0,
-         NBC: tl.constexpr = 1024, z0=0, lv1=1, lv2=2, NSPLIT: tl.constexpr = 1, SEM: tl.constexpr = SEM_DEF):
+         NBC: tl.constexpr = 1024, z0=0, lv1=1, lv2=2, NSPLIT: tl.constexpr = 1, SEM: tl.constexpr = SEM_DEF,
+         EXCL: tl.constexpr = False, X3: tl.constexpr = False):
     """One program per page and row share (grid (P, NSPLIT): program (p, s) takes the page's row blocks s, s + NSPLIT,
     ...; every row block is computed and stored on its own, so the split changes the schedule only); the page's inverse-index entries are page units u (HS = H: u = row, all heads; HS = 1:
     u = head * n + row, one head), BR units per chunk -> BM = BR * HS (head, row) pairs that share every decoded tile.
-    Refinement units (MODE 1, 2): runs of RS heads (RS = HS, or RS = 1 inside an HS = H unit), unit id (h // RS) * n + row."""
+    Refinement units (MODE 1, 2): runs of RS heads (RS = HS, or RS = 1 inside an HS = H unit), unit id (h // RS) * n + row.
+    X3 (SEL_PREC "x3"): modes 0-2 take the logits at fp32 level from the queries' lo parts qlo / qrlo."""
+    XS: tl.constexpr = X3 and MODE <= 2
     p = tl.program_id(0)
     e0 = tl.load(ptr_ptr + p)
     cnt = tl.load(ptr_ptr + p + 1) - e0
@@ -517,6 +664,8 @@ def pg_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr,
         grp = hd // (H // NG)
         mrow = row * H + hd
         qq = tl.load(qr_ptr + mrow[:, None] * DR + offs_r[None, :], mask=ok[:, None], other=0.0)
+        if XS:
+            qqlo = tl.load(qrlo_ptr + mrow[:, None] * DR + offs_r[None, :], mask=ok[:, None], other=0.0)
         if MODE == 4:
             lse = tl.load(lse_ptr + mrow, mask=ok, other=float("inf"))
             dd = tl.load(dd_ptr + mrow, mask=ok, other=0.0)
@@ -535,21 +684,31 @@ def pg_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr,
         l_i = tl.zeros([BM], tl.float32)
         acc = _zeros(BM, NC)
         acc2 = tl.zeros([BM, DR], tl.float32)
+        if EXCL:
+            xuid = (hd // RS) * n + row                                  # refinement unit of every (head, row)
         for j in range(0, PAGE_C, BN):
             tok = tl.load(tmap_ptr + p * PAGE_C + j + offs_n)          # layout page p -> its tokens
             okt = tok < T
-            kr = _dec(rc, rg, rglut, rmu, tok, okt, T, npg, 0, R0, R1, R2, R3, DR)
+            mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tok, okt, T, npg, 0, DR)
+            krf = mur + gnr * _lv(cdr, R0, R1, R2, R3)
+            kr = krf.to(tl.float16)                                     # = _dec(rc, ..., R0 .. R3, DR)
             mj = mrow + z0 * j                    # = mrow; loop-variant, so the NC query chunks are not all held
             raw = tl.zeros([BM, BN], tl.float32)
             dp = tl.zeros([BM, BN], tl.float32)
             for c in tl.static_range(NC):
                 q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
                 mu, gn, cd = _codes(lc, lg, lglut, lmu, tok, okt, T, npg, c, 128)
-                raw += tl.dot(q, tl.trans((mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)))
+                kf = mu + gn * _lv(cd, K0, K1, K2, K3)
+                kh = kf.to(tl.float16)
+                raw += tl.dot(q, tl.trans(kh))
+                if XS:                            # coded keys are fp16 by definition (codec levels): query lo only
+                    raw += tl.dot(_ldr(qlo_ptr, mj, ok, c * 128, DL, 128), tl.trans(kh)) * (1.0 / 2048.0)
                 if MODE == 4:
                     do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
                     dp += tl.dot(do, tl.trans((mu + gn * _lv(cd, V0, V1, V2, V3)).to(tl.float16)))
             raw += tl.dot(qq, tl.trans(kr))
+            if XS:
+                raw += tl.dot(qqlo, tl.trans(kr)) * (1.0 / 2048.0)
             irt = tl.load(ir_ptr + tok[None, :] * NG + grp[:, None])
             s = raw * irt * scale
             if MODE == 0:
@@ -573,7 +732,11 @@ def pg_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr,
                     tl.store(cval_ptr + cp + cpos, rank, mask=cm)
                     tl.store(cpos_ptr + cp + cpos, tl.where(b < Bb, pos, -1), mask=cm)
             if MODE == 3:
-                pr = tl.exp(s - lse[:, None]).to(tl.float16)
+                pr = tl.exp(s - lse[:, None])
+                if EXCL:                                                # listed tokens: the refinement's
+                    pr = tl.where(_listed(xm_ptr, xuid, tok, okt & (tok >= 0), XW) & ok[:, None], 0.0, pr)
+                    l_i += tl.sum(pr, 1)
+                pr = pr.to(tl.float16)
                 new = ()
                 for c in tl.static_range(NC):
                     v = _dec(lc, lg, lglut, lmu, tok, okt, T, npg, c, V0, V1, V2, V3, 128, CA)
@@ -581,6 +744,8 @@ def pg_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr,
                 acc = new
             if MODE == 4:
                 pr = tl.exp(s - lse[:, None])
+                if EXCL:
+                    pr = tl.where(_listed(xm_ptr, xuid, tok, okt & (tok >= 0), XW) & ok[:, None], 0.0, pr)
                 ds = (pr * (dp - dd[:, None]) * scale * irt).to(tl.float16)
                 new = ()
                 for c in tl.static_range(NC):
@@ -594,17 +759,19 @@ def pg_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr,
             tl.store(pl_ptr + o_, l_i, mask=ok)
         if MODE == 3 or MODE == 4:
             _st_lat(o_ptr, mrow, ok, acc, DL, NC, True, SEM)
+        if MODE == 3 and EXCL:
+            tl.atomic_add(lu_ptr + mrow, l_i, mask=ok, sem=SEM)
         if MODE == 4:
             tl.atomic_add(o2_ptr + mrow[:, None] * DR + offs_r[None, :], acc2, mask=ok[:, None], sem=SEM)
 
 
 @triton.jit
 def pg_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_ptr, tmap_ptr, ptr_ptr, rows_ptr, lse_ptr,
-             dd_ptr, ac, sc_, ar, sr_, sbc, sbr, dir_ptr, seg0, Lseg, n, T, npg, scale, seed,
-             K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3,
+             dd_ptr, ac, sc_, ar, sr_, sbc, sbr, dir_ptr, xm_ptr, seg0, Lseg, n, T, npg, scale, seed,
+             K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3, XW,
              H: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr, DR: tl.constexpr, BR: tl.constexpr,
              BN: tl.constexpr, HS: tl.constexpr, ACC32: tl.constexpr = False, QB: tl.constexpr = 8, DROP: tl.constexpr = False, dscale=1.0,
-             HOLD: tl.constexpr = True, z0=0):
+             HOLD: tl.constexpr = True, z0=0, RS: tl.constexpr = 1, EXCL: tl.constexpr = False):
     """Coarse-read dc (key path + value path of the latent), dk_rope, d inv_r per page; one deposit per page tile.
     Every tile serves all (head, row) pairs of the page's units (latent chunks decoded per row block)."""
     p = tl.program_id(0)
@@ -647,6 +814,8 @@ def pg_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_
             raw += tl.dot(qq, tl.trans(kr))
             irt = tl.load(ir_ptr + tok[None, :] * NG + grp[:, None])
             pr = tl.exp(raw * irt * scale - lse[:, None])
+            if EXCL:
+                pr = tl.where(_listed(xm_ptr, (hd // RS) * n + row, tok, okt, XW) & ok[:, None], 0.0, pr)
             dsn = pr * (dp - dd[:, None]) * scale                                # d loss / d (inv_r * raw)
             ds = (dsn * irt).to(tl.float16)
             pt = tl.trans(pr.to(tl.float16))
@@ -669,14 +838,29 @@ def pg_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, ir_
 @triton.jit
 def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l, xx_l, xs_r, xx_r, ir_ptr,
            lse_ptr, dd_ptr, pm_ptr, pl_ptr, hist_ptr, bnd_ptr, lptr_ptr, lfill_ptr, ltok_ptr, llev_ptr, cptr_ptr,
-           cfill_ptr, ctok_ptr, cval_ptr, cpos_ptr, o_ptr, o2_ptr,
+           cfill_ptr, ctok_ptr, cval_ptr, cpos_ptr, o_ptr, o2_ptr, xm_ptr, lu_ptr,
            n, T, npg, qpos0, x0, LX, MAXS, scale, inv_w, ln4, lnrs, K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3,
+           XW, qlo_ptr, qrlo_ptr, xsl_lo, xxl_lo, xsr_lo, xxr_lo,
            H: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr, DR: tl.constexpr, BR: tl.constexpr,
            BN: tl.constexpr, MODE: tl.constexpr, RS: tl.constexpr, AGG: tl.constexpr = 0, NBC: tl.constexpr = 1024,
-           SINKS: tl.constexpr = 0, z0=0, lv1=1, lv2=2, TAIL: tl.constexpr = 1, cs=-1):
+           SINKS: tl.constexpr = 0, z0=0, lv1=1, lv2=2, TAIL: tl.constexpr = 1, EXCL: tl.constexpr = False,
+           X3: tl.constexpr = False, bix_ptr=None, rmask_ptr=None, BIX: tl.constexpr = False,
+           SKIPC: tl.constexpr = False, sd_ptr=None, cix_ptr=None, SD: tl.constexpr = False,
+           CIX: tl.constexpr = False, cs=-1):
     """Row blocks (BR rows x all H heads); refinement units = runs of RS heads of a row (RS = H shared, 1 per head).
-    z0 = 0 (as in pg_k): query / output-gradient rows are re-read per tile, not hoisted out of the tile loop."""
-    rb = tl.program_id(0)
+    BIX: the program's row block is bix[program] and only rows with rmask[row] != 0 are read / written (a guard redo).
+    SKIPC: a token tile none of whose (row, token) elements is a coded one (all exact or excluded) skips the code
+    decode and the coded dots, and a tile with no exact element the exact loads and dots (raw = where(ex, rawx, rawc)
+    picks the other one there; the same values).
+    z0 = 0 (as in pg_k): query / output-gradient rows are re-read per tile, not hoisted out of the tile loop.
+    X3 (SEL_PREC "x3"): modes 0-2 take the logits at fp32 level from the lo parts of the queries (qlo / qrlo) and of
+    the exact rows (xs*_lo / xx*_lo, exact_bufs lo=True)."""
+    XS: tl.constexpr = X3 and MODE <= 2
+    SK: tl.constexpr = SKIPC and MODE <= 3
+    if BIX:
+        rb = tl.load(bix_ptr + tl.program_id(0))
+    else:
+        rb = tl.program_id(0)
     NC: tl.constexpr = DL // 128
     BM: tl.constexpr = BR * H
     offs_m = tl.arange(0, BM)
@@ -686,9 +870,13 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
     grp = hd // (H // NG)
     row = rb * BR + offs_m // H
     ok = row < n
+    if BIX:
+        ok = ok & (tl.load(rmask_ptr + tl.where(ok, row, 0), mask=ok, other=0) != 0)
     mrow = tl.where(ok, row, 0) * H + hd
     ipos = qpos0 + row
     qq = tl.load(qr_ptr + mrow[:, None] * DR + offs_r[None, :], mask=ok[:, None], other=0.0)
+    if XS:
+        qqlo = tl.load(qrlo_ptr + mrow[:, None] * DR + offs_r[None, :], mask=ok[:, None], other=0.0)
     if MODE == 0:
         lse = tl.zeros([BM], tl.float32)
     else:
@@ -712,7 +900,7 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
     i_lo = qpos0 + rb * BR
     i_hi = tl.minimum(qpos0 + rb * BR + BR - 1, qpos0 + n - 1)
     w_lo = tl.maximum(tl.maximum((i_lo + 1 - 128) // 128, 0) * 128, 128)
-    if cs >= 0:                                     # HgRT: chunk-start rule
+    if cs >= 0:                                     # chunk-start rule (ex['cs'])
         w_lo = tl.maximum(tl.maximum((cs - 128) // 128, 0) * 128, 128)
     n_p0 = PAGE_C // BN
     n_w = tl.maximum((i_hi + 1 - w_lo + BN - 1) // BN, 0)
@@ -723,27 +911,76 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
         okt = t < T
         tl_ = tl.where(okt, t, 0)
         mj = mrow + z0 * jj                       # = mrow; loop-variant, so the NC query chunks are not all held
-        krc = _dec(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, R0, R1, R2, R3, DR)
-        krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
-        inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
-        inc = inc & ok[:, None]
-        irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
-        rawc = tl.zeros([BM, BN], tl.float32)
-        rawx = tl.zeros([BM, BN], tl.float32)
-        dpc = tl.zeros([BM, BN], tl.float32)
-        dpx = tl.zeros([BM, BN], tl.float32)
-        for c in tl.static_range(NC):
-            q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
-            mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128)
-            kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)   # exact latent (key = value)
-            rawc += tl.dot(q, tl.trans((mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)))
-            rawx += tl.dot(q, tl.trans(kx))
-            if MODE == 4:
-                do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
-                dpc += tl.dot(do, tl.trans((mu + gn * _lv(cd, V0, V1, V2, V3)).to(tl.float16)))
-                dpx += tl.dot(do, tl.trans(kx))
-        rawc += tl.dot(qq, tl.trans(krc))
-        rawx += tl.dot(qq, tl.trans(krx))
+        if CIX:                                   # plane-1 index of the token (code_strides)
+            xt = tl.load(cix_ptr + tl_, mask=okt, other=0)
+        else:
+            xt = tl_
+        if SK:                                    # SKIPC: only the parts a tile holds (the same arithmetic)
+            inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
+            inc = inc & ok[:, None]
+            irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
+            anyc = tl.sum((inc & ~ex).to(tl.int32)) > 0
+            anyx = tl.sum((inc & ex).to(tl.int32)) > 0
+            rawc = tl.zeros([BM, BN], tl.float32)
+            rawx = tl.zeros([BM, BN], tl.float32)
+            if anyc:
+                mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
+                krc = (mur + gnr * _lv(cdr, R0, R1, R2, R3)).to(tl.float16)
+                for c in tl.static_range(NC):
+                    q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                    mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
+                    kh = (mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)
+                    rawc += tl.dot(q, tl.trans(kh))
+                    if XS:
+                        rawc += tl.dot(_ldr(qlo_ptr, mj, ok, c * 128, DL, 128), tl.trans(kh)) * (1.0 / 2048.0)
+                rawc += tl.dot(qq, tl.trans(krc))
+                if XS:
+                    rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
+            if anyx:
+                krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
+                for c in tl.static_range(NC):
+                    q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                    kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)
+                    rawx += tl.dot(q, tl.trans(kx))
+                    if XS:
+                        rawx += _dot3c(q, _ldr(qlo_ptr, mj, ok, c * 128, DL, 128), kx,
+                                       _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
+                rawx += tl.dot(qq, tl.trans(krx))
+                if XS:
+                    rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
+        else:
+            mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
+            krcf = mur + gnr * _lv(cdr, R0, R1, R2, R3)
+            krc = krcf.to(tl.float16)                                       # = _dec(rc, ..., R0 .. R3, DR)
+            krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
+            inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
+            inc = inc & ok[:, None]
+            irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
+            rawc = tl.zeros([BM, BN], tl.float32)
+            rawx = tl.zeros([BM, BN], tl.float32)
+            dpc = tl.zeros([BM, BN], tl.float32)
+            dpx = tl.zeros([BM, BN], tl.float32)
+            for c in tl.static_range(NC):
+                q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
+                kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)   # exact latent (key = value)
+                kf = mu + gn * _lv(cd, K0, K1, K2, K3)
+                kh = kf.to(tl.float16)
+                rawc += tl.dot(q, tl.trans(kh))
+                rawx += tl.dot(q, tl.trans(kx))
+                if XS:
+                    qlo = _ldr(qlo_ptr, mj, ok, c * 128, DL, 128)
+                    rawc += tl.dot(qlo, tl.trans(kh)) * (1.0 / 2048.0)
+                    rawx += _dot3c(q, qlo, kx, _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
+                if MODE == 4:
+                    do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
+                    dpc += tl.dot(do, tl.trans((mu + gn * _lv(cd, V0, V1, V2, V3)).to(tl.float16)))
+                    dpx += tl.dot(do, tl.trans(kx))
+            rawc += tl.dot(qq, tl.trans(krc))
+            rawx += tl.dot(qq, tl.trans(krx))
+            if XS:
+                rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
+                rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
         raw = tl.where(ex, rawx, rawc)
         s = tl.where(inc, raw * irt * scale, -float("inf"))
         if MODE == 0:
@@ -771,6 +1008,11 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
                 tl.store(cpos_ptr + cp + cpos, tl.where(b < Bb, pos, -1), mask=cm)
         if MODE == 3 or MODE == 4:
             pr = tl.where(inc, tl.exp(s - lse[:, None]), 0.0)
+            if EXCL:                                                    # listed (coded) tokens: the refinement's
+                lsd = _listed(xm_ptr, (hd // RS) * n + tl.where(ok, row, 0), tl_, okt, XW) & ~ex & inc
+                pr = tl.where(lsd, 0.0, pr)
+                if MODE == 3:
+                    l_i += tl.sum(pr, 1)
             if MODE == 3:
                 px = tl.where(ex, pr, 0.0)
                 wc = (pr - px).to(tl.float16)
@@ -792,9 +1034,26 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
                 acc2 += tl.dot(wc, krc) + tl.dot(wx, krx)
             new = ()
             for c in tl.static_range(NC):
-                xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA)
-                kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
-                new = new + (acc[c] + (tl.dot(wc, xc) + tl.dot(wx, kx)),)
+                if SK:                            # a part the tile does not hold has zero weights: its dot is 0
+                    if anyc & anyx:
+                        xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr,
+                                  0, xt)
+                        kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
+                        d_ = tl.dot(wc, xc) + tl.dot(wx, kx)
+                    elif anyc:
+                        d_ = tl.dot(wc, _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA,
+                                             SD, sd_ptr, 0, xt))
+                    elif anyx:
+                        d_ = tl.dot(wx, _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS,
+                                                 CA).to(tl.float16))
+                    else:
+                        d_ = tl.zeros([BM, 128], tl.float32)
+                    new = new + (acc[c] + d_,)
+                else:
+                    xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr, 0,
+                              xt)
+                    kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
+                    new = new + (acc[c] + (tl.dot(wc, xc) + tl.dot(wx, kx)),)
             acc = new
     if MODE == 0:
         o_ = mrow * MAXS + (MAXS - 1)
@@ -802,6 +1061,8 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
         tl.store(pl_ptr + o_, l_i, mask=ok)
     if MODE == 3 or MODE == 4:
         _st_lat(o_ptr, mrow, ok, acc, DL, NC, False, SEM_DEF)
+    if MODE == 3 and EXCL:
+        tl.store(lu_ptr + mrow, tl.load(lu_ptr + mrow, mask=ok, other=0.0) + l_i, mask=ok)
     if MODE == 4:
         optr2 = o2_ptr + mrow[:, None] * DR + offs_r[None, :]
         tl.store(optr2, tl.load(optr2, mask=ok[:, None], other=0.0) + acc2, mask=ok[:, None])
@@ -809,11 +1070,12 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
 
 @triton.jit
 def band_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l, xx_l, xs_r, xx_r, ir_ptr,
-               lse_ptr, dd_ptr, ac, sc_, ar, sr_, sbc, sbr, dir_ptr, seg0, Lseg, n, T, npg, qpos0, x0, LX, w_lo_all,
-               scale, seed, K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3,
+               lse_ptr, dd_ptr, ac, sc_, ar, sr_, sbc, sbr, dir_ptr, xm_ptr, seg0, Lseg, n, T, npg, qpos0, x0, LX,
+               w_lo_all, scale, seed, K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3, XW,
                H: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr, DR: tl.constexpr, BR: tl.constexpr,
                BN: tl.constexpr, ACC32: tl.constexpr = False, QB: tl.constexpr = 8, DROP: tl.constexpr = False, dscale=1.0,
-               HOLD: tl.constexpr = True, SINKS: tl.constexpr = 0, z0=0, TAIL: tl.constexpr = 1):
+               HOLD: tl.constexpr = True, SINKS: tl.constexpr = 0, z0=0, TAIL: tl.constexpr = 1, RS: tl.constexpr = 1,
+               EXCL: tl.constexpr = False):
     """Key-major: tiles 0 .. 128/BN - 1 = page 0 (rows with i >= t); further tiles: the window region from w_lo_all
     (rows i in [t, t + 255])."""
     jj = tl.program_id(0)
@@ -868,6 +1130,8 @@ def band_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, x
             dpx += tl.dot(do, tl.trans(kx))
         raw = tl.where(ex, rawx + tl.dot(qq, tl.trans(krx)), rawc + tl.dot(qq, tl.trans(krc)))
         pr = tl.where(inc, tl.exp(raw * irt0 * scale - lse[:, None]), 0.0)
+        if EXCL:
+            pr = tl.where(_listed(xm_ptr, (hd // RS) * n + tl.where(ok, row, 0), tl_, okt, XW) & ~ex & inc, 0.0, pr)
         dp = tl.where(ex, dpx, dpc)
         dsn = pr * (dp - dd[:, None]) * scale
         ds = (dsn * irt0).to(tl.float16)
@@ -889,11 +1153,11 @@ def band_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, x
 # ------------------------------------------------------------------------------------------------ refinement
 @triton.jit
 def _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, ch, K0, K1, K2, K3, V0, V1, V2, V3,
-             CM: tl.constexpr = CD):
+             NPL: tl.constexpr, CM: tl.constexpr = CD, SD: tl.constexpr = False, sd_ptr=None, x=None):
     """Coarse and refined reads of latent chunk ch of the gathered tokens: key (k_c, k_r) and value (v_c, v_r) from
     one decode of the code fields (unused reads are dead code)."""
-    mu, gn, cd = _codes(lc, lg, lglut, lmu, tok, okt, T, npg, ch, 128, CM)
-    ix = _ref_idx(lc, lp2, lp3, tok, okt, lev, T, ch, 128, CM)
+    mu, gn, cd = _codes(lc, lg, lglut, lmu, tok, okt, T, npg, ch, 128, CM, SD, sd_ptr, 0, x)
+    ix = _ref_idx(lc, lp2, lp3, tok, okt, lev, T, ch, 128, NPL, CM, SD, sd_ptr, 0, x)
     m2 = okt[:, None]
     k_c = (mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)
     k_r = (mu + gn * tl.load(lrk + ix, mask=m2, other=0.0, cache_modifier=CM)).to(tl.float16)
@@ -903,10 +1167,11 @@ def _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, ch, 
 
 
 @triton.jit
-def _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR: tl.constexpr):
+def _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR: tl.constexpr,
+              NPL: tl.constexpr, SD: tl.constexpr = False, sd_ptr=None, x=None):
     """Coarse and refined reads of the RoPE key of the gathered tokens."""
-    rmu_, rgn, rcd = _codes(rc, rg, rglut, rmu, tok, okt, T, npg, 0, DR)
-    rix = _ref_idx(rc, rp2, rp3, tok, okt, lev, T, 0, DR)
+    rmu_, rgn, rcd = _codes(rc, rg, rglut, rmu, tok, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, x)
+    rix = _ref_idx(rc, rp2, rp3, tok, okt, lev, T, 0, DR, NPL, CD, SD, sd_ptr, 9, x)
     r_c = (rmu_ + rgn * _lv(rcd, R0, R1, R2, R3)).to(tl.float16)
     r_r = (rmu_ + rgn * tl.load(rlr + rix, mask=okt[:, None], other=0.0)).to(tl.float16)
     return r_c, r_r
@@ -914,15 +1179,25 @@ def _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, 
 
 @triton.jit
 def ref_fwd_k(ql_ptr, qr_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3, rg, rglut, rmu, lrk, lrv, rlr, ir_ptr,
-              lptr_ptr, ltok_ptr, llev_ptr, lsec_ptr, corr_ptr, racc_ptr, n, T, npg, scale,
+              lptr_ptr, ltok_ptr, llev_ptr, lsec_ptr, mr_ptr, lr_ptr, mlc_ptr, racc_ptr, n, T, npg, scale,
               K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3, mass_ptr,
               H: tl.constexpr, HP: tl.constexpr, RS: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr,
-              DR: tl.constexpr, BN: tl.constexpr, MASS: tl.constexpr = False):
-    """One program per refinement unit u (RS heads: all H of row u, or head u // n of row u % n):
-    corr = sum exp(s_r - lse_c) - exp(s_c - lse_c), racc = the same weights times v_r / v_c
-    (host: lse = lse_c + log1p(corr), o += racc * exp(lse_c - lse)). MASS: a second pass over the unit's list stores
-    mass[slot] = sum over the unit's heads of exp(s_r - lse) per listed pair, lse the final normaliser (coef_mix)."""
-    u = tl.program_id(0)
+              DR: tl.constexpr, BN: tl.constexpr, NPL: tl.constexpr, MASS: tl.constexpr = False,
+              uix_ptr=None, UIX: tl.constexpr = False, HOLDV: tl.constexpr = False, sd_ptr=None, cix_ptr=None,
+              SD: tl.constexpr = False, CIX: tl.constexpr = False):
+    """One program per refinement unit u (UIX: u = uix[program], the units of the rows a guard redo reads again) (RS heads: all H of row u, or head u // n of row u % n), over its listed
+    tokens at their refined reads only (the page / band passes skip them, kernels._listed): the softmax part of the
+    refined tokens with its own running max, mr = max s_r, lr = sum exp(s_r - mr), racc = sum exp(s_r - mr) v_r
+    (unnormalised), merged with the page / band part by the standard combine (_fwd_out). mlc = sum exp(s_c - lse_c)
+    of the listed tokens' coarse reads (only to place the page / band pass's offset; never subtracted).
+    MASS: instead, mass[slot] = sum over the unit's heads of exp(s_r - lse) per listed pair, lse (lsec_ptr) the final
+    normaliser (coef_mix).
+    HOLDV: the refined values v_r of the tile's NC chunks are kept from the score loop (one decode of the code fields
+    per tile and chunk) instead of decoded again for P V (the same expression, the same values)."""
+    if UIX:
+        u = tl.load(uix_ptr + tl.program_id(0))
+    else:
+        u = tl.program_id(0)
     NC: tl.constexpr = DL // 128
     USE_DOT: tl.constexpr = HP >= 16
     offs_g = tl.arange(0, HP)
@@ -936,7 +1211,9 @@ def ref_fwd_k(ql_ptr, qr_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3, rg, rg
     lse = tl.load(lsec_ptr + mrow, mask=okg, other=0.0)
     l0 = tl.load(lptr_ptr + u)
     l1 = tl.load(lptr_ptr + u + 1)
-    corr = tl.zeros([HP], tl.float32)
+    m_i = tl.full([HP], -float("inf"), tl.float32)
+    l_i = tl.zeros([HP], tl.float32)
+    mlc = tl.zeros([HP], tl.float32)
     acc = _zeros(HP, NC)
     for j in range(l0, l1, BN):
         okt = (j + offs_n) < l1
@@ -944,53 +1221,58 @@ def ref_fwd_k(ql_ptr, qr_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3, rg, rg
         okt = okt & (tok >= 0)                                      # holes: boundary candidates not taken
         tok = tl.maximum(tok, 0)
         lev = tl.load(llev_ptr + j + offs_n, mask=okt, other=1).to(tl.int32)
-        r_c, r_r = _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR)
+        if CIX:                                                     # plane-1 index of the token (code_strides)
+            xt = tl.load(cix_ptr + tok, mask=okt, other=0)
+        else:
+            xt = tok
+        r_c, r_r = _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR, NPL,
+                             SD, sd_ptr, xt)
         raw_c = tl.zeros([HP, BN], tl.float32)
         raw_r = tl.zeros([HP, BN], tl.float32)
+        vh = ()
         for c in tl.static_range(NC):
             q = _ldr(ql_ptr, mrow, okg, c * 128, DL, 128)
             k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                          K0, K1, K2, K3, V0, V1, V2, V3)
-            raw_c += _mmT(q, k_c, USE_DOT)
+                                          K0, K1, K2, K3, V0, V1, V2, V3, NPL, CD, SD, sd_ptr, xt)
+            if HOLDV and not MASS:
+                vh = vh + (v_r,)
+            if not MASS:
+                raw_c += _mmT(q, k_c, USE_DOT)
             raw_r += _mmT(q, k_r, USE_DOT)
-        raw_c += _mmT(qq, r_c, USE_DOT)
+        if not MASS:
+            raw_c += _mmT(qq, r_c, USE_DOT)
         raw_r += _mmT(qq, r_r, USE_DOT)
         irt = tl.load(ir_ptr + tok[None, :] * NG + grp[:, None], mask=okt[None, :], other=0.0)
         msk = okg[:, None] & okt[None, :]
-        pc = tl.where(msk, tl.exp(raw_c * irt * scale - lse[:, None]), 0.0)
-        pr = tl.where(msk, tl.exp(raw_r * irt * scale - lse[:, None]), 0.0)
-        corr += tl.sum(pr - pc, 1)
-        pr16 = pr.to(tl.float16)
-        pc16 = pc.to(tl.float16)
-        new = ()
-        for c in tl.static_range(NC):
-            k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                          K0, K1, K2, K3, V0, V1, V2, V3, CA)
-            new = new + (acc[c] + (_mm(pr16, v_r, USE_DOT) - _mm(pc16, v_c, USE_DOT)),)
-        acc = new
-    tl.store(corr_ptr + mrow, corr, mask=okg)
-    offs = tl.arange(0, 128)
-    for c in tl.static_range(NC):
-        tl.store(racc_ptr + mrow[:, None] * DL + c * 128 + offs[None, :], acc[c], mask=okg[:, None])
-    if MASS:                                                    # second pass: refined logits under the FINAL lse
-        lsef = lse + tl.log(1.0 + corr)
-        for j in range(l0, l1, BN):
-            okt = (j + offs_n) < l1
-            tok = tl.load(ltok_ptr + j + offs_n, mask=okt, other=-1)
-            okt = okt & (tok >= 0)
-            tok = tl.maximum(tok, 0)
-            lev = tl.load(llev_ptr + j + offs_n, mask=okt, other=1).to(tl.int32)
-            r_c, r_r = _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR)
-            raw_r = _mmT(qq, r_r, USE_DOT)
-            for c in tl.static_range(NC):
-                q = _ldr(ql_ptr, mrow, okg, c * 128, DL, 128)
-                k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                              K0, K1, K2, K3, V0, V1, V2, V3)
-                raw_r += _mmT(q, k_r, USE_DOT)
-            irt = tl.load(ir_ptr + tok[None, :] * NG + grp[:, None], mask=okt[None, :], other=0.0)
-            msk = okg[:, None] & okt[None, :]
-            pr = tl.where(msk, tl.exp(raw_r * irt * scale - lsef[:, None]), 0.0)
+        sr = tl.where(msk, raw_r * irt * scale, -float("inf"))
+        if MASS:
+            pr = tl.where(msk, tl.exp(sr - lse[:, None]), 0.0)
             tl.store(mass_ptr + j + offs_n, tl.sum(pr, 0), mask=okt)
+        else:
+            mlc += tl.sum(tl.where(msk, tl.exp(raw_c * irt * scale - lse[:, None]), 0.0), 1)
+            m_new = tl.maximum(m_i, tl.max(sr, 1))
+            m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+            alpha = tl.exp(m_i - m_safe)
+            pr = tl.exp(sr - m_safe[:, None])
+            l_i = l_i * alpha + tl.sum(pr, 1)
+            m_i = m_new
+            pr16 = pr.to(tl.float16)
+            new = ()
+            for c in tl.static_range(NC):
+                if HOLDV:
+                    v_r = vh[c]
+                else:
+                    k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
+                                                  K0, K1, K2, K3, V0, V1, V2, V3, NPL, CA, SD, sd_ptr, xt)
+                new = new + (acc[c] * alpha[:, None] + _mm(pr16, v_r, USE_DOT),)
+            acc = new
+    if not MASS:
+        tl.store(mr_ptr + mrow, m_i, mask=okg)
+        tl.store(lr_ptr + mrow, l_i, mask=okg)
+        tl.store(mlc_ptr + mrow, mlc, mask=okg)
+        offs = tl.arange(0, 128)
+        for c in tl.static_range(NC):
+            tl.store(racc_ptr + mrow[:, None] * DL + c * 128 + offs[None, :], acc[c], mask=okg[:, None])
 
 
 @triton.jit
@@ -998,9 +1280,11 @@ def ref_bwd_k(ql_ptr, qr_ptr, do_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3
               ir_ptr, lptr_ptr, ltok_ptr, llev_ptr, lse_ptr, dd_ptr, dql_ptr, dqr_ptr, ck_ptr, cv_ptr, ci_ptr,
               n, T, npg, scale, K0, K1, K2, K3, V0, V1, V2, V3, R0, R1, R2, R3, slot_ptr, rk_ptr, rv_ptr, ri_ptr,
               H: tl.constexpr, HP: tl.constexpr, RS: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr,
-              DR: tl.constexpr, BN: tl.constexpr, DQ: tl.constexpr = True, ci_scale=1.0, MIX: tl.constexpr = False):
-    """dq += ds_r k_r - ds_c k_c (latent and RoPE parts); per (pair, unit head): ck = ds_r - ds_c (dc / dk_rope key
-    path), cv = p_r - p_c (dc value path), ci = dsn_r raw_r - dsn_c raw_c (d inv_r), for the token-major pass.
+              DR: tl.constexpr, BN: tl.constexpr, NPL: tl.constexpr, DQ: tl.constexpr = True, ci_scale=1.0,
+              MIX: tl.constexpr = False):
+    """dq += ds_r k_r (latent and RoPE parts); per (pair, unit head): ck = ds_r (dc / dk_rope key path), cv = p_r (dc
+    value path), ci = dsn_r raw_r (d inv_r), for the token-major pass: the listed tokens' refined reads only (the page
+    / band passes skip them, kernels._listed; nothing subtracted).
     MIX: pairs with slot[pair] >= 0 also store the fp32 residual (value - its storage rounding) at that slot."""
     u = tl.program_id(0)
     NC: tl.constexpr = DL // 128
@@ -1025,44 +1309,35 @@ def ref_bwd_k(ql_ptr, qr_ptr, do_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3
         okt = okt & (tok >= 0)
         tok = tl.maximum(tok, 0)
         lev = tl.load(llev_ptr + j + offs_n, mask=okt, other=1).to(tl.int32)
-        r_c, r_r = _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR)
-        raw_c = tl.zeros([HP, BN], tl.float32)
+        r_c, r_r = _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR, NPL)
         raw_r = tl.zeros([HP, BN], tl.float32)
-        dpc = tl.zeros([HP, BN], tl.float32)
         dpr = tl.zeros([HP, BN], tl.float32)
         for c in tl.static_range(NC):
             q = _ldr(ql_ptr, mrow, okg, c * 128, DL, 128)
             do = _ldr(do_ptr, mrow, okg, c * 128, DL, 128)
             k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                          K0, K1, K2, K3, V0, V1, V2, V3)
-            raw_c += _mmT(q, k_c, USE_DOT)
+                                          K0, K1, K2, K3, V0, V1, V2, V3, NPL)
             raw_r += _mmT(q, k_r, USE_DOT)
-            dpc += _mmT(do, v_c, USE_DOT)
             dpr += _mmT(do, v_r, USE_DOT)
-        raw_c += _mmT(qq, r_c, USE_DOT)
         raw_r += _mmT(qq, r_r, USE_DOT)
         irt = tl.load(ir_ptr + tok[None, :] * NG + grp[:, None], mask=okt[None, :], other=0.0)
         msk = okg[:, None] & okt[None, :]
-        pc = tl.where(msk, tl.exp(raw_c * irt * scale - lse[:, None]), 0.0)
         pr = tl.where(msk, tl.exp(raw_r * irt * scale - lse[:, None]), 0.0)
-        dsnc = pc * (dpc - dd[:, None]) * scale
         dsnr = pr * (dpr - dd[:, None]) * scale
-        dsc = dsnc * irt
         dsr = dsnr * irt
         dsr16 = dsr.to(tl.float16)
-        dsc16 = dsc.to(tl.float16)
         new = ()
         for c in tl.static_range(NC):
             k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                          K0, K1, K2, K3, V0, V1, V2, V3, CA)
-            new = new + (dq[c] + (_mm(dsr16, k_r, USE_DOT) - _mm(dsc16, k_c, USE_DOT)),)
+                                          K0, K1, K2, K3, V0, V1, V2, V3, NPL, CA)
+            new = new + (dq[c] + _mm(dsr16, k_r, USE_DOT),)
         dq = new
-        dq2 += _mm(dsr16, r_r, USE_DOT) - _mm(dsc16, r_c, USE_DOT)
+        dq2 += _mm(dsr16, r_r, USE_DOT)
         cpos = (j + offs_n)[None, :] * RS + offs_g[:, None]
         cdt = ck_ptr.dtype.element_ty                          # fp16 / bf16 (memory) or fp32
-        vk = dsr - dsc
-        vv = pr - pc
-        vi = (dsnr * raw_r - dsnc * raw_c) * ci_scale
+        vk = dsr
+        vv = pr
+        vi = (dsnr * raw_r) * ci_scale
         tl.store(ck_ptr + cpos, vk.to(cdt), mask=msk)
         tl.store(cv_ptr + cpos, vv.to(cdt), mask=msk)
         tl.store(ci_ptr + cpos, vi.to(cdt), mask=msk)
@@ -1153,17 +1428,47 @@ def exact_bufs(c, kr, qpos0, sinks=0, seed=0, rule="runtime"):
     """Exact rotated fp16 sinks and recent tokens [x0, T) of the latent and the RoPE key (x0: the first row's first
     exact token under the window rule, codec.exact_from)."""
     x0 = C.exact_from(qpos0, rule)
-    cr, krr = C.rot(c, CW, seed).half(), C.rot(kr, kr.shape[-1], seed).half()
+    crf, krf = C.rot(c, CW, seed), C.rot(kr, kr.shape[-1], seed)
+    cr, krr = crf.half(), krf.half()
     s = max(sinks, 1)                                                   # (a 1-row dummy when there are no sinks)
-    return dict(xs_l=cr[:s].contiguous(), xx_l=cr[x0:].contiguous(), xs_r=krr[:s].contiguous(),
-                xx_r=krr[x0:].contiguous(), x0=x0, qpos0=qpos0, sinks=sinks, rule=rule)
+    out = dict(xs_l=cr[:s].contiguous(), xx_l=cr[x0:].contiguous(), xs_r=krr[:s].contiguous(),
+               xx_r=krr[x0:].contiguous(), x0=x0, qpos0=qpos0, sinks=sinks, rule=rule)
+    if sel_x3():                                                        # lo parts of the exact rows (selection)
+        cl, kl = split_lo(crf, cr), split_lo(krf, krr)
+        out.update(xs_l_lo=cl[:s].contiguous(), xx_l_lo=cl[x0:].contiguous(), xs_r_lo=kl[:s].contiguous(),
+                   xx_r_lo=kl[x0:].contiguous())
+    return out
 
 
 _PTRS = ["do", "lse", "dd", "pm", "pl", "hist", "bnd", "lptr", "lfill", "ltok", "llev", "cptr", "cfill", "ctok", "cval",
-         "cpos", "out", "out2"]
-_INTS = {"hist", "bnd", "lptr", "lfill", "ltok", "cptr", "cfill", "ctok", "cpos"}
+         "cpos", "out", "out2", "xm", "lu"]
+_INTS = {"hist", "bnd", "lptr", "lfill", "ltok", "cptr", "cfill", "ctok", "cpos", "xm"}
 REFSEL = ("head", "max", "mean")
 _TMAP = {}
+
+
+def _sd_kw(kv):
+    """Launch arguments of a strided code store (kv.sd: int32 (18,) [cP, cT, cC, gP, gT, gC, pP, pT, pC] of the latent
+    then the RoPE key, see code_strides; kv.cix: int32 (T,) plane-1 index per token or None). A store without them
+    (codec.MLAKV, chunk-major) launches the kernels as before."""
+    sd, cix = getattr(kv, "sd", None), getattr(kv, "cix", None)
+    return dict(sd_ptr=sd, cix_ptr=cix, SD=sd is not None, CIX=cix is not None)
+
+
+def _no_sd(kv, what):
+    if getattr(kv, "sd", None) is not None:
+        raise NotImplementedError(f"{what}: strided code stores (kv.sd) are read by the block forward path only")
+
+
+def code_strides(lat, rope, lat_p, rope_p, dev):
+    """kv.sd of a strided code store: per tensor (latent, RoPE key) the strides of its plane-1 bytes [per page of
+    128 indices, per index, per chunk], of its gain codes [same], and of its refinement planes (indexed by token) [per
+    128 tokens, per token, per chunk]; e.g. a token-major plane (T, nch * W / 4) = (128 W nch / 4, W nch / 4, W / 4),
+    a page-record store (records of B bytes, 128 rows of nch * W / 4) = (B, nch * W / 4, W / 4)."""
+    v = [int(x) for x in (*lat, *lat_p, *rope, *rope_p)]
+    if any(x < 0 or x >= 2 ** 31 for x in v):
+        raise ValueError("code_strides: int32 strides")
+    return torch.tensor(v, dtype=torch.int32, device=dev)
 
 
 def _named(dev, **ptrs):
@@ -1171,6 +1476,8 @@ def _named(dev, **ptrs):
     out = {k: ptrs.get(k, zi if k in _INTS else zf) for k in _PTRS}
     if "llev" not in ptrs:
         out["llev"] = torch.zeros(1, dtype=torch.int8, device=dev)
+    out["EXCL"] = "xm" in ptrs                  # listed tokens skipped (bitmap xm (units, XW), _listed)
+    out["XW"] = ptrs["xm"].shape[1] if "xm" in ptrs else 1
     return out
 
 
@@ -1181,13 +1488,17 @@ def _identity_map(P, dev):
     return _TMAP[key]
 
 
-def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, **ptrs):
+def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, rows=None, **ptrs):
     a = _named(ql.device, **ptrs)
     if P == 0:
         return
     if cfg.get("blk") is not None:                                      # PG_IMPL "block" (pages_block.py)
         from . import pages_block as PB
-        return PB.blk_pass(mode, ql, qr_, cfg["blk"], n, MAXS, scale, cfg, kw, a)
+        with _Span(f"blk{mode}" + ("_redo" if rows is not None else "")):
+            return PB.blk_pass(mode, ql, qr_, cfg["blk"], n, MAXS, scale, cfg, kw, a, rows)
+    if rows is not None:
+        raise NotImplementedError("row-restricted page passes: PG_IMPL 'block' only")
+    _no_sd(kv, "pg_k")
     ptr, rows, slot, _ = idx
     br = cfg["BRp"]
     if cfg["HS"] > 1 and mode in PG_ROWS:
@@ -1195,22 +1506,89 @@ def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, **ptrs):
         # serves more (row, head) pairs (the pass is bound by re-decoding the page per row block)
         br, w, bn = PG_ROWS[mode]
         kw = dict(kw, num_warps=w, BN=bn)
-    pg_k[(P, PG_SPLIT)](ql, qr_, a["do"], *kv.args_c(), ir, cfg["tmap"], ptr, rows, slot, a["lse"], a["dd"], a["pm"],
-               a["pl"], a["hist"], a["bnd"], a["lptr"], a["lfill"], a["ltok"], a["llev"], a["cptr"], a["cfill"], a["ctok"],
-               a["cval"], a["cpos"], a["out"], a["out2"], n, kv.T, kv.K.X.mu.shape[1], P, MAXS, scale, 1 / BIN_W, LN4,
-               cfg["lnrs"], *kv.luts(), MODE=mode, BR=br, HS=cfg["HS"], RS=cfg["RS"], AGG=cfg["AGG"],
-               lv1=cfg["lv"][0], lv2=cfg["lv"][1], NSPLIT=PG_SPLIT, SEM=ATOM_SEM, **kw)
+    x3 = bool(cfg.get("X3")) and mode <= 2
+    qlo, qrlo = cfg["qlo"] if x3 else (ql, qr_)
+    # x3 holds the queries' lo parts too: the token tile is halved while the kernel does not fit the shared memory
+    # (per shape and mode; a token tile splits the tokens only, not a logit's reduction over the latent, so the
+    # histogram and the lists see the same values with other tiles, as pages_block._launch)
+    fk = (kv.DL, kv.DR, cfg["HS"], br, kw["num_warps"], mode) if x3 else None
+    bn0 = kw["BN"]
+    if fk is not None and fk in _X3_BN:
+        bn_, br = _X3_BN[fk]
+        kw = dict(kw, BN=bn_)
+    while True:
+        try:
+            pg_k[(P, PG_SPLIT)](ql, qr_, a["do"], *kv.args_c(), ir, cfg["tmap"], ptr, rows, slot, a["lse"], a["dd"],
+                       a["pm"], a["pl"], a["hist"], a["bnd"], a["lptr"], a["lfill"], a["ltok"], a["llev"], a["cptr"],
+                       a["cfill"], a["ctok"], a["cval"], a["cpos"], a["out"], a["out2"], a["xm"], a["lu"], n, kv.T,
+                       kv.K.X.mu.shape[1], P, MAXS, scale, 1 / BIN_W, LN4, cfg["lnrs"], *kv.luts(), a["XW"], qlo, qrlo,
+                       MODE=mode, BR=br, HS=cfg["HS"], RS=cfg["RS"], AGG=cfg["AGG"], lv1=cfg["lv"][0],
+                       lv2=cfg["lv"][1], NSPLIT=PG_SPLIT, SEM=ATOM_SEM, EXCL=a["EXCL"], X3=x3, **kw)
+            if fk is not None:
+                _X3_BN[fk] = (kw["BN"], br)
+            return
+        except _OOR:
+            if fk is None:
+                raise
+            if kw["BN"] > 16:
+                kw = dict(kw, BN=kw["BN"] // 2)
+            elif br * cfg["HS"] > 16 and br > 1:
+                # then fewer page units per program (BR: a loop tile over the page's units, each unit's row block
+                # computed and stored on its own), from the first token tile again
+                br //= 2
+                kw = dict(kw, BN=bn0)
+            else:
+                raise
 
 
-def _bd(mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, **ptrs):
+def _bd(mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, rows=None, **ptrs):
     a = _named(ql.device, **ptrs)
     nb = triton.cdiv(n, cfg["BRb"])
+    rsel = None
+    if rows is not None:                                                # guard redo: the row blocks of those rows
+        from .pages_block import row_blocks
+        rsel = row_blocks(rows, n, cfg["BRb"])
+        nb = rsel[0].numel()
+        if nb == 0:
+            return
+    a["rsel"] = rsel
+    x3 = bool(cfg.get("X3")) and mode <= 2
+    qlo, qrlo = cfg["qlo"] if x3 else (ql, qr_)
+    if x3 and "xx_l_lo" not in ex:
+        raise ValueError("SEL_PREC 'x3': the exact buffers carry no lo parts (build them with sel_x3() on)")
+    lo = [ex[k + "_lo"] if x3 else ex[k] for k in ("xs_l", "xx_l", "xs_r", "xx_r")]
+    # x3 holds the lo parts too: the token tile is halved while the kernel does not fit the shared memory (per shape
+    # and mode; a token tile splits the exact tokens only, not a logit's reduction over the latent: mode 0's fp32 sums
+    # change their order only)
+    fk = (kv.DL, kv.DR, cfg["BRb"], kw.get("num_warps"), mode) if x3 else None
+    if fk in _X3_BD:
+        kw = dict(kw, BN=_X3_BD[fk])
+    while True:
+        try:
+            with _Span(f"band{mode}" + ("_redo" if rows is not None else "")):
+                _bd_launch(nb, mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, a, x3, qlo, qrlo, lo)
+            if fk is not None:
+                _X3_BD[fk] = kw["BN"]
+            return
+        except _OOR:
+            if fk is None or kw["BN"] <= 16:
+                raise
+            kw = dict(kw, BN=kw["BN"] // 2)
+
+
+_X3_BD = {}                                # band_k x3: (DL, DR, BR, warps, mode) -> token tile that fits
+
+
+def _bd_launch(nb, mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, a, x3, qlo, qrlo, lo):
     band_k[(nb,)](ql, qr_, a["do"], *kv.args_c(), ex["xs_l"], ex["xx_l"], ex["xs_r"], ex["xx_r"], ir, a["lse"],
                   a["dd"], a["pm"], a["pl"], a["hist"], a["bnd"], a["lptr"], a["lfill"], a["ltok"], a["llev"],
-                  a["cptr"], a["cfill"], a["ctok"], a["cval"], a["cpos"], a["out"], a["out2"], n, kv.T,
-                  kv.K.X.mu.shape[1], qpos0, ex["x0"], ex["xx_l"].shape[0], MAXS, scale, 1 / BIN_W, LN4,
-                  cfg["lnrs"], *kv.luts(), MODE=mode, BR=cfg["BRb"], RS=cfg["RS"], AGG=cfg["AGG"], SINKS=ex["sinks"],
-                  TAIL=_tail(ex, qpos0), lv1=cfg["lv"][0], lv2=cfg["lv"][1], cs=ex.get("cs", -1), **kw)
+                  a["cptr"], a["cfill"], a["ctok"], a["cval"], a["cpos"], a["out"], a["out2"], a["xm"], a["lu"], n,
+                  kv.T, kv.K.X.mu.shape[1], qpos0, ex["x0"], ex["xx_l"].shape[0], MAXS, scale, 1 / BIN_W, LN4,
+                  cfg["lnrs"], *kv.luts(), a["XW"], qlo, qrlo, *lo, MODE=mode, BR=cfg["BRb"], RS=cfg["RS"],
+                  AGG=cfg["AGG"], SINKS=ex["sinks"], TAIL=_tail(ex, qpos0), lv1=cfg["lv"][0], lv2=cfg["lv"][1],
+                  EXCL=a["EXCL"], X3=x3, bix_ptr=None if a["rsel"] is None else a["rsel"][0],
+                  rmask_ptr=None if a["rsel"] is None else a["rsel"][1], BIX=a["rsel"] is not None,
+                  SKIPC=BAND_SKIPC, **_sd_kw(kv), cs=ex.get("cs", -1), **kw)
 
 
 def _tail(ex, qpos0):
@@ -1241,26 +1619,34 @@ def _cfg(H, per_head_pages, refsel, levels, tmap):
                 tmap=tmap)
 
 
-def check_levels(budgets, levels):
-    if len(budgets) != len(levels) or len(levels) > 2:
-        raise ValueError("budgets and levels: one entry per refinement level, at most 2 (2+2+2 has two)")
-    if any(lv not in (1, 2) for lv in levels) or list(levels) != sorted(set(levels)):
-        raise ValueError(f"levels must be increasing refined reads from (1 = 4-bit, 2 = 6-bit), got {levels}")
+def check_levels(budgets, levels, codebook=C.DEFAULT_CODEBOOK):
+    """budgets / levels of a read of codes in `codebook` (codec.CODEBOOKS): CB4 has the 4-bit refined read only."""
+    top = C.CODEBOOKS[C.check_codebook(codebook)] // 2 - 1              # highest refined read: 1 (CB4), 2 (CB6)
+    if len(budgets) != len(levels) or len(levels) > top:
+        raise ValueError(f"budgets and levels: one entry per refinement level, at most {top} for {codebook.upper()} "
+                         f"(2+2+2 has two, 2+2 one)")
+    if any(lv not in range(1, top + 1) for lv in levels) or list(levels) != sorted(set(levels)):
+        raise ValueError(f"levels must be increasing refined reads from (1 = 4-bit"
+                         f"{', 2 = 6-bit' if top == 2 else ''}) for {codebook.upper()} codes, got {levels}")
     if any(not 0.0 <= f <= 1.0 for f in budgets) or any(b > a for a, b in zip(budgets, budgets[1:])):
         raise ValueError(f"budgets must lie in [0, 1] and not increase with the level (nested sets), got {budgets}")
 
 
 def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tmap=None, BN=32, BN_REF=16, warps=4,
-            pair_mass=False):
+            pair_mass=False, q_lo=None):
     """Full Glance + FoveaKV read of a block of query rows for one MLA layer.
     ql (n, H, DL) / qr_ (n, H, DR) fp16 ROTATED absorbed queries at positions qpos0 .. qpos0 + n - 1; ir (T, NG) fp32
     inv_r; psel bool causal Glance page selection over LAYOUT pages, shared (n, P) or per query head (H, n, P) (page 0
     handled by the band); tmap: int32 (P * 128,) token of every layout slot (None: contiguous pages); budgets: the
     selection fraction f_k of every active refinement level (lowest first, non-increasing; n_k = ceil(f_k * coded kept
-    tokens of the unit)); levels: their refined reads (1 = 4-bit, 2 = 6-bit), e.g. (1, 2) for 2+2+2, (1,) for 2+2 or a
-    2+2+2 window capped at 4 bits, (2,) for 2+4, () for coarse only; refsel 'head' | 'max' | 'mean'.
+    tokens of the unit)); levels: their refined reads (1 = 4-bit, 2 = 6-bit, CB6 codes only), e.g. (1,) for CB4 2+2,
+    (1, 2) for CB6 2+2+2, (1,) for CB6 2+2 or a 2+2+2 window capped at 4 bits, (2,) for CB6 2+4, () for coarse only;
+    refsel 'head' | 'max' | 'mean'. The codebook is the codes' own (kv.codebook): CB4 codes store and read no third
+    plane (the refinement kernels' constexpr NPL = 2).
     pair_mass: also record every listed pair's attention mass (sum over the unit's heads of its refined probability
     under the final normaliser) in the state, for mla_bwd's coef_mix (one fp32 per list slot).
+    q_lo: (ql_lo, qr_lo) fp16 lo parts of the queries (split_lo of their fp32 values; None = zeros: the queries are
+    their fp16 values) for SEL_PREC "x3" (fp32-level selection logits; ex then needs its lo parts, exact_bufs).
     Returns o_lat (n, H, DL) fp32 rotated, lse (n, H), state for the backward."""
     n, H, DL = ql.shape
     DR = qr_.shape[2]
@@ -1269,7 +1655,7 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     if DL % CW or DR & (DR - 1) or H % NG or H & (H - 1):
         raise ValueError(f"shapes: latent {DL} (multiple of {CW}), RoPE {DR} (power of two), heads {H} (power of two, "
                          f"multiple of {NG} groups)")
-    check_levels(budgets, levels)
+    check_levels(budgets, levels, kv.codebook)
     per_head = psel.dim() == 3
     pu = (psel if per_head else psel[None]).clone()                   # (Hs, n, P) page units
     Hs, _, P = pu.shape
@@ -1278,6 +1664,13 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     if tmap is None:
         tmap = _identity_map(P, dev)
     cfg = _cfg(H, per_head, refsel, levels, tmap)
+    if sel_x3() and levels:             # selection passes at fp32-level logits (q_lo None: the queries are fp16-exact);
+                                        # without levels nothing is selected (lse_c is the read's own lse): unchanged
+        cfg["X3"] = True
+        cfg["qlo"] = tuple(torch.zeros_like(x) if x is None or lo is None else lo
+                           for x, lo in zip((ql, qr_), q_lo or (None, None)))
+        if any(x.shape != y.shape or x.dtype != torch.float16 for x, y in zip(cfg["qlo"], (ql, qr_))):
+            raise ValueError("q_lo: fp16 lo parts of the queries' shapes (kernels.split_lo)")
     kw = dict(H=H, NG=NG, DL=DL, DR=DR, BN=BN, num_warps=warps, num_stages=1)
     pu[..., 0] = False
     if PG_IMPL == "block" and not per_head and P:                       # union pages per row block (pages_block.py)
@@ -1295,6 +1688,7 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     del pm, pl
     UR = n * (H // cfg["RS"])                                           # refinement units
     if not levels:
+        _sel_done(cfg)
         return _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, None, None, pu, UR)
     # nested refinement selection: histogram -> two boundaries -> lists, per refinement unit
     cnt = band_counts(qpos0, n, pu, dev, ex["sinks"], ex.get("rule", "runtime"), ex.get("cs", -1))   # (Hs, n) coded kept tokens
@@ -1306,6 +1700,7 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     hist = torch.zeros(UR, NB, dtype=torch.int32, device=dev)
     _pg(1, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, hist=hist)
     _bd(1, ql, qr_, kv, ex, ir, n, qpos0, S1, scale, cfg, kw, lse=lse_c, hist=hist)
+    sp = _Span("lists").__enter__()
     bo = torch.empty(UR, 6, dtype=torch.int32, device=dev)
     bnd2_k[(UR,)](hist, need, bo, NBC=NB, NLV=len(levels), num_warps=4)
     del hist
@@ -1314,7 +1709,7 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     lptr[1:] = torch.cumsum(listed, 0, dtype=torch.int32)
     cptr = torch.zeros(UR + 1, dtype=torch.int32, device=dev)
     cptr[1:] = torch.cumsum(ncand, 0, dtype=torch.int32)
-    NL, NCd = int(lptr[-1]), int(cptr[-1])
+    NL, NCd = torch.stack([lptr[-1], cptr[-1]]).tolist()               # one host sync (list sizes)
     L = dict(bnd=bo[:, :2].contiguous(), lptr=lptr[:-1].contiguous(), lfill=torch.zeros(UR, dtype=torch.int32, device=dev),
              ltok=torch.full((max(NL, 1),), -1, dtype=torch.int32, device=dev),
              llev=torch.zeros(max(NL, 1), dtype=torch.int8, device=dev), cptr=cptr[:-1].contiguous(),
@@ -1322,40 +1717,328 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
              ctok=torch.zeros(max(NCd, 1), dtype=torch.int32, device=dev),
              cval=torch.full((max(NCd, 1),), -float("inf"), device=dev),
              cpos=torch.zeros(max(NCd, 1), dtype=torch.int32, device=dev))
+    sp.__exit__()
     _pg(2, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, **L)
     _bd(2, ql, qr_, kv, ex, ir, n, qpos0, S1, scale, cfg, kw, lse=lse_c, **L)
-    ltok, llev = _resolve(L, lptr, cptr, bo, UR, NCd, cfg["lv"], dev)
-    if DETERMINISTIC:
-        ltok, llev = _sort_lists(lptr, ltok, llev, NL, kv.T)
-    lst = (lptr, ltok, llev, dict(need=[int(need[:, k].long().sum()) for k in range(len(levels))],
-                                  per_level={lv: int((llev == lv).sum()) for lv in (1, 2)},
-                                  listed=int((ltok >= 0).sum()), list_slots=int(ltok.numel()), units=UR))
+    _sel_done(cfg)
+    with _Span("resolve"):
+        ltok, llev = _resolve(L, lptr, cptr, bo, UR, NCd, cfg["lv"], dev)
+        if DETERMINISTIC:
+            ltok, llev = _sort_lists(lptr, ltok, llev, NL, kv.T)
+    if LIST_STATS:
+        st = dict(need=[int(need[:, k].long().sum()) for k in range(len(levels))],
+                  per_level={lv: int((llev == lv).sum()) for lv in (1, 2)}, listed=int((ltok >= 0).sum()))
+    else:                               # the same counts as 0-d device tensors: no host sync unless a caller reads them
+        st = dict(need=[need[:, k].long().sum() for k in range(len(levels))],
+                  per_level={lv: (llev == lv).sum() for lv in (1, 2)}, listed=(ltok >= 0).sum())
+    lst = (lptr, ltok, llev, dict(st, list_slots=int(ltok.numel()), units=UR))
     if pair_mass:
         lst[3]["mass"] = torch.zeros(ltok.numel(), device=dev)
     return _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_REF, pu, UR, warps)
 
 
+from triton.runtime.errors import OutOfResources as _OOR  # noqa: E402
+_X3_BN = {}                                # pg_k x3: (DL, DR, HS, BR, warps, mode) -> (token tile, BR) that fit
+
+
+def _sel_done(cfg):
+    """After the selection passes: the lo parts (queries, decoded keys) are not kept in the state."""
+    cfg.pop("X3", None)
+    cfg.pop("qlo", None)
+    if cfg.get("blk") is not None:
+        cfg["blk"].release_lo()
+
+
+REF_DEN_LO = 2.0 ** -8                     # guard of the combine (_fwd_out): units whose page / band + refined mass
+REF_DEN_HI = 2.0 ** 8                      # relative to the pass offset lies outside [LO, HI] (or is non-finite) are
+                                           # read again with the offset at the measured normaliser; units still
+                                           # outside after that are read exactly (_exact_units, last resort).
+
+
+@triton.jit
+def bitmap_k(lptr_ptr, ltok_ptr, xm_ptr, XW, BN: tl.constexpr):
+    """listed_bitmap: unit u's listed tokens set in its bitmap row (atomic OR; holes -1 skipped)."""
+    u = tl.program_id(0)
+    l0 = tl.load(lptr_ptr + u)
+    l1 = tl.load(lptr_ptr + u + 1)
+    for j in range(l0, l1, BN):
+        offs = j + tl.arange(0, BN)
+        ok = offs < l1
+        t = tl.load(ltok_ptr + offs, mask=ok, other=-1).to(tl.int32)
+        ok = ok & (t >= 0)
+        t = tl.where(ok, t, 0)
+        bit = tl.full([BN], 1, tl.int32) << (t & 31)
+        tl.atomic_or(xm_ptr + u * XW + (t >> 5), bit, mask=ok)
+
+
+def listed_bitmap(lptr, ltok, UR, T):
+    """(UR, ceil(T / 32)) int32 bitmap of every unit's listed tokens (holes -1 skipped): the page / band passes skip
+    them (kernels._listed). Built in place by bitmap_k (no per-pair temporaries: 4 B per 32 tokens per unit is the
+    only allocation); not kept for the backward, which rebuilds it (mla_bwd)."""
+    XW = max(1, -(-T // 32))
+    xm = torch.zeros(UR, XW, dtype=torch.int32, device=ltok.device)
+    if UR:
+        bitmap_k[(UR,)](lptr, ltok, xm, XW, BN=256, num_warps=4)
+    return xm
+
+
 def _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_REF, pu, UR, warps=4):
+    """The read's output. Coarse only (no lists): the page / band passes under lse_c. With lists, the reference
+    formulation: every token once, at the precision it was selected for. ref_fwd_k: the listed tokens' refined part
+    (own max mr, mass lr, unnormalised racc); the page / band passes: every other token's part under an offset L placed
+    at the estimated normaliser (lu, o); merged by the standard combine: den = lu + lr exp(mr - L), lse = L + log den,
+    o = (o_u + racc exp(mr - L)) / den. No coarse read is subtracted anywhere."""
     n, H, DL = ql.shape
     dev = ql.device
-    racc = None
-    lse = lse_c
-    if lst is not None:
-        lptr, ltok, llev, lst_st = lst
-        corr = torch.zeros(n, H, device=dev)
-        racc = torch.zeros(n, H, DL, device=dev)
-        mass = lst_st.get("mass")
-        ref_fwd_k[(UR,)](ql, qr_, *kv.args_ref(), ir, lptr, ltok, llev, lse_c, corr, racc, n, kv.T,
-                         kv.K.X.mu.shape[1], scale, *kv.luts(), mass if mass is not None else corr, H=H, HP=cfg["HP"],
-                         RS=cfg["RS"], NG=kw["NG"], DL=DL, DR=kw["DR"], BN=BN_REF, MASS=mass is not None,
-                         num_warps=warps, num_stages=1)
-        lse = (lse_c + torch.log1p(corr)).contiguous()
     o = torch.zeros(n, H, DL, device=dev)
-    _pg(3, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse, out=o)
-    _bd(3, ql, qr_, kv, ex, ir, n, ex["qpos0"], S1, scale, cfg, kw, lse=lse, out=o)
-    if racc is not None:
-        o += racc * torch.exp(lse_c - lse)[..., None]
+    if lst is None:
+        _pg(3, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, out=o)
+        _bd(3, ql, qr_, kv, ex, ir, n, ex["qpos0"], S1, scale, cfg, kw, lse=lse_c, out=o)
+        return o, lse_c, (pu, idx, lst, cfg)
+    lptr, ltok, llev, lst_st = lst
+    xm = listed_bitmap(lptr, ltok, UR, kv.T)
+    mr = torch.empty(n, H, device=dev)
+    lr = torch.empty(n, H, device=dev)
+    mlc = torch.empty(n, H, device=dev)
+    racc = o                                # the refined accumulator is written into o itself (no extra n x H x DL)
+    rargs = (ql, qr_, *kv.args_ref(), ir, lptr, ltok, llev)
+    rkw = dict(H=H, HP=cfg["HP"], RS=cfg["RS"], NG=kw["NG"], DL=DL, DR=kw["DR"], BN=BN_REF, NPL=kv.npl,
+               num_warps=warps, num_stages=1, HOLDV=REF_HOLDV, **_sd_kw(kv))
+    with _Span("ref"):
+        ref_fwd_k[(UR,)](*rargs, lse_c, mr, lr, mlc, racc, n, kv.T, kv.K.X.mu.shape[1], scale, *kv.luts(), mr,
+                         **rkw)
+    # offset of the page / band passes: the normaliser estimated from lse_c (the coarse mass outside the lists, used
+    # only to place the offset: never subtracted from a result) and the refined part
+    lse_r = mr + torch.log(lr)
+    L = torch.logaddexp(lse_r, lse_c + torch.log((1.0 - mlc).clamp(2.0 ** -24, 1.0))).contiguous()
+    lu = torch.zeros(n, H, device=dev)
+
+    def combine(L):
+        w = torch.exp(mr - L)                                           # mr = -inf (empty list): 0
+        o.mul_(w[..., None])                                            # racc exp(mr - L), in place
+        _pg(3, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=L, out=o, xm=xm, lu=lu)
+        _bd(3, ql, qr_, kv, ex, ir, n, ex["qpos0"], S1, scale, cfg, kw, lse=L, out=o, xm=xm, lu=lu)
+        den = lu + lr * w
+        o.div_(den[..., None])
+        return den, (L + torch.log(den)).contiguous()
+
+    den, lse = combine(L)
+    bad = ~((den >= REF_DEN_LO) & (den <= REF_DEN_HI))                  # also NaN / inf
+    replaced = redo_rows = 0
+    if bool(bad.any()):
+        # the offset estimate came from 1 - mlc, which cannot resolve an unlisted mass below fp32 rounding of mlc
+        # (listed tokens holding almost all of the coarse mass): the passes then ran under an offset far above the
+        # mass, so their fp16 probabilities lost precision, while den (fp32 sums) still measured the mass. The same
+        # read again with the offset placed at the measured normaliser (lse) for those units; nothing subtracted.
+        replaced = int(bad.sum())
+        L = torch.where(bad, lse, L).contiguous()
+        if GUARD_REDO == "rows" and cfg.get("blk") is not None:
+            # only the rows holding a bad unit: their refinement units again (racc into o), then their row / band
+            # blocks under the new offset; every other row keeps its first combine (the passes are deterministic per
+            # row, so a full redo would give them the same values)
+            rows = bad.any(-1).nonzero().squeeze(1)
+            redo_rows = rows.numel()
+            ri = rows.long()
+            ur = (torch.arange(UR // n, device=dev)[:, None] * n + ri[None, :]).flatten().to(torch.int32)
+            ref_fwd_k[(ur.numel(),)](*rargs, lse_c, mr, lr, mlc, racc, n, kv.T, kv.K.X.mu.shape[1], scale,
+                                     *kv.luts(), mr, uix_ptr=ur, UIX=True, **rkw)
+            w = torch.exp(mr[ri] - L[ri])
+            o[ri] = o[ri] * w[..., None]
+            lu[ri] = 0.0
+            _pg(3, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, rows=rows, lse=L, out=o, xm=xm, lu=lu)
+            _bd(3, ql, qr_, kv, ex, ir, n, ex["qpos0"], S1, scale, cfg, kw, rows=rows, lse=L, out=o, xm=xm, lu=lu)
+            dr = lu[ri] + lr[ri] * w
+            o[ri] = o[ri] / dr[..., None]
+            den[ri] = dr
+            lse[ri] = L[ri] + torch.log(dr)
+        else:
+            redo_rows = n
+            o.zero_()
+            lu.zero_()
+            ref_fwd_k[(UR,)](*rargs, lse_c, mr, lr, mlc, racc, n, kv.T, kv.K.X.mu.shape[1], scale, *kv.luts(), mr,
+                             **rkw)
+            den, lse = combine(L)
+        bad = ~((den >= REF_DEN_LO) & (den <= REF_DEN_HI))
+    del xm
+    lst_st["offset_replaced"] = replaced
+    lst_st["offset_redo_rows"] = redo_rows                     # rows whose output pass ran a second time
+    fix = None
+    if bool(bad.any()):
+        fix = _exact_units(ql, qr_, kv, ex, ir, pu, lst, cfg, bad, scale)
+        o[bad], lse[bad] = fix[0], fix[1]
+    lst_st["bad"] = bad if fix is not None else None
+    lst_st["exact_units"] = int(bad.sum()) if fix is not None else 0
+    mass = lst_st.get("mass")
+    if mass is not None:                                                # refined pairs' mass under the final lse
+        ref_fwd_k[(UR,)](*rargs, lse, mr, lr, mlc, racc, n, kv.T, kv.K.X.mu.shape[1], scale, *kv.luts(), mass,
+                         MASS=True, **rkw)
+        mass.copy_(torch.where(torch.isfinite(mass), mass, torch.zeros_like(mass)))
     return o, lse, (pu, idx, lst, cfg)
+
+
+EXACT_UNIT_CHUNK = 8192                     # _exact_units / _exact_units_bwd: tokens decoded at a time (0 = the whole read
+                                           # set). Before 2026-12-20 a unit's whole read set was decoded at once with int64
+                                           # code planes and fp32 LUT gathers (~80 B per token and latent dim): a 49,664-
+                                           # token set at DL 512 asked ~2 GB (tr1 OOM). Scores and lse are the unchunked
+                                           # ones; o and dq are fp32 sums over the chunks (chunk order).
+
+
+def _unpack2_u8(b):
+    """codec.unpack2 in uint8 (codes 0..3): (..., D/4) uint8 -> (..., D) uint8 (1 B per code instead of 8)."""
+    return torch.stack([(b >> (2 * i)) & 3 for i in range(4)], -1).view(*b.shape[:-1], b.shape[-1] * 4)
+
+
+def _unit_set(kv, ex, ir, pu, lst, cfg, i, h, n, H, scale):
+    """The read set of decode row i, head h as the kernels read it (page 0, the selected layout pages through tmap, the
+    partial region; exact sinks / recent tokens, coded tokens at their listed level: 0 coarse, 1 = 4 bits, 2 = 6 bits
+    (CB6)):
+    tokens (m,), exact (m,) bool, levels (m,), inv_r * scale (m,)."""
+    dev = ir.device
+    qpos = ex["qpos0"] + i
+    cs = ex.get("cs", -1)
+    npg = max((qpos + 1 - PAGE) // PAGE, 0) if cs < 0 else max((cs - PAGE) // PAGE, 0)   # chunk-start rule
+    t = torch.arange(qpos + 1, device=dev)
+    band = t[(t < PAGE) | (t >= npg * PAGE)]                          # page 0 + the partial region
+    pages = pu[0 if pu.shape[0] == 1 else h, i].nonzero().squeeze(1)  # page 0 excluded (band)
+    tmap = cfg["tmap"]
+    ptok = tmap[(pages[:, None] * PAGE + torch.arange(PAGE, device=dev)).flatten()].long()
+    tok = torch.cat([band, ptok])
+    x_from = npg * PAGE if cs >= 0 else C.exact_from(qpos, ex.get("rule", "runtime"))   # chunk-start rule
+    exact = (tok < ex["sinks"]) | (tok >= x_from)
+    lptr, ltok, llev, _ = lst
+    u = (h // cfg["RS"]) * n + i
+    lt, lv = ltok[int(lptr[u]):int(lptr[u + 1])].long(), llev[int(lptr[u]):int(lptr[u + 1])]
+    levT = torch.zeros(kv.T, dtype=torch.int8, device=dev)
+    levT[lt[lt >= 0]] = lv[lt >= 0].to(torch.int8)
+    lev = torch.where(exact, 0, levT[tok].long())
+    irs = ir[tok, h // (H // ir.shape[1])].float() * scale
+    return tok, exact, lev, irs
+
+
+def _unit_kv(kv, ex, tok, exact, lev):
+    """Rotated keys [latent | RoPE] (m, DL + DR) and values (m, DL) fp32 of the tokens tok (the kernels' fp16-rounded
+    decodes / exact fp16 rows)."""
+    dev = tok.device
+
+    def dec(Y, tk, lvl):
+        X = Y.X
+        L = lvl[None, :, None]
+        if Y.p3 is None:                                                   # CB4: levels 0 (l2) and 1 (l4, 16 levels)
+            i4 = ((_unpack2_u8(X.c[:, tk]) << 2) | _unpack2_u8(Y.p2[:, tk])).long()
+            val = torch.where(L == 0, Y.l2[i4 >> 2], Y.l4[i4])
+            del i4
+        else:
+            i6 = ((_unpack2_u8(X.c[:, tk]) << 4) | (_unpack2_u8(Y.p2[:, tk]) << 2) | _unpack2_u8(Y.p3[:, tk])).long()
+            val = torch.where(L == 0, Y.l2[i6 >> 4], torch.where(L == 1, Y.l4[i6 >> 2], Y.l6[i6]))
+            del i6
+        gain = torch.gather(X.glut, 1, X.g[:, tk].long())[..., None]
+        out = (X.mu[:, tk // PAGE].float() + gain * val).half().float()      # (nch, m, W)
+        return out.permute(1, 0, 2).reshape(tk.numel(), out.shape[0] * out.shape[2])   # (a chunk may have m 0)
+    ct = tok[~exact]
+    kc = torch.cat([dec(kv.K, ct, lev[~exact]), dec(kv.KR, ct, lev[~exact])], 1)
+    vc = dec(kv.V, ct, lev[~exact])
+    et = tok[exact]
+    s_ = ex["xs_l"].shape[0]
+    sink = et < ex["sinks"]
+    pick = lambda a, b: torch.where(sink[:, None], a[et.clamp_max(s_ - 1)].float(),
+                                    b[(et - ex["x0"]).clamp_min(0)].float())
+    el, er = pick(ex["xs_l"], ex["xx_l"]), pick(ex["xs_r"], ex["xx_r"])
+    DL = vc.shape[1]
+    k = torch.empty(tok.numel(), kc.shape[1], device=dev)
+    v = torch.empty(tok.numel(), DL, device=dev)
+    k[~exact], v[~exact] = kc, vc
+    k[exact], v[exact] = torch.cat([el, er], 1), el
+    return k, v
+
+
+def _unit_read(kv, ex, ir, pu, lst, cfg, i, h, n, H, scale):
+    """_unit_set + _unit_kv over the whole read set: tokens (m,), keys (m, DL + DR), values (m, DL), inv_r * scale."""
+    tok, exact, lev, irs = _unit_set(kv, ex, ir, pu, lst, cfg, i, h, n, H, scale)
+    k, v = _unit_kv(kv, ex, tok, exact, lev)
+    return tok, k, v, irs
+
+
+def _chunks(m):
+    c = EXACT_UNIT_CHUNK if EXACT_UNIT_CHUNK and EXACT_UNIT_CHUNK > 0 else max(m, 1)
+    return [(a, min(m, a + c)) for a in range(0, m, c)] or [(0, 0)]
+
+
+def _exact_units(ql, qr_, kv, ex, ir, pu, lst, cfg, bad, scale):
+    """Exact fp32 read (no coarse-minus-refined subtraction) of the units (row, head) marked in bad (n, H): their
+    outputs (m, DL) rotated and lse (m,), in bad.nonzero() order (see REF_DEN_LO). The read set is decoded
+    EXACT_UNIT_CHUNK tokens at a time (one chunk: the unchunked arithmetic)."""
+    n, H, DL = ql.shape
+    os_, ls_ = [], []
+    for i, h in bad.nonzero().tolist():
+        tok, exact, lev, irs = _unit_set(kv, ex, ir, pu, lst, cfg, i, h, n, H, scale)
+        q = torch.cat([ql[i, h], qr_[i, h]]).float()
+        ch = _chunks(tok.numel())
+        if len(ch) == 1:
+            k, v = _unit_kv(kv, ex, tok, exact, lev)
+            s = (k @ q) * irs
+            lse = torch.logsumexp(s, 0)
+            os_.append(torch.exp(s - lse) @ v)
+        else:
+            s = torch.cat([(_unit_kv(kv, ex, tok[a:b], exact[a:b], lev[a:b])[0] @ q) * irs[a:b] for a, b in ch])
+            lse = torch.logsumexp(s, 0)
+            p = torch.exp(s - lse)
+            o = torch.zeros(DL, device=ql.device)
+            for a, b in ch:
+                o += p[a:b] @ _unit_kv(kv, ex, tok[a:b], exact[a:b], lev[a:b])[1]
+            os_.append(o)
+        ls_.append(lse)
+    return torch.stack(os_), torch.stack(ls_)
+
+
+def _exact_units_bwd(ql, qr_, dol, kv, ex, ir, state, bad, scale, accC, accR, dir_, seg, drop_pre):
+    """Gradients of the exact reads of _exact_units (dol unscaled, rotated): dq returned as (m, DL), (m, DR); dc / dk_rope
+    deposited (straight-through to the exact rows: key path ds * scale * inv_r * q, value path p * do) and d inv_r
+    added, as the kernels' deposits. Decoded EXACT_UNIT_CHUNK tokens at a time; every token is deposited once per
+    unit, so the deposits do not depend on the chunking (o and dq are sums over the chunks)."""
+    pu, _, lst, cfg = state
+    n, H, DL = ql.shape
+    seg0, sbc, sbr = seg
+    NC = DL // CW
+    dqs = []
+    for i, h in bad.nonzero().tolist():
+        tok, exact, lev, irs = _unit_set(kv, ex, ir, pu, lst, cfg, i, h, n, H, scale)
+        q = torch.cat([ql[i, h], qr_[i, h]]).float()
+        do = dol[i, h].float()
+        ch = _chunks(tok.numel())
+        if len(ch) == 1:
+            k1, v1 = _unit_kv(kv, ex, tok, exact, lev)
+            raw = k1 @ q
+            p = torch.softmax(raw * irs, 0)
+            o = p @ v1
+        else:
+            k1 = v1 = None
+            raw = torch.cat([_unit_kv(kv, ex, tok[a:b], exact[a:b], lev[a:b])[0] @ q for a, b in ch])
+            p = torch.softmax(raw * irs, 0)
+            o = torch.zeros(DL, device=ql.device)
+            for a, b in ch:
+                o += p[a:b] @ _unit_kv(kv, ex, tok[a:b], exact[a:b], lev[a:b])[1]
+        dq = None
+        for a, b in ch:
+            k, v = (k1, v1) if k1 is not None else _unit_kv(kv, ex, tok[a:b], exact[a:b], lev[a:b])
+            tk, pc = tok[a:b], p[a:b]
+            ds = pc * (v @ do - do @ o)
+            aa = ds * irs[a:b]
+            dq = aa @ k if dq is None else dq + aa @ k
+            dc = aa[:, None] * ql[i, h].float()[None] + pc[:, None] * do[None]
+            dkr = aa[:, None] * qr_[i, h].float()[None]
+            dir_[:, h // (H // ir.shape[1])].index_add_(0, tk, ds * raw[a:b] * scale)
+            late = tk >= seg0
+            tl_ = tk[late] - seg0
+            sbc.index_add_(1, tl_, dc[late].view(-1, NC, CW).permute(1, 0, 2))
+            sbr[0].index_add_(0, tl_, dkr[late])
+            if not drop_pre and bool((~late).any()):
+                if not accC.fp32 or not accR.fp32:
+                    raise NotImplementedError("exact unit reads deposit before seg0 into fp32 accumulators only")
+                accC.a.index_add_(1, tk[~late], dc[~late].view(-1, NC, CW).permute(1, 0, 2))
+                accR.a[0].index_add_(0, tk[~late], dkr[~late])
+        dqs.append(dq)
+    dq = torch.stack(dqs)
+    return dq[:, :DL], dq[:, DL:]
 
 
 def _sort_lists(lptr, ltok, llev, NL, T):
@@ -1441,7 +2124,7 @@ def _ref_bwd_part(ql, qr_, dol, lse, dd, dql, dqr, lptr, ltok, llev, slot, n, UR
     cv = torch.zeros(npair, RS, device=dev, dtype=cdt)
     ci = torch.zeros(npair, RS, device=dev, dtype=cdt)
     rargs = (ql, qr_, dol, *kv.args_ref(), ir, lptr, ltok, llev, lse, dd, dql, dqr)
-    rkw = dict(H=H, HP=cfg["HP"], RS=RS, NG=NG, DL=DL, DR=DR, BN=BN_REF, num_warps=warps, num_stages=1)
+    rkw = dict(H=H, HP=cfg["HP"], RS=RS, NG=NG, DL=DL, DR=DR, BN=BN_REF, NPL=kv.npl, num_warps=warps, num_stages=1)
     if not mix:
         slot = rk = rv = ri = ck                                        # unused (MIX off)
     ref_bwd_k[(UR,)](*rargs, ck, cv, ci, n, T, npg, scale, *kv.luts(), slot, rk, rv, ri, ci_scale=ci_s, MIX=mix,
@@ -1501,12 +2184,18 @@ def mla_bwd(ql, qr_, dol, o, lse, kv, ex, ir, state, qpos0, scale, accC, accR, d
     are kept exact in fp32 (an fp32 residual next to the fp16 / bf16 value), chosen by attention mass (the pairs with the
     largest sum over the unit's heads of the refined probability; needs the forward's pair_mass=True). drop_pre: tokens
     before seg0 get no deposits at all (accC / accR unused)."""
+    _no_sd(kv, "mla_bwd")
     pu, idx, lst, cfg = state
     n, H, DL = ql.shape
     DR = qr_.shape[2]
     NG = ir.shape[1]
     T = kv.T
     dev = ql.device
+    bad = lst[3].get("bad") if lst is not None else None
+    if bad is not None:                 # exact unit reads (_exact_units): their gradient from _exact_units_bwd, none here
+        dol_x = dol.float()
+        dol = dol.masked_fill(bad[..., None], 0.0)
+        lse = lse.masked_fill(bad, math.inf).contiguous()          # the kernels read nothing for them (_fwd_out)
     amax = float(dol.float().abs().max())
     # max |dol| scaled to DOL_TARGET: the dKV / refinement products of the scaled gradient are cast to fp16, and at a
     # target of 1024 they overflowed on real data (laptop smoke, step 2: NaN from the page / band dKV kernels; the
@@ -1525,22 +2214,28 @@ def mla_bwd(ql, qr_, dol, o, lse, kv, ex, ir, state, qpos0, scale, accC, accR, d
     # drop_pre: deposits on tokens before seg0 are dropped (accC / accR are not written; their gradient is not wanted)
     common = dict(ACC32=accC.fp32, QB=8, dscale=1.0 / gs, DROP=bool(drop_pre))
     kw = dict(H=H, NG=NG, DL=DL, DR=DR, BN=BN, num_warps=warps, num_stages=1)
+    # listed tokens: their gradients come from the refinement kernels only (the page / band passes skip them)
+    xm = listed_bitmap(lst[0], lst[1], lst[0].numel() - 1, T) if lst is not None else None   # rebuilt, not kept
+    xk = {} if xm is None else dict(xm=xm)
+    xmp, XW = (dir_, 1) if xm is None else (xm, xm.shape[1])
+    ex_kw = dict(RS=cfg["RS"], EXCL=xm is not None)
     if P and blk is not None:
         from . import pages_block as PB
         PB.blk_dkv(ql, qr_, dol, blk, lse, dd, accC, accR, sbc, sbr, dir_, seg0, Lseg, n, T, scale, mix_seed(seed, 11),
-                   kw, common)
+                   kw, common, xm=xm, RS=cfg["RS"])
     elif P:
         _hold_launch(pg_dkv_k, (P,), (ql, qr_, dol, *kv.args_c(), ir, cfg["tmap"], ptr, rows, lse, dd, accC.a, accC.s,
-                     accR.a, accR.s, sbc, sbr, dir_, seg0, Lseg, n, T, npg, scale, mix_seed(seed, 11), *kv.luts()),
-                     dict(BR=cfg["BRp"], HS=cfg["HS"], **kw, **common))
-    _pg(4, ql, qr_, kv, ir, idx, n, P, 1, scale, cfg, dict(kw, BN=32), do=dol, lse=lse, dd=dd, out=dql, out2=dqr)
-    _bd(4, ql, qr_, kv, ex, ir, n, qpos0, 1, scale, cfg, kw, do=dol, lse=lse, dd=dd, out=dql, out2=dqr)
+                     accR.a, accR.s, sbc, sbr, dir_, xmp, seg0, Lseg, n, T, npg, scale, mix_seed(seed, 11), *kv.luts(),
+                     XW), dict(BR=cfg["BRp"], HS=cfg["HS"], **ex_kw, **kw, **common))
+    _pg(4, ql, qr_, kv, ir, idx, n, P, 1, scale, cfg, dict(kw, BN=32), do=dol, lse=lse, dd=dd, out=dql, out2=dqr, **xk)
+    _bd(4, ql, qr_, kv, ex, ir, n, qpos0, 1, scale, cfg, kw, do=dol, lse=lse, dd=dd, out=dql, out2=dqr, **xk)
     w_lo_all = max(((qpos0 + 1 - 128) // 128) * 128, 128)
     ntiles = PAGE // BN + max(0, triton.cdiv(T - w_lo_all, BN))
     _hold_launch(band_dkv_k, (ntiles,), (ql, qr_, dol, *kv.args_c(), ex["xs_l"], ex["xx_l"], ex["xs_r"], ex["xx_r"],
-                 ir, lse, dd, accC.a, accC.s, accR.a, accR.s, sbc, sbr, dir_, seg0, Lseg, n, T, npg, qpos0, ex["x0"],
-                 ex["xx_l"].shape[0], w_lo_all, scale, mix_seed(seed, 13), *kv.luts()),
-                 dict(BR=cfg["BRb"], SINKS=ex["sinks"], TAIL=_tail(ex, qpos0), **kw, **common))
+                 ir, lse, dd, accC.a, accC.s, accR.a, accR.s, sbc, sbr, dir_, xmp, seg0, Lseg, n, T, npg, qpos0,
+                 ex["x0"], ex["xx_l"].shape[0], w_lo_all, scale, mix_seed(seed, 13), *kv.luts(), XW),
+                 dict(BR=cfg["BRb"], SINKS=ex["sinks"], TAIL=_tail(ex, qpos0), **ex_kw, **kw, **common))
+    del xm, xk, xmp                     # the bitmap is not held through the refinement part (the backward's peak)
     if lst is None:                                                     # coarse only: no refinement
         return dql / gs, dqr / gs
     # refinement: unit-major corrections + per-(pair, unit head) coefficients, token-major deposits
@@ -1587,7 +2282,12 @@ def mla_bwd(ql, qr_, dol, o, lse, kv, ex, ir, state, qpos0, scale, accC, accR, d
             # (the pair lists cloned: aligned like whole lists, so the kernels need no other Triton specialisation)
         _ref_bwd_part(*sub, kv, ir, rk, rv, ri, mix, coef_dtype, RS, cfg, T, npg, scale, seed, H, NG, DL, DR,
                       BN_REF, NT, warps, accC, accR, sbc, sbr, dir_, seg0, Lseg, common, st, dev)
-    return dql / gs, dqr / gs
+    dql, dqr = dql / gs, dqr / gs
+    if bad is not None:
+        xl, xr = _exact_units_bwd(ql, qr_, dol_x, kv, ex, ir, state, bad, scale, accC, accR, dir_, seg, drop_pre)
+        dql[bad] += xl
+        dqr[bad] += xr
+    return dql, dqr
 
 
 def list_bytes(n, H, T, keep, budgets, shared_pages, refsel, P=None, coef_bytes=2):

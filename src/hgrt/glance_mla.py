@@ -1,5 +1,5 @@
-"""Glance page selection + FoveaKV 2+2+2 (CB6) for the Mercurius-0.5 MLA cache: host side of kv read "glance"
-(csrc/glance_ops.cu; docs/PORT_GLANCE_FOVEAKV.md).
+"""Glance page selection + FoveaKV 2+2 (CB4, default for a 4-bit checkpoint) or 2+2+2 (CB6) for the Mercurius-0.5 MLA cache: host side of kv read "glance"
+(csrc/glance_ops.cu).
 
 The read is the training student's (Mercurius-Pipeline src/mercurius/quant/glance, configs/glance_foveakv.yaml). Ported
 here, so HgRT imports nothing from the pipeline:
@@ -11,6 +11,7 @@ Defaults (GLANCE) are configs/glance_foveakv.yaml's.
 """
 import math
 import os
+import warnings
 
 import torch
 
@@ -18,9 +19,22 @@ from .foveakv_mla import _Phi, _cond_mean, _phi, gaussian_lloyd_max
 
 PAGE = 128
 RANK = 8
-GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0, nesting=(2, 2, 2),
-              budgets={4: 0.10, 6: 0.05}, depth=6,
-              mode="compute", summary_bits=32, cache=4)
+GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0,
+              mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False)   # page selection only
+FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
+CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
+# READ-CHANGING OPTIONS (default off; the model was not trained with them -- A/B only):
+#   share_rows R > 1: the compressed prefill's rows share one page set per block of R consecutive rows (Mercurius-
+#     Pipeline selector.select_pages_shared, qat.kv.glance.share_rows: per-row sum-rule masses summed over the block's
+#     rows; budget of the block's first row); share_rb: the block read's rows per program (pages_block CFG RB, a
+#     divisor of R; 0 = the index's own) -- with shared sets a larger RB reads no masked page.
+#   est_tf32: the compressed prefill's page-score GEMMs in TF32 (selection at lower precision).
+# code: the FoveaKV code of the kept pages. "cb4" = NestedCodebook(4, 2), the 2+2 read (4-bit code, 2-bit coarse plane +
+# 2-bit refinement; the code Mercurius-0.5-4B-Preview was trained with); "cb6" = NestedCodebook(6, 2), the 2+2+2 read
+# of the Glance training student (configs/glance_foveakv.yaml). None: from the checkpoint's kv_cache (a "glance"
+# section with nesting [2, 2, 2] or bits 6 -> cb6, else cb4). nesting / depth follow the code when None: cb4 (2, 2) / 4,
+# cb6 (2, 2, 2) / 6. CB4 runs on the same three-plane kernels: its 15 boundaries each repeated 4 times (+ 3 at +inf)
+# give 6-bit cell indices 4 x i4 (third plane 0), levels l2 / l4 = CB4's 4 / 16 levels.
 # mode: "compute" = codes on the GPU, unselected pages skipped; "memory" = coarse page records and refinement planes in
 # pinned host memory, VRAM page cache of `cache` x the largest kept set (LRU), kept pages fetched zero-copy in the graph.
 # summary_bits: 32 = fp32 summaries (today's training), 4 = "s4" (symmetric per vector, fp16 absmax scale).
@@ -28,6 +42,10 @@ FILL = 3                                                            # memory mod
 KMEANS = dict(iters=8, rounds=4, seed=0, chunk=8192, m=16)        # selector.KMEANS
 KMEANS_HOST_FROM = 32768                                            # selector.KMEANS_HOST_FROM
 QSTAT_STRIDE = 4                                                    # selector.QSTAT_STRIDE
+# selector.DETERMINISTIC (Pipeline fix/selector-determinism; the switch of glance_tk.kernels.DETERMINISTIC): the k-means
+# centroid sums in a fixed order in fp64 (glance_tk.selector_triton.CentroidSums) instead of index_add_'s fp32 atomics, and
+# the capacity rounds' argsort stable, so the prompt's token map is bit-identical run to run. False: before.
+DETERMINISTIC = os.environ.get("GLANCE_DETERMINISTIC", "1") != "0"
 ORTH_TOL = 1e-5
 _EXT = None
 _CACHE = {}
@@ -37,7 +55,7 @@ def gext():
     """JIT build of csrc/glance_ops.cu (its own extension: packed_ops.cu stays untouched)."""
     global _EXT
     if _EXT is None:
-        from torch.utils.cpp_extension import load
+        from hgrt.ext_load import load
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:
             major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (8, 7)
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
@@ -49,18 +67,69 @@ def gext():
     return _EXT
 
 
+def default_code(kvc=None):
+    """the checkpoint's FoveaKV code: cb6 when its kv_cache says 2+2+2 (a glance section with nesting [2, 2, 2], or
+    bits 6), else cb4 (Mercurius-0.5-4B-Preview: format foveakv, bits 4)."""
+    kvc = kvc or {}
+    gl = kvc.get("glance") or {}
+    if list(gl.get("nesting") or []) == [2, 2, 2] or int(kvc.get("bits", 4)) == 6:
+        return "cb6"
+    return "cb4"
+
+
+def split_glance(over):
+    """(page-selection keys, FoveaKV keys) of a glance= dict. FoveaKV keys inside it (code, nesting, depth, budgets)
+    are deprecated aliases of the engine's fovea_code / fovea_depth / fovea_budgets."""
+    over = dict(over or {})
+    fv = {k: over.pop(k) for k in list(over) if k in FOVEA}
+    if fv:
+        warnings.warn(f"glance= keys {sorted(fv)} are FoveaKV settings: pass fovea_code / fovea_depth / fovea_budgets",
+                      DeprecationWarning, stacklevel=3)
+    return over, fv
+
+
+def fovea_config(over=None, kvc=None):
+    """FoveaKV's settings for the Mercurius-0.5 MLA cache: code (cb4 = "2+2" | cb6 = "2+2+2"; None: the checkpoint's),
+    nesting (follows the code), depth (bits read at most: 2 | 4 | 6; None: all of the code), budgets (fraction of the
+    coded tokens read at 4 / 6 bits)."""
+    if over and set(over) - set(FOVEA):
+        raise ValueError(f"FoveaKV settings: keys {sorted(FOVEA)} only, got {sorted(over)}")
+    f = dict(FOVEA)
+    f.update({k: v for k, v in (over or {}).items() if v is not None})
+    f["budgets"] = {int(k): float(v) for k, v in f["budgets"].items()}
+    if f["code"] is None:
+        f["code"] = ("cb6" if list(f["nesting"]) == [2, 2, 2] else "cb4") if f["nesting"] is not None \
+            else default_code(kvc)
+    if f["code"] not in CODES:
+        raise ValueError(f"FoveaKV code must be one of {sorted(CODES)}, got {f['code']!r}")
+    f["code"] = CODES[f["code"]]
+    full = (2, 2) if f["code"] == "cb4" else (2, 2, 2)
+    f["nesting"] = full if f["nesting"] is None else tuple(f["nesting"])
+    f["depth"] = 2 * len(full) if f["depth"] is None else f["depth"]
+    if f["nesting"] != full:
+        raise ValueError(f"FoveaKV code {f['code']} has nesting {list(full)}, got {list(f['nesting'])}")
+    if f["depth"] not in (2, 4, 6) or f["depth"] > 2 * len(full):
+        raise ValueError(f"FoveaKV depth for code {f['code']}: 2 .. {2 * len(full)} in steps of 2, got {f['depth']}")
+    return f
+
+
 def glance_config(over=None):
+    """the page-selection (SparsePage) settings; FoveaKV's are fovea_config."""
     if over and ({"sinks", "rule"} & set(over)):
         raise ValueError("glance: the exact rows follow the engine's fovea_read (sinks / tail rule), not glance keys")
+    if over and set(over) - set(GLANCE):
+        raise ValueError(f"glance read: keys {sorted(GLANCE)} only, got {sorted(over)}")
     g = dict(GLANCE)
     g.update(over or {})
-    g["budgets"] = {int(k): float(v) for k, v in g["budgets"].items()}
-    if tuple(g["nesting"]) != (2, 2, 2) or g["heads"] != "sum" or g["summary_rank"] != RANK:
-        raise ValueError(f"glance read: nesting [2, 2, 2], heads 'sum', summary_rank {RANK} only, got {g}")
-    if g["pages"] not in ("clustered", "contiguous") or g["depth"] not in (2, 4, 6):
-        raise ValueError(f"glance read: pages clustered | contiguous, depth 2 | 4 | 6, got {g}")
+    if g["heads"] != "sum" or g["summary_rank"] != RANK:
+        raise ValueError(f"glance read: heads 'sum', summary_rank {RANK} only, got {g}")
+    if g["pages"] not in ("clustered", "contiguous"):
+        raise ValueError(f"glance read: pages clustered | contiguous, got {g}")
     if g["mode"] not in ("compute", "memory") or g["summary_bits"] not in (32, 4) or not g["cache"] >= 1:
         raise ValueError(f"glance read: mode compute | memory, summary_bits 32 | 4, cache >= 1, got {g}")
+    R, rb = int(g["share_rows"]), int(g["share_rb"])
+    if R < 0 or R == 1 or (R and 1024 % R) or rb < 0 or (rb and (not R or R % rb)):
+        raise ValueError(f"glance read: share_rows 0 or a divisor of 1024 > 1, share_rb 0 or a divisor of it, got {g}")
     return g
 
 
@@ -109,14 +178,31 @@ def cb6():
     return _CACHE["cb6"]
 
 
-def shrinkage(shrink=True):
-    """([key factors at 2, 4, 6 bits], [value factors]) = codec.codebook_luts's scalings."""
-    D = cb6()[4]
+def cb4():
+    """CB4 = FoveaKV's NestedCodebook(4, 2) (foveakv_mla.nested_codebook) in the three-plane form of cb6():
+    (bnd64 (63,): the 15 boundaries each 4 times then 3 x +inf, so that idx6 = #(bnd64 < z) = 4 x idx4; l2 (4,) = the
+    coarse levels, l4 (16,) = the 16 levels, l6 (64,) = l4[i6 >> 2]; (D2, D4, D4)) fp64."""
+    if "cb4" not in _CACHE:
+        from .foveakv_mla import nested_codebook
+        bnd16, lut16, lut4, mse_f, mse_c = nested_codebook()
+        inf = torch.tensor([float("inf")] * 3, dtype=torch.float64)
+        bnd = torch.cat([bnd16.repeat_interleave(4), inf])
+        _CACHE["cb4"] = (bnd, lut4, lut16, lut16.repeat_interleave(4), (mse_c, mse_f, mse_f))
+    return _CACHE["cb4"]
+
+
+def codebook(code="cb6"):
+    return cb4() if code == "cb4" else cb6()
+
+
+def shrinkage(shrink=True, code="cb6"):
+    """([key factors at 2, 4, 6 bits], [value factors]) = codec.codebook_luts's scalings (cb4: FoveaKV's)."""
+    D = codebook(code)[4]
     return ([(1 - d) ** -0.5 if shrink else 1.0 for d in D], [1.0 / (1 - d) if shrink else 1.0 for d in D])
 
 
-def set_luts(dev="cuda"):
-    bnd, l2, l4, l6, _ = cb6()
+def set_luts(dev="cuda", code="cb6"):
+    bnd, l2, l4, l6, _ = codebook(code)
     gext().glance_set_luts(bnd.float().to(dev).contiguous(), torch.cat([l2, l4, l6]).float().to(dev).contiguous())
 
 
@@ -143,11 +229,11 @@ def gain_table(w, lo=-8.0, spn=64.0, n=1024, dev="cuda"):
     return torch.exp(lo + (idx + 0.5) / spn - 0.5 * math.log(w)).float().to(dev).contiguous()
 
 
-def levels(codes_c, codes_2, codes_3, which):
-    """unpack (n, C / 4) planes -> the CB6 level index per channel (n, C) for which = 0 (2-bit), 1 (4-bit), 2 (6-bit)."""
+def levels(codes_c, codes_2, codes_3, which, code="cb6"):
+    """unpack (n, C / 4) planes -> the level per channel (n, C) for which = 0 (2-bit), 1 (4-bit), 2 (6-bit)."""
     un = lambda b: torch.stack([(b.long() >> (2 * i)) & 3 for i in range(4)], -1).view(b.shape[0], -1)
     c, a2, a3 = un(codes_c), un(codes_2), un(codes_3)
-    _, l2, l4, l6, _ = cb6()
+    _, l2, l4, l6, _ = codebook(code)
     i6 = (c << 4) | (a2 << 2) | a3
     return [l2.float().to(c.device)[c], l4.float().to(c.device)[i6 >> 2], l6.float().to(c.device)[i6]][which]
 
@@ -204,7 +290,15 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16,
         for c0 in range(0, N, chunk):
             yield slice(c0, min(N, c0 + chunk))
 
+    det = DETERMINISTIC and dev.type == "cuda"
+
     def scatter_mean_sum(lab):
+        if det:                                  # fixed order, fp64 (selector.DETERMINISTIC)
+            from .glance_tk.selector_triton import CentroidSums
+            acc = CentroidSums(k, X.shape[1], dev)
+            for s_ in ([slice(0, N)] if not host else chunks()):
+                acc.add(rows(s_), lab[s_])
+            return acc.result()
         S = torch.zeros(k, X.shape[1], device=dev)
         if not host:
             return S.index_add_(0, lab, X)
@@ -214,8 +308,10 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16,
 
     g = torch.Generator(device=dev).manual_seed(seed)
     Cn = rows(torch.randperm(N, generator=g, device=dev)[:k]).clone()
-    # row norms by row chunk (the same per-row values; no second copy of X)
-    x2 = torch.cat([(r * r).sum(-1, keepdim=True) for r in (rows(s_) for s_ in chunks())])
+    if host or not det:  # row norms by row chunk (no second copy of X)
+        x2 = torch.cat([(r * r).sum(-1, keepdim=True) for r in (rows(s_) for s_ in chunks())])
+    else:                                        # the training selector's one reduction
+        x2 = (X * X).sum(-1, keepdim=True)
     m = min(m, k)
 
     def dist(Cc, idx):
@@ -245,7 +341,7 @@ def balanced_kmeans_lean(X, k, cap, iters=8, rounds=4, seed=0, chunk=8192, m=16,
                 e_ = ex[c0:c0 + chunk]
                 d_ = dist(Cn, un[e_]).masked_fill((room == 0)[None], float("inf"))
                 dm[e_], ch[e_] = d_.min(-1)
-            o = torch.argsort(ch.double() * 1e12 + dm.double().clamp(-1e11, 1e11))
+            o = torch.argsort(ch.double() * 1e12 + dm.double().clamp(-1e11, 1e11), stable=det)
             un, ch = un[o], ch[o]
             start = torch.searchsorted(ch, ch)
             rank = torch.arange(len(ch), device=dev) - start

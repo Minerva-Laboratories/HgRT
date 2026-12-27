@@ -358,7 +358,7 @@ class SpecDecoder:
     def warm(self, ks=None):
         """capture every graph that run() may need (state restored)."""
         for k in (ks or (self.ks if self.adaptive else (self.k,))):
-            for p in ((0, 1) if self.fused else (0,)):
+            for p in ([0, 1] if self.fused else [0]):
                 self._graph(k, p)
 
     @torch.no_grad()

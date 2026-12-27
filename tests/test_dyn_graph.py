@@ -7,7 +7,7 @@ scores (gap < 1e-4), swaps stay below 1e-4 of the selections, and steps without 
 import pytest
 import torch
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.skipif(__import__("hgrt.deps", fromlist=["x"]).foveakv_gpu().CODEC != "v1", reason="codec v1 (HGRT_FOVEAKV_CODEC=v1)")]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -50,7 +50,10 @@ def test_dyn_graph_matches_eager_reference(select, kernels):
         if hot_ref is not None:
             h = gc.last_hot
             n = gc.n_comp
-            sc = (gc.logits[:, :, :n] - gc.last_lse.view(Hkv, fg.G, 1)).amax(1)       # the graph's selection scores
+            if kernels == "tc":                       # the tc step marks the hot logits -inf; its scores are kept
+                sc = gc._sel_buf[:, :n]
+            else:
+                sc = (gc.logits[:, :, :n] - gc.last_lse.view(Hkv, fg.G, 1)).amax(1)   # the graph's selection scores
             for hh in range(Hkv):
                 a = set(hot_ref[hh].tolist()); b = set(x for x in h[hh].tolist() if x >= 0)
                 if a != b:

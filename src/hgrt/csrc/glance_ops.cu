@@ -1,7 +1,7 @@
 // Glance page selection + FoveaKV 2+2+2 (CB6) decode read for the Mercurius-0.5 MLA cache (kv="glance").
 //
 // The read is the training student's (Mercurius-Pipeline src/mercurius/quant/glance: reference.py / kernels.py /
-// selector.py / codec.py; docs/PORT_GLANCE_FOVEAKV.md lists every difference). Per decode row m at position t
+// selector.py / codec.py; glance_mla.py documents the options). Per decode row m at position t
 // (device-side npos[m]), npg = max(0, (t + 1 - 128) / 128) complete pages older than the window:
 //   1. page estimates   est_h(p) = qs.mu + sigma/2 (sum_r lam_r (qs.U_r)^2 + rho (|qs|^2 - sum_r (qs.U_r)^2)),
 //                       qs = scale [q_rope | q_lat], summaries of KV group g(h) (glance_summarize), pages 1 .. npg-1
@@ -54,6 +54,18 @@ __device__ __forceinline__ float warp_sum16_t(const float (&v)[16]) {
   float a1 = (u2 ? a2[1] : a2[0]) + __shfl_xor_sync(0xffffffff, u2 ? a2[0] : a2[1], 2);
   return a1 + __shfl_xor_sync(0xffffffff, a1, 1);
 }
+// fp32 pair -> bf16 hi + lo (HgRT packed_ops.cu split_bf2) and the bf16 m16n8k16 mma (packed_ops.cu mma_bf16_16816)
+__device__ __forceinline__ void split_bf2(float a, float b, uint32_t& hi, uint32_t& lo) {
+  __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+  const float2 hf = __bfloat1622float2(h);
+  __nv_bfloat162 l = __floats2bfloat162_rn(a - hf.x, b - hf.y);
+  hi = *reinterpret_cast<uint32_t*>(&h); lo = *reinterpret_cast<uint32_t*>(&l);
+}
+__device__ __forceinline__ void mma_bf16_16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ int npg_of(long t) { const long v = (t + 1 - PG) / PG; return v > 0 ? (int)v : 0; }
 // 1 / rms stored fp16 or fp32 (the engine's fovea_ir)
 __device__ __forceinline__ float ldir(const void* p, size_t i, int ir32) {
@@ -71,15 +83,31 @@ __device__ __forceinline__ float kfloat(unsigned k) { return __uint_as_float((k 
 
 // k-th largest of v[lo .. hi) (exact radix select over the order-preserving keys; one block, all threads call it).
 // Returns +inf for k <= 0. Integer histograms: the result does not depend on the order of the atomics.
+// HGRT_GLANCE_KTH_AGG (glance_set_kth_agg): 1 (default) = the radix histograms of block_kth add warp-aggregated counts
+// (lanes of a warp with the same bin: one shared-memory atomic of their count; ranks / page scores of a row share their
+// top key bytes, so plain per-element atomics serialise on a few bins); 0 = one atomic per element. Same counts.
+__device__ int g_kth_agg_d = 1;
+
 __device__ float block_kth(const float* v, int lo, int hi, long kk, unsigned* hist, unsigned* sbk) {
   if (kk <= 0) return INFINITY;
   unsigned prefix = 0u, mask = 0u, k = (unsigned)kk;
+  const bool agg = g_kth_agg_d != 0;
   for (int sh = 24; sh >= 0; sh -= 8) {
     for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
     __syncthreads();
-    for (int s = lo + threadIdx.x; s < hi; s += blockDim.x) {
-      const unsigned key = fkey(v[s]);
-      if ((key & mask) == prefix) atomicAdd(&hist[(key >> sh) & 255u], 1u);
+    if (agg) {                                   // uniform loop: every lane of every warp reaches __match_any_sync
+      for (int s0 = lo; s0 < hi; s0 += blockDim.x) {
+        const int s = s0 + threadIdx.x;
+        unsigned b = 256u;                       // 256: no bin (out of range or another prefix)
+        if (s < hi) { const unsigned key = fkey(v[s]); if ((key & mask) == prefix) b = (key >> sh) & 255u; }
+        const unsigned peers = __match_any_sync(0xffffffffu, b);
+        if (b < 256u && (int)(threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(&hist[b], (unsigned)__popc(peers));
+      }
+    } else {
+      for (int s = lo + threadIdx.x; s < hi; s += blockDim.x) {
+        const unsigned key = fkey(v[s]);
+        if ((key & mask) == prefix) atomicAdd(&hist[(key >> sh) & 255u], 1u);
+      }
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -158,7 +186,8 @@ __global__ void __launch_bounds__(128) glance_encode_k(GlEnc E0, GlEnc E1, int n
     }
     const size_t col = (hh * hd + j) / 4;
     E.pc[(size_t)(E.cmod ? s % E.cmod : s) * (E.C / 4) + col] = bc;
-    E.p2[(size_t)s * (E.C / 4) + col] = b2; E.p3[(size_t)s * (E.C / 4) + col] = b3;
+    E.p2[(size_t)s * (E.C / 4) + col] = b2;
+    if (E.p3) E.p3[(size_t)s * (E.C / 4) + col] = b3;     // CB6 only (CB4 stores no third plane: p3 null)
   }
   if (j == 0) {
     const float n = (float)(1 << nbits);
@@ -538,6 +567,67 @@ __global__ void __launch_bounds__(16 * 32) glance_blse_k(const float* __restrict
   if (lane == 0) blse[m * AH + h] = mx + logf(sm);
 }
 
+// glance_blse2_k: glance_blse_k with the per-token products spread over 16 warps (grid (head, row)): token i's score
+// is computed by warp i % 16 with exactly glance_blse_k's lane assignment, fmaf order and warp_sum, kept in shared
+// memory, then one thread runs the same online max / sum over the tokens in the same order -> bit-identical blse.
+// glance_blse_k runs one warp per head through every token serially (latency bound: ~1.1 ms per call at M = 1).
+constexpr int BLSE_TILE = 2048;
+__global__ void __launch_bounds__(16 * 32) glance_blse2_k(const float* __restrict__ qr, const float* __restrict__ ql, int r,
+    const long* __restrict__ npos, float scale, const __nv_bfloat16* __restrict__ p0c, const __nv_bfloat16* __restrict__ p0r,
+    const __nv_bfloat16* __restrict__ ring_c, const __nv_bfloat16* __restrict__ ring_r, int RW, const void* __restrict__ ir, int ir32, int cs,
+    int G, float* __restrict__ blse) {
+  const int h = blockIdx.x, m = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = h / (AH / G);
+  const long t = npos[m];
+  const int npg = cs >= 0 ? npg_cs(cs) : npg_of(t);
+  if (npg < 1) return;
+  __shared__ float sa[BLSE_TILE];
+  constexpr int NE = 640 / 32;
+  float q[NE], qk[2];
+#pragma unroll
+  for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; q[e] = d < r ? scale * ql[((size_t)m * AH + h) * r + d] : 0.f; }
+#pragma unroll
+  for (int e = 0; e < 2; e++) qk[e] = scale * qr[((size_t)m * AH + h) * ARD + lane + 32 * e];
+  float mx = -INFINITY, sm = 0.f;
+  const long lo = (long)npg * PG;
+  const long n = PG + (t - lo + 1);
+  for (long i0 = 0; i0 < n; i0 += BLSE_TILE) {
+    const long i1 = i0 + BLSE_TILE < n ? i0 + BLSE_TILE : n;
+    for (long i = i0 + w; i < i1; i += 16) {
+      const long tok = i < PG ? i : lo + (i - PG);
+      const __nv_bfloat16* xc = i < PG ? p0c + (size_t)i * r : ring_c + (size_t)(tok % RW) * r;
+      const __nv_bfloat16* xr = i < PG ? p0r + (size_t)i * ARD : ring_r + (size_t)(tok % RW) * ARD;
+      float a = 0.f;
+#pragma unroll
+      for (int e = 0; e < NE; e++) { const int d = lane + 32 * e; if (d < r) a = fmaf(q[e], __bfloat162float(xc[d]), a); }
+#pragma unroll
+      for (int e = 0; e < 2; e++) a = fmaf(qk[e], __bfloat162float(xr[lane + 32 * e]), a);
+      a = warp_sum(a) * ldir(ir, (size_t)tok * G + g, ir32);
+      if (lane == 0) sa[i - i0] = a;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+      for (long i = i0; i < i1; i++) {
+        const float a = sa[i - i0];
+        const float nm = fmaxf(mx, a);
+        sm = sm * __expf(mx - nm) + __expf(a - nm);
+        mx = nm;
+      }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) blse[m * AH + h] = mx + logf(sm);
+}
+static int g_blse_kernel = -1;          // HGRT_GLANCE_BLSE_K: 2 (default) = glance_blse2_k, 1 = glance_blse_k
+static int blse_kernel() {
+  if (g_blse_kernel < 0) { const char* v = getenv("HGRT_GLANCE_BLSE_K"); g_blse_kernel = v && v[0] == '1' ? 1 : 2; }
+  return g_blse_kernel;
+}
+void glance_set_blse_kernel(int64_t k) { g_blse_kernel = (int)k; }
+#define GLANCE_BLSE(M_, ...)                                                                                       \
+  do {                                                                                                             \
+    if (blse_kernel() == 1) glance_blse_k<<<(M_), 16 * 32, 0, st>>>(__VA_ARGS__);                                  \
+    else glance_blse2_k<<<dim3(AH, (M_)), 16 * 32, 0, st>>>(__VA_ARGS__);                                          \
+  } while (0)
+
 // per row (one block of 1024): page scores, top (m - 1) candidates + page 0, the ascending page list, slot count
 __global__ void __launch_bounds__(1024) glance_select_k(const float* __restrict__ est, const float* __restrict__ blse,
     const long* __restrict__ npos, int NP, float keep, float* __restrict__ psc, int* __restrict__ plist,
@@ -652,17 +742,36 @@ __device__ __forceinline__ long slot_tok(const GlRead& F, int m, int s, int nps,
 }
 
 // PASS 1: coarse scores of every slot -> sc. PASS 2: every slot at its level -> split partials (m, l, ax, ar).
-template <int AR, int PASS>
+// TC (HGRT_GLANCE_READ_TC, default 1): the products of the coded tokens on the bf16 tensor cores as fovea_codes_k does
+// (fp32 operands as bf16 hi + lo, 3 mma: lo*hi, hi*lo, hi*hi, fp32 accumulation; the rounding class of fovea_codes_k):
+//   - scores of a unit whose 16 slots are all coded: 16 heads x 16 tokens x (AR + 64), K split 8 ways x 2 token tiles
+//     over the 16 warps, the 8 K partials summed in a fixed order (deterministic; a token's score depends on its own
+//     column only, so pass 2's recomputed units give pass 1's value for their coarse tokens); other units (sinks, the
+//     exact tail) as TC = 0;
+//   - the coded values' P . V (heads x tokens . tokens x channels, warp h: channels h AR / 16 ..), the shrinkage in P.
+// Everything else (slots, tiers, decode, block means, exact tokens, online softmax order) is the TC = 0 kernel's.
+// Shared memory (dynamic): sv [CH][AR + SVP] | svr [CH][ARD + SVP] | TC: red [8][16][RHS] | sp [16][RHS] | sal [16].
+constexpr int GR_RHS = 24;
+__host__ __device__ constexpr int gread_smem(int AR, bool TC) {
+  return (CH * (AR + (TC ? 8 : 4)) + CH * (ARD + (TC ? 8 : 4)) + (TC ? (8 * 16 * GR_RHS + 16 * GR_RHS + 16) : 0)) * 4;
+}
+template <int AR, int PASS, bool TC>
 __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict__ qr, const float* __restrict__ ql,
     const float* __restrict__ qrr, const float* __restrict__ qlr, const long* __restrict__ npos, float scale, GlRead F,
     float* __restrict__ sc, int ns, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pax,
-    float* __restrict__ par) {
-  constexpr int NH = AR / 128, WPT = AR / 16, NE = AR / 32;
+    float* __restrict__ par, int pf) {
+  constexpr int NH = AR / 128, WPT = AR / 16, NE = AR / 32, SVP = TC ? 8 : 4;   // +8: conflict-free mma fragment loads
+  constexpr int KL = AR / 16, KS = KL + ARD / 16, NSTEP = (KS + 7) / 8, NT = AR / 128, RHS = GR_RHS;
   const int m = blockIdx.y, tid = threadIdx.x, lane = tid & 31, h = tid >> 5;
   const long t = npos[m];
   const int npg = F.cs >= 0 ? npg_cs(F.cs) : npg_of(t), nps = F.npsel[m], nsl = F.nslot[m], nun = (nsl + CH - 1) / CH;
   const long exf = F.cs >= 0 ? (long)npg * PG : exact_from(t, F.rule);
-  __shared__ float sv[CH][AR + 4], svr[CH][ARD + 4];
+  extern __shared__ __align__(16) float gdsm[];
+  float (*sv)[AR + SVP] = reinterpret_cast<float (*)[AR + SVP]>(gdsm);
+  float (*svr)[ARD + SVP] = reinterpret_cast<float (*)[ARD + SVP]>(gdsm + CH * (AR + SVP));
+  float* red = gdsm + CH * (AR + SVP) + CH * (ARD + SVP);   // TC: [8 K slices][16 heads][RHS]
+  float* sp = red + 8 * 16 * RHS;                            // TC: [16 heads][RHS] shrunk coded-token weights
+  float* sal = sp + 16 * RHS;                                // TC: [16] per-head rescale of the running max
   __shared__ float sg[CH][NH], sgr[CH], sir[CH][AH], slut[84];
   __shared__ long stok[CH];
   __shared__ int tier[CH], sblk[CH], uni;
@@ -670,50 +779,95 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
   __shared__ const short* pgl[CH];
   unsigned long long rfb = 0;                           // refinement bytes read from the host (memory mode)
   if (tid < 84) slut[tid] = g_lev[tid];
-  float qv[NE], qk[2], qvr[NE], qkr[2];
+  // rotated query: registers (TC = 0) or read where used (TC: its A fragments are in registers instead)
+  float qv[NE], qk[2], qvr[TC ? 1 : NE], qkr[TC ? 1 : 2];
+  const float* qlrh = qlr + ((size_t)m * AH + h) * AR;
+  const float* qrrh = qrr + ((size_t)m * AH + h) * ARD;
 #pragma unroll
   for (int e = 0; e < NE; e++) {
     qv[e] = ql[((size_t)m * AH + h) * AR + lane + 32 * e];
-    qvr[e] = qlr[((size_t)m * AH + h) * AR + lane + 32 * e];
+    if (!TC) qvr[e] = qlrh[lane + 32 * e];
   }
 #pragma unroll
   for (int e = 0; e < 2; e++) {
     qk[e] = qr[((size_t)m * AH + h) * ARD + lane + 32 * e];
-    qkr[e] = qrr[((size_t)m * AH + h) * ARD + lane + 32 * e];
+    if (!TC) qkr[e] = qrrh[lane + 32 * e];
+  }
+  const int fg = lane >> 2, f4 = lane & 3, ks = h >> 1, ntl = h & 1;   // TC: mma fragment coordinates, K slice, token tile
+  uint32_t qah[TC ? NSTEP : 1][4], qal[TC ? NSTEP : 1][4];             // TC: A fragments (heads x K) for this warp's slice
+  if (TC) {
+    const float* ql0 = qlr + (size_t)m * AH * AR;
+    const float* qr0 = qrr + (size_t)m * AH * ARD;
+#pragma unroll
+    for (int i = 0; i < NSTEP; i++) {
+      const int st = ks + 8 * i;
+      if (st < KS) {
+        const float* q0 = st < KL ? ql0 + fg * AR + 16 * st : qr0 + fg * ARD + 16 * (st - KL);
+        const int hs = st < KL ? 8 * AR : 8 * ARD;
+        split_bf2(q0[2 * f4], q0[2 * f4 + 1], qah[i][0], qal[i][0]);
+        split_bf2(q0[hs + 2 * f4], q0[hs + 2 * f4 + 1], qah[i][1], qal[i][1]);
+        split_bf2(q0[2 * f4 + 8], q0[2 * f4 + 9], qah[i][2], qal[i][2]);
+        split_bf2(q0[hs + 2 * f4 + 8], q0[hs + 2 * f4 + 9], qah[i][3], qal[i][3]);
+      }
+    }
   }
   const float th4 = PASS == 2 ? F.thr[m * 4] : 0.f, th6 = PASS == 2 ? F.thr[m * 4 + 1] : 0.f;
   const int tie4 = PASS == 2 ? __float_as_int(F.thr[m * 4 + 2]) : -1, tie6 = PASS == 2 ? __float_as_int(F.thr[m * 4 + 3]) : -1;
-  float rm = -INFINITY, rl = 0.f, ax[NE], ar[NE];
+  float rm = -INFINITY, rl = 0.f, ax[NE], ar[TC ? 1 : NE], arm[TC ? NT : 1][4];   // arm: TC coded values, mma C layout
 #pragma unroll
-  for (int e = 0; e < NE; e++) { ax[e] = 0.f; ar[e] = 0.f; }
+  for (int e = 0; e < NE; e++) { ax[e] = 0.f; if (!TC) ar[e] = 0.f; }
+#pragma unroll
+  for (int j = 0; j < (TC ? NT : 1); j++) { arm[j][0] = 0.f; arm[j][1] = 0.f; arm[j][2] = 0.f; arm[j][3] = 0.f; }
   float* scr = sc + ((size_t)m * AH + h) * F.Tmax;
   const float* qmbr = F.qmb + ((size_t)m * AH + h) * F.NB;
+  // a unit's slot setup (threads tid < CH, slot s0 + tid): token, tier, the page's cache slot (memory mode), the RoPE
+  // gain code. With pf (HGRT_GLANCE_READ_PF, default 1) the next unit's setup is fetched into these registers while
+  // the current unit is decoded and computed (its loads -- plist, tmap, rank, page slot, gain code -- off the critical
+  // path); the same loads and values, so the same result.
+  long q_tok = 0;
+  int q_tr = -1, q_cs = -1;
+  short q_gr = 0;
+  auto fetch = [&](int uu) {
+    const int s0_ = uu * CH, tn_ = min(CH, nsl - s0_);
+    q_tok = 0; q_tr = -1; q_cs = -1;
+    if (tid < tn_) {
+      const int sl = s0_ + tid;
+      q_tok = slot_tok(F, m, sl, nps, npg);
+      const bool A = q_tok < F.sinks || q_tok >= exf;
+      if (A) q_tr = 0;
+      else if (PASS == 1) q_tr = 1;
+      else { const float rk = F.rank[(size_t)m * F.Tmax + sl];
+             const bool in6 = rk > th6 || (rk == th6 && sl <= tie6), in4 = rk > th4 || (rk == th4 && sl <= tie4);
+             q_tr = in6 ? 3 : (in4 ? 2 : 1); }
+      if (F.mem && sl < nps * PG) q_cs = F.page_slot[F.plist[(size_t)m * F.NP + (sl >> 7)]];
+      if (q_tr != 0) {
+        const short* gr_ = q_cs >= 0
+            ? reinterpret_cast<const short*>(F.cache + (size_t)q_cs * F.RB + (size_t)PG * (AR / 4 + 16) + PG * NH * 2) + (sl & (PG - 1))
+            : F.gr + (F.cmod ? (size_t)(q_tok % F.cmod) : (size_t)q_tok);
+        q_gr = *gr_;
+      }
+    }
+  };
+  if (pf && tid < CH && (int)blockIdx.x < nun) fetch(blockIdx.x);
   for (int u = blockIdx.x; u < nun; u += ns) {
     const int s0 = u * CH, tn = min(CH, nsl - s0);
     __syncthreads();
     if (tid < CH) {
-      int tr = -1;
-      long tok = 0;
+      if (!pf) fetch(u);
+      const int tr = q_tr;
+      const long tok = q_tok;
       if (tid < tn) {
         const int sl = s0 + tid;
-        tok = slot_tok(F, m, sl, nps, npg);
-        const bool A = tok < F.sinks || tok >= exf;
-        if (A) tr = 0;
-        else if (PASS == 1) tr = 1;
-        else { const float rk = F.rank[(size_t)m * F.Tmax + sl];
-               const bool in6 = rk > th6 || (rk == th6 && sl <= tie6), in4 = rk > th4 || (rk == th4 && sl <= tie4);
-               tr = in6 ? 3 : (in4 ? 2 : 1); }
-        const uint8_t *a1, *b1; const short *gl, *gr_;
-        if (F.mem && sl < nps * PG) {                   // a page slot: plane 1 and gains from its page's cache slot
-          const int pg = F.plist[(size_t)m * F.NP + (sl >> 7)], j = sl & (PG - 1);
-          const uint8_t* base = F.cache + (size_t)F.page_slot[pg] * F.RB;
+        const uint8_t *a1, *b1; const short* gl;
+        if (q_cs >= 0) {                                // a page slot: plane 1 and gains from its page's cache slot
+          const int j = sl & (PG - 1);
+          const uint8_t* base = F.cache + (size_t)q_cs * F.RB;
           a1 = base + (size_t)j * (AR / 4); b1 = base + (size_t)PG * (AR / 4) + j * 16;
           gl = reinterpret_cast<const short*>(base + (size_t)PG * (AR / 4 + 16)) + j * NH;
-          gr_ = reinterpret_cast<const short*>(base + (size_t)PG * (AR / 4 + 16) + PG * NH * 2) + j;
         } else {                                        // per-token arrays (memory mode: the VRAM fill ring)
           const size_t row = F.cmod ? (size_t)(tok % F.cmod) : (size_t)tok;
           a1 = F.cc + row * (AR / 4); b1 = F.rc + row * (ARD / 4);
-          gl = F.gc + row * NH; gr_ = F.gr + row;
+          gl = F.gc + row * NH;
         }
         // refinement planes at the token row: VRAM (compute mode) or pinned host, read over PCIe (memory mode, as the
         // FoveaKV GQA offload reads its residual planes)
@@ -721,18 +875,19 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
         const uint8_t *b2 = F.r2 + (size_t)tok * (ARD / 4), *b3 = F.r3 + (size_t)tok * (ARD / 4);
         if (F.mem && PASS == 2 && tr >= 2) rfb += tr == 2 ? AR / 4 + 16 : 2 * (AR / 4 + 16);
         pa1[tid] = a1; pa2[tid] = a2; pa3[tid] = a3; pb1[tid] = b1; pb2[tid] = b2; pb3[tid] = b3; pgl[tid] = gl;
-        if (tr != 0) sgr[tid] = F.glut64[*gr_];
+        if (tr != 0) sgr[tid] = F.glut64[q_gr];
       }
       stok[tid] = tok; tier[tid] = tr; sblk[tid] = (int)(tok / PG);
+      if (pf && u + ns < nun) fetch(u + ns);            // the next unit's setup, in flight during this unit
     }
     __syncthreads();
     if (tid < tn * NH) { const int tt = tid / NH, c = tid % NH; if (tier[tt] != 0) sg[tt][c] = F.glut128[pgl[tt][c]]; }
     if (tid < tn * AH) { const int tt = tid / AH, hh = tid % AH; sir[tt][hh] = ldir(F.ir, stok[tt] * F.G + hh / (AH / F.G), F.ir32); }
     if (tid == 0) {                                     // one block mean for every coded token of the unit?
-      int b = -1, ok = 1, ref = 0;
+      int b = -1, ok = 1, ref = 0, ex = 0;
       for (int tt = 0; tt < tn; tt++) if (tier[tt] > 0) { if (b < 0) b = sblk[tt]; else if (sblk[tt] != b) ok = 0; }
-      for (int tt = 0; tt < tn; tt++) ref |= tier[tt] > 1;
-      uni = (ok ? 1 : 0) | (ref ? 2 : 0) | (b < 0 ? 4 : 0);
+      for (int tt = 0; tt < tn; tt++) { ref |= tier[tt] > 1; ex |= tier[tt] == 0; }
+      uni = (ok ? 1 : 0) | (ref ? 2 : 0) | (b < 0 ? 4 : 0) | (!ex && tn == CH ? 8 : 0);   // 8: every slot coded
     }
     __syncthreads();
     // decode: coded -> g lev (rotated, unshrunk); exact -> the bf16 row (unrotated)
@@ -788,6 +943,40 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
     float dm;
     if (PASS == 2 && !(uni & 2)) {                      // nothing refined: the coarse pass's scores (same arithmetic)
       dm = valid ? scr[s0 + my] : 0.f;
+    } else if (TC && (uni & 8)) {                       // every slot coded: tensor-core scores
+      const int tok = 8 * ntl + fg;
+      float c[4] = {0.f, 0.f, 0.f, 0.f}, d[4] = {0.f, 0.f, 0.f, 0.f};   // latent, rope partials
+#pragma unroll
+      for (int i = 0; i < (TC ? NSTEP : 0); i++) {
+        const int st = ks + 8 * i;
+        if (st < KS) {
+          const bool rope = st >= KL;
+          const float* row = rope ? &svr[tok][16 * (st - KL)] : &sv[tok][16 * st];
+          const float2 x0 = *reinterpret_cast<const float2*>(row + 2 * f4), x1 = *reinterpret_cast<const float2*>(row + 2 * f4 + 8);
+          uint32_t bh0, bl0, bh1, bl1;
+          split_bf2(x0.x, x0.y, bh0, bl0);
+          split_bf2(x1.x, x1.y, bh1, bl1);
+          if (rope) {
+            mma_bf16_16816(d, qal[i], bh0, bh1); mma_bf16_16816(d, qah[i], bl0, bl1); mma_bf16_16816(d, qah[i], bh0, bh1);
+          } else {
+            mma_bf16_16816(c, qal[i], bh0, bh1); mma_bf16_16816(c, qah[i], bl0, bl1); mma_bf16_16816(c, qah[i], bh0, bh1);
+          }
+        }
+      }
+      const int t0_ = 8 * ntl + 2 * f4;
+      float* rd = red + (ks * 16 + fg) * RHS + t0_;
+      *reinterpret_cast<float2*>(rd) = make_float2(c[0] + d[0], c[1] + d[1]);
+      *reinterpret_cast<float2*>(rd + 8 * RHS) = make_float2(c[2] + d[2], c[3] + d[3]);
+      __syncthreads();
+      const float* rp = red + ((lane & 1) * 4 * 16 + h) * RHS + my;
+      float v = rp[0];
+#pragma unroll
+      for (int k = 1; k < 4; k++) v += rp[k * 16 * RHS];
+      dm = v + __shfl_xor_sync(0xffffffff, v, 1);
+      if (valid) {
+        dm = qmbr[sblk[my]] + F.sk[tier[my] - 1] * dm;
+        dm *= scale * sir[my][h];
+      }
     } else {
       float s[CH];
 #pragma unroll
@@ -799,11 +988,16 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
             for (int e = 0; e < NE; e++) a = fmaf(qv[e], sv[tt][lane + 32 * e], a);
 #pragma unroll
             for (int e = 0; e < 2; e++) a = fmaf(qk[e], svr[tt][lane + 32 * e], a);
+          } else if (TC) {
+#pragma unroll
+            for (int e = 0; e < NE; e++) a = fmaf(__ldg(qlrh + lane + 32 * e), sv[tt][lane + 32 * e], a);
+#pragma unroll
+            for (int e = 0; e < 2; e++) a = fmaf(__ldg(qrrh + lane + 32 * e), svr[tt][lane + 32 * e], a);
           } else {
 #pragma unroll
-            for (int e = 0; e < NE; e++) a = fmaf(qvr[e], sv[tt][lane + 32 * e], a);
+            for (int e = 0; e < NE; e++) a = fmaf(qvr[TC ? 0 : e], sv[tt][lane + 32 * e], a);
 #pragma unroll
-            for (int e = 0; e < 2; e++) a = fmaf(qkr[e], svr[tt][lane + 32 * e], a);
+            for (int e = 0; e < 2; e++) a = fmaf(qkr[TC ? 0 : e], svr[tt][lane + 32 * e], a);
           }
         }
         s[tt] = a;
@@ -823,11 +1017,16 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
     mx = warp_max(mx);
     const float nm = fmaxf(rm, mx), al = __expf(rm - nm);
 #pragma unroll
-    for (int e = 0; e < NE; e++) { ax[e] *= al; ar[e] *= al; }
+    for (int e = 0; e < NE; e++) { ax[e] *= al; if (!TC) ar[e] *= al; }
     const float pme = valid ? __expf(dm - nm) : 0.f;
     float pv = (lane & 1) ? 0.f : pme;
     pv = warp_sum(pv);
     rl = rl * al + pv;
+    if (TC) {                                           // P of the coded tokens with their value shrinkage, the rescale
+      const int tmy = valid ? tier[my] : 0;
+      if (!(lane & 1)) sp[h * RHS + my] = tmy == 0 ? 0.f : pme * F.sv[tmy - 1];
+      if (lane == 0) sal[h] = al;
+    }
     float pc = 0.f;
 #pragma unroll 4
     for (int tt = 0; tt < CH; tt++) {
@@ -838,9 +1037,11 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
 #pragma unroll
         for (int e = 0; e < NE; e++) ax[e] = fmaf(p, sv[tt][lane + 32 * e], ax[e]);
       } else {
-        const float pw = p * F.sv[tr - 1];
+        if (!TC) {
+          const float pw = p * F.sv[tr - 1];
 #pragma unroll
-        for (int e = 0; e < NE; e++) ar[e] = fmaf(pw, sv[tt][lane + 32 * e], ar[e]);
+          for (int e = 0; e < NE; e++) ar[TC ? 0 : e] = fmaf(pw, sv[tt][lane + 32 * e], ar[TC ? 0 : e]);
+        }
         if (uni & 1) pc += p;
         else {
           const half* Mb = F.Mc + (size_t)sblk[tt] * AR;
@@ -856,6 +1057,31 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
 #pragma unroll
       for (int e = 0; e < NE; e++) ax[e] = fmaf(pc, __half2float(Mb[lane + 32 * e]), ax[e]);
     }
+    if (TC) {                                           // coded values on tensor cores: arm += P (heads x tokens) . V
+      __syncthreads();
+      const float a0 = sal[fg], a8 = sal[fg + 8];
+      uint32_t pah[4], pal[4];
+      const float* p0 = sp + fg * RHS + 2 * f4;
+      split_bf2(p0[0], p0[1], pah[0], pal[0]);
+      split_bf2(p0[8 * RHS], p0[8 * RHS + 1], pah[1], pal[1]);
+      split_bf2(p0[8], p0[9], pah[2], pal[2]);
+      split_bf2(p0[8 * RHS + 8], p0[8 * RHS + 9], pah[3], pal[3]);
+      const bool z = tn < CH;                           // rows past the unit end hold stale data: read as 0
+#pragma unroll
+      for (int j = 0; j < (TC ? NT : 0); j++) {
+        arm[j][0] *= a0; arm[j][1] *= a0; arm[j][2] *= a8; arm[j][3] *= a8;
+        const int cb = h * (AR / 16) + 8 * j + fg;
+        float x00 = sv[2 * f4][cb], x01 = sv[2 * f4 + 1][cb], x10 = sv[2 * f4 + 8][cb], x11 = sv[2 * f4 + 9][cb];
+        if (z) {
+          x00 = 2 * f4 < tn ? x00 : 0.f; x01 = 2 * f4 + 1 < tn ? x01 : 0.f;
+          x10 = 2 * f4 + 8 < tn ? x10 : 0.f; x11 = 2 * f4 + 9 < tn ? x11 : 0.f;
+        }
+        uint32_t bh0, bl0, bh1, bl1;
+        split_bf2(x00, x01, bh0, bl0);
+        split_bf2(x10, x11, bh1, bl1);
+        mma_bf16_16816(arm[j], pal, bh0, bh1); mma_bf16_16816(arm[j], pah, bl0, bl1); mma_bf16_16816(arm[j], pah, bh0, bh1);
+      }
+    }
     rm = nm;
   }
   if (PASS == 1) return;
@@ -863,7 +1089,19 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
   const size_t o = ((size_t)m * ns + blockIdx.x) * AH + h;
   if (lane == 0) { pm[o] = rm; pl[o] = rl; }
 #pragma unroll
-  for (int e = 0; e < NE; e++) { pax[o * AR + lane + 32 * e] = ax[e]; par[o * AR + lane + 32 * e] = ar[e]; }
+  for (int e = 0; e < NE; e++) pax[o * AR + lane + 32 * e] = ax[e];
+  if (!TC) {
+#pragma unroll
+    for (int e = 0; e < NE; e++) par[o * AR + lane + 32 * e] = ar[TC ? 0 : e];
+  } else {
+    const size_t ob = ((size_t)m * ns + blockIdx.x) * AH;
+#pragma unroll
+    for (int j = 0; j < (TC ? NT : 0); j++) {
+      const int c = h * (AR / 16) + 8 * j + 2 * f4;
+      *reinterpret_cast<float2*>(par + (ob + fg) * AR + c) = make_float2(arm[j][0], arm[j][1]);
+      *reinterpret_cast<float2*>(par + (ob + fg + 8) * AR + c) = make_float2(arm[j][2], arm[j][3]);
+    }
+  }
 }
 
 // lse per (head, row) over the row's slots
@@ -889,12 +1127,17 @@ __global__ void glance_lse_k(const float* __restrict__ sc, const int* __restrict
 }
 
 // refinement rank per slot ('sum' rule: lse_h(sc_h - lse_h) - ln H; -inf for exact slots); coded slots counted
+// grid-stride over the row's slots (HGRT_GLANCE_RANK_GRID: "slots" (default) = grid sized by the expected slot count,
+// keep x pages + page 0 + the partial region; "tmax" = one block per 256 of Tmax, the old launch); per slot the same
+// arithmetic, counts added as integers -> identical rank / cnt
 __global__ void __launch_bounds__(256) glance_rank_k(const float* __restrict__ sc, const float* __restrict__ lse,
     const long* __restrict__ npos, GlRead F, float* __restrict__ rank, int* __restrict__ cnt) {
-  const int m = blockIdx.y, s = blockIdx.x * blockDim.x + threadIdx.x;
+  const int m = blockIdx.y;
   const long t = npos[m];
   const int npg = F.cs >= 0 ? npg_cs(F.cs) : npg_of(t), nsl = F.nslot[m], nps = F.npsel[m];
   const long exf = F.cs >= 0 ? (long)npg * PG : exact_from(t, F.rule);
+  for (int s0 = blockIdx.x * blockDim.x; s0 < nsl; s0 += gridDim.x * blockDim.x) {
+  const int s = s0 + threadIdx.x;
   int coded = 0;
   if (s < nsl) {
     const long tok = slot_tok(F, m, s, nps, npg);
@@ -913,6 +1156,36 @@ __global__ void __launch_bounds__(256) glance_rank_k(const float* __restrict__ s
   }
   const int c = __syncthreads_count(coded);
   if (threadIdx.x == 0 && c) atomicAdd(cnt + m, c);
+  }
+}
+static int g_read_tc = -1;               // HGRT_GLANCE_READ_TC: 1 (default) tensor-core products | 0 fp32 CUDA cores
+void glance_set_read_tc(int64_t k) { g_read_tc = (int)k; }
+static int read_tc() {
+  if (g_read_tc < 0) { const char* v = getenv("HGRT_GLANCE_READ_TC"); g_read_tc = v && v[0] == '0' ? 0 : 1; }
+  return g_read_tc;
+}
+static int g_read_pf = -1;               // HGRT_GLANCE_READ_PF: 1 (default) next-unit setup prefetch | 0 in place
+void glance_set_read_pf(int64_t k) { g_read_pf = (int)k; }
+static int read_pf() {
+  if (g_read_pf < 0) { const char* v = getenv("HGRT_GLANCE_READ_PF"); g_read_pf = v && v[0] == '0' ? 0 : 1; }
+  return g_read_pf;
+}
+template <int AR, bool TC> static void gread_attr() {   // dynamic shared memory above 48 KB, once per instantiation
+  static bool done = false;
+  if (done) return;
+  cudaFuncSetAttribute(glance_read_k<AR, 1, TC>, cudaFuncAttributeMaxDynamicSharedMemorySize, gread_smem(AR, TC));
+  cudaFuncSetAttribute(glance_read_k<AR, 2, TC>, cudaFuncAttributeMaxDynamicSharedMemorySize, gread_smem(AR, TC));
+  done = true;
+}
+static int g_rank_grid = -1;            // HGRT_GLANCE_RANK_GRID: slots (1, default) | tmax (0)
+void glance_set_rank_grid(int64_t k) { g_rank_grid = (int)k; }
+static int rank_blocks(const GlRead& F, float keep) {
+  if (g_rank_grid < 0) { const char* v = getenv("HGRT_GLANCE_RANK_GRID"); g_rank_grid = v && !strcmp(v, "tmax") ? 0 : 1; }
+  const int full = (F.Tmax + 255) / 256;
+  if (!g_rank_grid || F.cs >= 0) return full;                               // prefill rows: the chunk's own rows are slots too
+  const int mk = (int)ceilf(keep * (float)F.NP) + 1;                 // selected pages + page 0
+  const long smax = (long)(mk + 2) * PG;                              // + the partial region (< 2 pages)
+  return (int)std::min<long>(full, (smax + 255) / 256);
 }
 
 // the two nested sets per row, exactly k4 = ceil(f4 cnt) and k6 = ceil(f6 cnt) coded slots (fp64 products, as torch),
@@ -1101,6 +1374,21 @@ __global__ void __launch_bounds__(256) glance_fetch_k(const uint8_t* hrec, uint8
   }
 }
 
+// fetch for plane-separated layouts (the MoE stack's FoveaKV pages): miss i copies page miss[2 i] of each plane j
+// (src[j] + page * rb[j], pinned host read zero-copy, or device) to slot miss[2 i + 1] (dst[j] + slot * rb[j])
+struct Planes { const uint8_t* src[8]; uint8_t* dst[8]; int rb[8]; int n; };
+__global__ void __launch_bounds__(256) fetch_planes_k(Planes P, const int* __restrict__ miss, const int* __restrict__ nmiss) {
+  const int n = nmiss[0];
+  for (int i = blockIdx.x; i < n; i += gridDim.x) {
+    const size_t sp = miss[2 * i], dp = miss[2 * i + 1];
+    for (int j = 0; j < P.n; j++) {
+      const uint4* s = reinterpret_cast<const uint4*>(P.src[j] + sp * P.rb[j]);
+      uint4* d = reinterpret_cast<uint4*>(P.dst[j] + dp * P.rb[j]);
+      for (int k = threadIdx.x; k < P.rb[j] / 16; k += blockDim.x) d[k] = s[k];
+    }
+  }
+}
+
 template <typename T> T* ptr(const torch::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
 
 GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::vector<double>& f) {
@@ -1132,9 +1420,16 @@ GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::ve
 }
 }  // namespace
 
+void glance_set_kth_agg(int64_t k) {            // outside graph capture (a device symbol, read by every launch)
+  const int v = (int)k;
+  cudaMemcpyToSymbol(g_kth_agg_d, &v, sizeof(int));
+}
+
 void glance_set_luts(torch::Tensor bnd64, torch::Tensor lev84) {
   cudaMemcpyToSymbol(g_bnd64, bnd64.data_ptr<float>(), 63 * sizeof(float));
   cudaMemcpyToSymbol(g_lev, lev84.data_ptr<float>(), 84 * sizeof(float));
+  const char* v = getenv("HGRT_GLANCE_KTH_AGG");                  // (set_luts runs before any capture)
+  glance_set_kth_agg(v && v[0] == '0' ? 0 : 1);
 }
 
 // latent / k_rope encoders: [rows, R, lo, span, pc, p2, p3, gains, means] each; i = [window, gain_bits]
@@ -1188,6 +1483,30 @@ void glance_flush(std::vector<torch::Tensor> f, std::vector<int64_t> i) {
   glance_sum_commit_k<<<1, 32, 0, st>>>(ptr<long>(f[6]), (int)i[1], ptr<int>(f[7]));
 }
 
+static int g_fetch_fork = -1;           // HGRT_GLANCE_FETCH_FORK: 1 (default) side-stream fetch | 0 in order
+void glance_set_fetch_fork(int64_t k) { g_fetch_fork = (int)k; }
+static bool fetch_fork() {
+  if (g_fetch_fork < 0) { const char* v = getenv("HGRT_GLANCE_FETCH_FORK"); g_fetch_fork = v && v[0] == '0' ? 0 : 1; }
+  return g_fetch_fork != 0;
+}
+static cudaStream_t g_side = nullptr;
+static cudaEvent_t g_ev_fork = nullptr, g_ev_join = nullptr;
+// fork / join by events: inside a stream capture this adds the side branch to the graph (fork-join edges); outside,
+// the same ordering at run time
+static void fork_side(cudaStream_t st) {
+  if (!g_side) {
+    cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking);
+    cudaEventCreateWithFlags(&g_ev_fork, cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&g_ev_join, cudaEventDisableTiming);
+  }
+  cudaEventRecord(g_ev_fork, st);
+  cudaStreamWaitEvent(g_side, g_ev_fork, 0);
+}
+static void join_side(cudaStream_t st) {
+  cudaEventRecord(g_ev_join, g_side);
+  cudaStreamWaitEvent(st, g_ev_join, 0);
+}
+
 // the whole decode read of one layer for M rows.
 // q: [qr, ql, qrr, qlr] fp32; sel: [smu, sU, slr, est, blse, psc, p0c, p0r, cnt, lse, sc, pm, pl, pax, par, R, out]
 // t, i, f: make_read; g: [scale, sigma, keep, f4, f6]
@@ -1214,27 +1533,45 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
                                                   sq, ssc, F.cs);
   // i[7] (optional, glance_attn only): 1 = blse given by the caller (the prefill's batched exact-part lse)
   if (!(i.size() > 7 && i[7]))
-  glance_blse_k<<<M, 16 * 32, 0, st>>>(qr, ql, r, np_, scale, ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
-                                       F.ring_c, F.ring_r, F.RW, F.ir, F.ir32, F.cs, F.G, blse);
+  GLANCE_BLSE(M, qr, ql, r, np_, scale, ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
+              F.ring_c, F.ring_r, F.RW, F.ir, F.ir32, F.cs, F.G, blse);
   glance_select_k<<<M, 1024, 0, st>>>(est, blse, np_, F.NP, keep, psc, const_cast<int*>(F.plist), const_cast<int*>(F.npsel),
                                       const_cast<int*>(F.nslot), cnt, F.cs);
-  glance_qmb_k<<<dim3((F.NB + 7) / 8, M), 256, 0, st>>>(qr, ql, r, np_, F.Mc, F.Mr, F.NB, const_cast<float*>(F.qmb));
+  // memory mode: the page cache update and the misses' fetch (PCIe) on a side stream, overlapped with q . M_b on this
+  // one (it reads none of what they write); joined before the read (HGRT_GLANCE_FETCH_FORK=0: all in order here)
+  const bool fork = F.mem && fetch_fork();
+  if (fork) fork_side(st);
   if (F.mem) {
     TORCH_CHECK(sel.size() == 27, "glance_attn: memory mode cache state");
+    const cudaStream_t sm = fork ? g_side : st;
     const int C = sel[19].size(0);
-    glance_cache_k<<<1, 1024, 0, st>>>(F.plist, F.npsel, (int)M, F.NP, C, const_cast<int*>(F.page_slot), ptr<int>(sel[19]),
+    glance_cache_k<<<1, 1024, 0, sm>>>(F.plist, F.npsel, (int)M, F.NP, C, const_cast<int*>(F.page_slot), ptr<int>(sel[19]),
         ptr<int>(sel[20]), ptr<int>(sel[21]), ptr<int>(sel[22]), ptr<float>(sel[23]), ptr<int>(sel[24]), ptr<int>(sel[25]),
         F.RB, F.pcie);
-    glance_fetch_k<<<64, 256, 0, st>>>(ptr<uint8_t>(sel[26]), const_cast<uint8_t*>(F.cache), ptr<int>(sel[24]),
+    glance_fetch_k<<<64, 256, 0, sm>>>(ptr<uint8_t>(sel[26]), const_cast<uint8_t*>(F.cache), ptr<int>(sel[24]),
         ptr<int>(sel[25]), F.RB);
   }
+  glance_qmb_k<<<dim3((F.NB + 7) / 8, M), 256, 0, st>>>(qr, ql, r, np_, F.Mc, F.Mr, F.NB, const_cast<float*>(F.qmb));
+  if (fork) join_side(st);
 #define GL_RANK(AR)                                                                                                   \
-  glance_read_k<AR, 1><<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, qrr, qlr, np_, scale, F, sc, ns, nullptr, nullptr,    \
-                                                         nullptr, nullptr);                                           \
+  if (read_tc()) {                                                                                                    \
+    gread_attr<AR, true>();                                                                                           \
+    glance_read_k<AR, 1, true><<<dim3(ns, M), 16 * 32, gread_smem(AR, true), st>>>(qr, ql, qrr, qlr, np_, scale, F,   \
+                                                         sc, ns, nullptr, nullptr, nullptr, nullptr, read_pf());      \
+  } else {                                                                                                            \
+    gread_attr<AR, false>();                                                                                          \
+    glance_read_k<AR, 1, false><<<dim3(ns, M), 16 * 32, gread_smem(AR, false), st>>>(qr, ql, qrr, qlr, np_, scale, F, \
+                                                         sc, ns, nullptr, nullptr, nullptr, nullptr, read_pf());      \
+  }                                                                                                                   \
   glance_lse_k<<<dim3(AH, M), 256, 0, st>>>(sc, F.nslot, F.Tmax, lse);                                                \
-  glance_rank_k<<<dim3((F.Tmax + 255) / 256, M), 256, 0, st>>>(sc, lse, np_, F, const_cast<float*>(F.rank), cnt);     \
+  glance_rank_k<<<dim3(rank_blocks(F, keep), M), 256, 0, st>>>(sc, lse, np_, F, const_cast<float*>(F.rank), cnt);    \
   glance_thr_k<<<M, 1024, 0, st>>>(F.rank, F.nslot, cnt, F.Tmax, g[3], g[4], const_cast<float*>(F.thr));              \
-  glance_read_k<AR, 2><<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, qrr, qlr, np_, scale, F, sc, ns, pm, pl, pax, par);   \
+  if (read_tc())                                                                                                      \
+    glance_read_k<AR, 2, true><<<dim3(ns, M), 16 * 32, gread_smem(AR, true), st>>>(qr, ql, qrr, qlr, np_, scale, F,   \
+                                                                                  sc, ns, pm, pl, pax, par, read_pf()); \
+  else                                                                                                                \
+    glance_read_k<AR, 2, false><<<dim3(ns, M), 16 * 32, gread_smem(AR, false), st>>>(qr, ql, qrr, qlr, np_, scale, F, \
+                                                                                    sc, ns, pm, pl, pax, par, read_pf()); \
   glance_merge_k<AR><<<dim3(AH, M), 256, 0, st>>>(pm, pl, pax, par, F.nslot, ns, ptr<float>(sel[15]), ptr<float>(sel[16]));
   switch (r) {
     case 384: { GL_RANK(384) break; }
@@ -1248,10 +1585,12 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
 // Glance page selection only (the first three passes of glance_attn), for a read that is not FoveaKV (kv "exact" +
 // glance: the kept pages are then read exactly by the engine). q: [qr, ql] fp32 (unrotated);
 // sel: [smu, sU, slr, est, blse, psc, p0c, p0r, cnt, sq, ss] (sq / ss: 4-bit summaries, empty = fp32 smu / sU);
-// t: [ring_c, ring_r, ir, plist, npsel, nslot]; i: [NP, cs]; g: [scale, sigma, keep]. -> plist / npsel / nslot per row.
+// t: [ring_c, ring_r, ir, plist, npsel, nslot]; i: [NP, cs(, blse given(, est given))]; g: [scale, sigma, keep].
+// -> plist / npsel / nslot per row. i[3] = 1: est (sel[3], [m][h][p]) was computed by the caller (the compressed
+// prefill's batched page scores), only the base lse (unless given) and the selection run here.
 void glance_select(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, int64_t ns, std::vector<torch::Tensor> sel,
                    std::vector<torch::Tensor> t, std::vector<int64_t> i, std::vector<double> g) {
-  TORCH_CHECK(q.size() == 2 && sel.size() == 11 && t.size() == 6 && (i.size() == 2 || i.size() == 3) && g.size() == 3,
+  TORCH_CHECK(q.size() == 2 && sel.size() == 11 && t.size() == 6 && i.size() >= 2 && i.size() <= 4 && g.size() == 3,
               "glance_select: arguments");
   const int r = q[1].size(-1), NP = (int)i[0], cs = (int)i[1];
   const int G = t[2].size(1);
@@ -1262,13 +1601,14 @@ void glance_select(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, 
   float *qr = ptr<float>(q[0]), *ql = ptr<float>(q[1]);
   const uint8_t* sq = sel[9].numel() ? ptr<uint8_t>(sel[9]) : nullptr;
   const half* ssc = sel[10].numel() ? ptr<half>(sel[10]) : nullptr;
+  if (!(i.size() > 3 && i[3]))                        // i[3] = 1: est given by the caller
   glance_score_k<<<dim3(ns, M), 16 * 32, 0, st>>>(qr, ql, r, np_, (float)g[0], (float)g[1], sq ? nullptr : ptr<float>(sel[0]),
                                                   sq ? nullptr : ptr<float>(sel[1]), ptr<float>(sel[2]), NP, G,
                                                   ptr<float>(sel[3]), ns, sq, ssc, cs);
   if (!(i.size() > 2 && i[2]))                        // i[2] = 1: blse (sel[4]) given by the caller
-  glance_blse_k<<<M, 16 * 32, 0, st>>>(qr, ql, r, np_, (float)g[0], ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
-                                       ptr<__nv_bfloat16>(t[0]), ptr<__nv_bfloat16>(t[1]), (int)t[0].size(0), t[2].data_ptr(),
-                                       ir32, cs, G, ptr<float>(sel[4]));
+  GLANCE_BLSE(M, qr, ql, r, np_, (float)g[0], ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
+              ptr<__nv_bfloat16>(t[0]), ptr<__nv_bfloat16>(t[1]), (int)t[0].size(0), t[2].data_ptr(),
+              ir32, cs, G, ptr<float>(sel[4]));
   glance_select_k<<<M, 1024, 0, st>>>(ptr<float>(sel[3]), ptr<float>(sel[4]), np_, NP, (float)g[2], ptr<float>(sel[5]),
                                       ptr<int>(t[3]), ptr<int>(t[4]), ptr<int>(t[5]), ptr<int>(sel[8]), cs);
 }
@@ -1294,7 +1634,36 @@ void gather_rows(torch::Tensor src, torch::Tensor idx, torch::Tensor out) {
       reinterpret_cast<const uint4*>(src.data_ptr()), idx.data_ptr<long>(), reinterpret_cast<uint4*>(out.data_ptr()), n, (int)(B / 16));
 }
 
+// page cache of one row (one KV head of the MoE stack): glance_cache_k with M = 1 over plist[0 .. npsel[0]) (page ids
+// < NP); tables page_slot (NP), slot_page / slot_stamp (C, start -1), pused (NP), stepc (1), key (C); -> miss (2 NP)
+// (page, slot) pairs, nmiss; pcie[0] += nmiss * RB.
+void page_cache(torch::Tensor plist, torch::Tensor npsel, int64_t NP, torch::Tensor page_slot, torch::Tensor slot_page,
+                torch::Tensor slot_stamp, torch::Tensor pused, torch::Tensor stepc, torch::Tensor key, torch::Tensor miss,
+                torch::Tensor nmiss, int64_t RB, torch::Tensor pcie) {
+  TORCH_CHECK(plist.scalar_type() == torch::kInt && page_slot.numel() >= NP && pused.numel() >= NP && miss.numel() >= 2 * NP &&
+              key.numel() >= slot_page.numel() && slot_stamp.numel() == slot_page.numel(), "page_cache: arguments");
+  glance_cache_k<<<1, 1024, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      ptr<int>(plist), ptr<int>(npsel), 1, (int)NP, (int)slot_page.numel(), ptr<int>(page_slot), ptr<int>(slot_page),
+      ptr<int>(slot_stamp), ptr<int>(pused), ptr<int>(stepc), ptr<float>(key), ptr<int>(miss), ptr<int>(nmiss), (int)RB,
+      reinterpret_cast<unsigned long long*>(pcie.data_ptr()));
+}
+
+void fetch_planes(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vector<int64_t> rb, torch::Tensor miss,
+                  torch::Tensor nmiss, int64_t grid) {
+  TORCH_CHECK(src.size() == dst.size() && src.size() == rb.size() && src.size() <= 8, "fetch_planes: up to 8 planes");
+  Planes P;
+  P.n = (int)src.size();
+  for (int j = 0; j < P.n; j++) {
+    TORCH_CHECK(rb[j] % 16 == 0 && dst[j].is_cuda() && (src[j].is_cuda() || src[j].is_pinned()), "fetch_planes: plane ", j);
+    P.src[j] = reinterpret_cast<const uint8_t*>(src[j].data_ptr()); P.dst[j] = reinterpret_cast<uint8_t*>(dst[j].data_ptr());
+    P.rb[j] = (int)rb[j];
+  }
+  fetch_planes_k<<<(unsigned)grid, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(P, ptr<int>(miss), ptr<int>(nmiss));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("page_cache", &page_cache);
+  m.def("fetch_planes", &fetch_planes);
   m.def("glance_select", &glance_select);
   m.def("gather_rows", &gather_rows);
   m.def("glance_set_luts", &glance_set_luts);
@@ -1302,4 +1671,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("glance_summarize", &glance_summarize);
   m.def("glance_attn", &glance_attn);
   m.def("glance_flush", &glance_flush);
+  m.def("glance_set_blse_kernel", &glance_set_blse_kernel);
+  m.def("glance_set_rank_grid", &glance_set_rank_grid);
+  m.def("glance_set_read_tc", &glance_set_read_tc);
+  m.def("glance_set_read_pf", &glance_set_read_pf);
+  m.def("glance_set_kth_agg", &glance_set_kth_agg);
+  m.def("glance_set_fetch_fork", &glance_set_fetch_fork);
 }

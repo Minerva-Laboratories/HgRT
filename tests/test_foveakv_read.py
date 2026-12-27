@@ -1,6 +1,6 @@
-"""The FoveaKV designed read of the Mercurius-0.5 engine (docs/foveakv_designed_read.md): no sinks, the block-retired
+"""The FoveaKV designed read of the Mercurius-0.5 engine (README, "FoveaKV"): no sinks, the block-retired
 exact tail, the 1 / rms storage dtype (fp16 / fp32), and the chunked compressed prefill -- each against an fp64 PyTorch
-oracle of the rule, and (when Mercurius-Pipeline is importable: $HGRT_PIPELINE, default ~/Desktop/Mercurius-Pipeline)
+oracle of the rule, and (when Mercurius-Pipeline is importable: $HGRT_PIPELINE names a checkout)
 against Mercurius-Pipeline's Glance + FoveaKV reference (quant/glance/reference.py mla_reference) with every page kept,
 at the hot fractions whose refined counts coincide with HgRT's (0 and 1). The 0.3.1 read stays covered by
 test_mercurius_packed.py::test_fovea_codes_attn.
@@ -264,8 +264,8 @@ def test_pf_levels_kernel(r, off, monkeypatch):
             assert torch.equal(a, b), (plane, type(sel))
 
 def _pipeline_reference():
-    root = os.environ.get("HGRT_PIPELINE", os.path.expanduser("~/Desktop/Mercurius-Pipeline"))
-    if not os.path.isdir(os.path.join(root, "src", "mercurius")):
+    root = os.environ.get("HGRT_PIPELINE", "")
+    if not root or not os.path.isdir(os.path.join(root, "src", "mercurius")):
         return None
     if os.path.join(root, "src") not in sys.path:
         sys.path.insert(0, os.path.join(root, "src"))
@@ -326,7 +326,7 @@ def test_engine_reads_graph_and_lossless():
     plain greedy tokens; the default engine is the designed read with compressed prefill and fp16 1 / rms; the
     compressed prefill allocates no exact prompt cache."""
     from hgrt.mercurius_packed import PackedMercuriusEngine
-    e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=2800)
+    e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=2800, glance=False)
     c = e.config()
     assert (c["fovea_read"], c["fovea_prefill"], c["fovea_ir"], c["sinks"], c["tail"]) == \
         ("designed", "compressed", "fp16", 0, "block-retired")
@@ -398,7 +398,7 @@ def test_engine_offload_equals_gpu(pre):
     prompt = torch.randint(1000, 30000, (2600,), generator=g).tolist()
     out = {}
     for off in (False, True):
-        e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=2800, fovea_prefill=pre, fovea_offload=off)
+        e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=2800, fovea_prefill=pre, fovea_offload=off, glance=False)
         e.capture(ks=(0, 2))
         toks, _ = e.generate(prompt, 60, k=0)
         lg = e.logits[0].clone().cpu()
