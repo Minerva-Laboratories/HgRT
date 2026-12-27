@@ -1,7 +1,7 @@
 """The whole stack end to end: perplexity with a DepthSkip prompt pass and a compressed / selected decode cache, against
 the exact prompt pass and bf16 decode. Protocol as stack_ppl.py (L-N prompt tokens, N = 256 teacher-forced).
 Env: HGRT_MODEL, HGRT_LENS (16384,32768), HGRT_NDOC (3), HGRT_SRCS (prose,code), HGRT_PLANS
-(exact,g512,f64_g512,cut16), HGRT_DECODES (bf16,stack10,stack20), HGRT_OUT (results/<model>/e2e_ppl.jsonl,
+(exact,g512,f64_g512,cut16), HGRT_DECODES (bf16,glance20,stack10,stack20), HGRT_OUT (results/<model>/e2e_ppl.jsonl,
 resumable), HGRT_MAPS_DIR."""
 import json, math, os, sys, time
 
@@ -16,7 +16,7 @@ LENS = [int(x) for x in os.environ.get("HGRT_LENS", "16384,32768").split(",")]
 NDOC, N = int(os.environ.get("HGRT_NDOC", 3)), 256
 SRCS = os.environ.get("HGRT_SRCS", "prose,code").split(",")
 PLANS = os.environ.get("HGRT_PLANS", "exact,g512,f64_g512,cut16").split(",")
-DECODES = os.environ.get("HGRT_DECODES", "bf16,stack10,stack20").split(",")
+DECODES = os.environ.get("HGRT_DECODES", "bf16,glance20,stack10,stack20").split(",")
 tag = MODEL.rstrip("/").split("/")[-1].lower()
 out_p = os.environ.get("HGRT_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", tag, "e2e_ppl.jsonl"))
 os.makedirs(os.path.dirname(out_p), exist_ok=True)

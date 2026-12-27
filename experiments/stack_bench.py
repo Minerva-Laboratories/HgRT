@@ -13,7 +13,7 @@ from hgrt.stack import BLK, D, G               # noqa: E402
 torch.manual_seed(0)
 HKV = int(os.environ.get("BENCH_HKV", 4))
 CTX = [int(x) for x in os.environ.get("BENCH_CTX", "32768,131072,262144,1048576").split(",")]
-SCHEMES = os.environ.get("BENCH_SCHEMES", "bf16-kernel,gs2,dyn10,stack10").split(",")
+SCHEMES = os.environ.get("BENCH_SCHEMES", "bf16-kernel,gs2,dyn10,stack10,glance20").split(",")
 N = 30
 out = []
 

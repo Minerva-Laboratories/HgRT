@@ -326,7 +326,7 @@ file. The full run list is in [`results/mercurius/README.md`](https://github.com
 ### Long-context stack and OpenDecider
 
 ```bash
-python -m hgrt generate --prompt "$(cat long_document.txt) Summarize:" --plan g512 --decode stack10
+python -m hgrt generate --prompt "$(cat long_document.txt) Summarize:" --plan g512 --decode glance20
 python -m hgrt fit-maps --model Qwen/Qwen3.5-9B --cuts 16 24             # DepthSkip maps, cached in HGRT_MAPS_DIR
 python -m hgrt decide-fit --ckpt runs/x9b/model.pt --out maps_cut24.pt --cut 24 --calib states.jsonl
 python -m hgrt decide --ckpt runs/x9b/model.pt --maps maps_cut24.pt     # OpenDecider /v1/decide, DepthSkip state pass
@@ -337,14 +337,16 @@ from hgrt.pipeline import Pipeline
 
 p = Pipeline("Qwen/Qwen3.5-9B")
 snap = p.prefill(ids, "g512")                       # DepthSkip prompt pass, handed off to the decode loop
-nll, stats = p.perplexity(snap, targets, "stack10")
-text = p.generate("... Summarize:", max_new=64, plan="g512", decode="stack10")
+nll, stats = p.perplexity(snap, targets, "glance20")
+text = p.generate("... Summarize:", max_new=64, plan="g512", decode="glance20")
 ```
 
 - **Prefill plans** (`hgrt.pipeline.PREFILLS`): `exact`, `full`, `cut24`, `cut16`, `cut16_tail32`, `g512`, `f64_g512`
   (`f64_g512` also gives the first 64 tokens full depth).
-- **Decode caches** (`hgrt.caches.factory`): `stack5/10/20[-bound|-mean|-cov]`, `sparsepage10/20` (SparsePage on bf16
-  pages), and any FoveaKV scheme (`bf16`, `bf16-kernel`, `gs2`, `gs4`, `dyn5`, `dyn10`, `quest5`, `kivi2`, ...).
+- **Decode caches** (`hgrt.caches.factory`): `glance<keep%>[-sum|-max][-c<win>][-s4][-x<exact>]` (default `glance20`:
+  the final SparsePage read, `hgrt.glance_stack`: rank-8 summaries, the GQA "sum" rule, clustered pages, exact page 0
+  and tail, exact to 1024 tokens), `stack5/10/20[-bound|-mean|-cov]` (the older read, for A/B), `sparsepage10/20`
+  (the older read on bf16 pages), and any FoveaKV scheme (`bf16`, `bf16-kernel`, `gs2`, `gs4`, `dyn5`, `dyn10`, `quest5`, `kivi2`, ...).
 
 ## Environment variables
 

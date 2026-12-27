@@ -17,7 +17,7 @@ Python overhead common to every configuration; the attention share is what the s
 One prompt pass per (document, plan), shared by that plan's decode caches; TTFT = prompt pass + cache build + first
 logits. Env: HGRT_MODEL, HGRT_USAGE_LENS (prose; 4096,16384,32768,65536,131072,262144), HGRT_CODE_LENS (4096,16384,
 32768,65536), HGRT_USAGE_CONFIGS, HGRT_USAGE_NEW (128), HGRT_NEEDLE (8192:10,32768:10,131072:3), HGRT_SCALE_LENS
-(524288,1048576), HGRT_SCALE_DECODE (stack10), HGRT_OUT (results/<model>/usage.jsonl, resumable)."""
+(524288,1048576), HGRT_SCALE_DECODE (glance20), HGRT_OUT (results/<model>/usage.jsonl, resumable)."""
 import json, os, random, re, statistics, sys, time
 
 import torch
@@ -31,11 +31,11 @@ from sparsepage.qwen import DEV, code_text, prose_text                     # noq
 MODEL = os.environ.get("HGRT_MODEL", "Qwen/Qwen3.5-9B")
 LENS = [int(x) for x in os.environ.get("HGRT_USAGE_LENS", "4096,16384,32768,65536,131072,262144").split(",")]
 CODE_LENS = [int(x) for x in os.environ.get("HGRT_CODE_LENS", "4096,16384,32768,65536").split(",") if x]
-CONFIGS = os.environ.get("HGRT_USAGE_CONFIGS", "full+bf16,full+stack10,g512+bf16,g512+stack10,cut24+stack10").split(",")
+CONFIGS = os.environ.get("HGRT_USAGE_CONFIGS", "full+bf16,full+glance20,g512+bf16,g512+glance20,cut24+glance20").split(",")
 MAX_NEW = int(os.environ.get("HGRT_USAGE_NEW", 128))
 NEEDLE = [tuple(map(int, x.split(":"))) for x in os.environ.get("HGRT_NEEDLE", "8192:10,32768:10,131072:3").split(",") if x]
 SCALE_LENS = [int(x) for x in os.environ.get("HGRT_SCALE_LENS", "524288,1048576").split(",") if x]
-SCALE_DECODE = os.environ.get("HGRT_SCALE_DECODE", "stack10")
+SCALE_DECODE = os.environ.get("HGRT_SCALE_DECODE", "glance20")
 tag = MODEL.rstrip("/").split("/")[-1].lower()
 out_p = os.environ.get("HGRT_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "results", tag, "usage.jsonl"))
 os.makedirs(os.path.dirname(out_p), exist_ok=True)

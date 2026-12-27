@@ -5,7 +5,8 @@
             every layer on that cache and gives the first next-token logits.
   handoff   the Hugging Face cache becomes the decode loop's state: post-RoPE K/V of the full-attention layers (T, Hkv,
             D) and the DeltaNet conv / recurrent states (sparsepage.qwen.LinCache).
-  decode    any cache by name (hgrt.caches): "stack10" = FoveaKV 2+2-bit pages + SparsePage top 10% + bf16 window,
+  decode    any cache by name (hgrt.caches): "glance20" (default) = FoveaKV 2+2-bit pages + the final Glance page read
+            (SparsePage) at keep 0.2 + exact page 0 and window; "stack10" = the older read (A/B),
             "sparsepage10", "bf16", "gs4", "dyn10", ...
 
 Maps: one SkipMaps per cut, fitted on the model itself (depthskip.fit_skip_maps, 200 FineWeb-Edu documents x 256
@@ -145,11 +146,11 @@ class Pipeline:
         return dict(kv=kv, lin=lin, T=T, last_logits=last_logits)
 
     # ---------------------------------------------------------------------------------------------- decode
-    def perplexity(self, snap, targets, decode="stack10"):
+    def perplexity(self, snap, targets, decode="glance20"):
         return self.R.decode_teacher(factory(decode), snap, targets)
 
     @torch.no_grad()
-    def generate(self, prompt, max_new=64, plan="g512", decode="stack10"):
+    def generate(self, prompt, max_new=64, plan="g512", decode="glance20"):
         ids = torch.tensor(self.R.tok(prompt)["input_ids"], device=DEV)
         snap = self.prefill(ids, plan)
         caches = self.R.build(factory(decode), snap)
