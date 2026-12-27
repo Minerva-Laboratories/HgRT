@@ -27,8 +27,14 @@ def run(ids, p, n):
     return out, info
 
 
+refs = json.load(open(a.ref))["runs"]
+# prefill does not depend on which experts hold VRAM slots (sums in expert order, same kernels)
+lg0 = R.prefill(refs[0]["ids"])["last_logits"]
+R.tiers.set_vram(np.random.default_rng(0).integers(0, 100, R.counts.shape), R.tiers.n_slots)
+lg1 = R.prefill(refs[0]["ids"], fill_vram=False)["last_logits"]
+print("prefill independent of the VRAM set: max |diff|", float(np.abs(lg0 - lg1).max()), flush=True)
 same = []
-for i, r in enumerate(json.load(open(a.ref))["runs"]):
+for i, r in enumerate(refs):
     ids = r["ids"]
     want = R.generate(R.prefill(ids), a.n, be.stop_ids)
     want = [t for t in want if t not in be.stop_ids]

@@ -27,8 +27,9 @@ STATES = 4                                  # saved recurrent states kept (about
 
 class MoeSession:
     """The tokens the engine holds. K/V rows are positional, the Gated DeltaNet states are not: rolling back needs a
-    saved state. States are saved before the last <|im_start|> of every prompt (the next turn's rendering departs from
-    the cache right after it: the template drops earlier reasoning) and at the prompt's end."""
+    saved state. States are saved at the prefill-chunk boundary at or before the last <|im_start|> of every prompt (the
+    next turn's rendering departs from the cache after it: the template drops earlier reasoning) and at the prompt's
+    end.  Saving at a chunk boundary keeps the prefill's chunks (and so its numerics) those of the prompt fed whole."""
 
     def __init__(self, runner, boundary_id):
         self.r, self.boundary_id = runner, boundary_id
@@ -46,9 +47,9 @@ class MoeSession:
         while len(self.states) > STATES:
             del self.states[min(self.states)]
 
-    def _extend(self, toks):
+    def _extend(self, toks, fill_vram=True):
         n = len(self.tokens)
-        snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n, kv=self.kv) if n else None)
+        snap = self.r.prefill(toks, past=dict(lin=self.lin, T=n, kv=self.kv) if n else None, fill_vram=fill_vram)
         self.kv = None
         self.tokens += toks
         self.lin = snap["lin"]
@@ -74,12 +75,16 @@ class MoeSession:
         n = len(self.tokens)
         self.stats["reused"] += n
         b = max((i for i in range(max(n, 1), len(prompt)) if prompt[i] == self.boundary_id), default=None)
+        if b is not None:                              # saved at the chunk boundary at or before it: a prefill cut
+            b = b // self.r.mc.prefill_chunk * self.r.mc.prefill_chunk     # there chunks the prompt as one fed whole
+            if b <= n:
+                b = None
         if b is not None:
             if b > n:
-                self._extend(prompt[n:b])
+                self._extend(prompt[n:b], fill_vram=False)       # the VRAM set is picked once, from the whole prompt
             if b not in self.states:
                 self._save(b)
-        snap = self._extend(prompt[len(self.tokens):])
+        snap = self._extend(prompt[len(self.tokens):], fill_vram="force" if b is not None and b > n else True)
         self._save(len(self.tokens))
         self.r.start(snap)
         self.lin = self.r.lin                          # steps update these buffers in place

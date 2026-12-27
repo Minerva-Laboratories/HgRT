@@ -19,7 +19,13 @@ class Fake:
         c.layers[0].recurrent_states[0] = torch.tensor([h], dtype=torch.float64)
         return c
 
-    def prefill(self, ids, past=None):
+    def __init__(self, chunk=1):
+        from types import SimpleNamespace
+        self.mc = SimpleNamespace(prefill_chunk=chunk)
+        self.calls = []
+
+    def prefill(self, ids, past=None, fill_vram=True):
+        self.calls.append(((past["T"] if past else 0), len(ids), fill_vram))
         h = float(past["lin"].layers[0].recurrent_states[0]) if past else 0.0
         for t in ids:
             h = (h * 31 + t) % 1000003
@@ -65,6 +71,17 @@ def test_reuse_and_rollback():
     p4 = [7, 7, 7]                                   # nothing in common
     assert np.array_equal(s.feed(p4), want(p4)) and s.tokens == p4
     assert np.array_equal(s.feed(p4), want(p4))      # the same prompt again: the last token is fed anew
+
+
+def test_chunk_aligned_saves():
+    """states are saved at prefill-chunk multiples; the VRAM set is picked once per prompt; results unchanged"""
+    f = Fake(4)
+    s = MoeSession(f, B)
+    p1 = [B, 1, 2, 3, 4, 5, B, 6, 7]                 # last boundary at 6 -> saved at 4
+    assert np.array_equal(s.feed(p1), want(p1))
+    assert f.calls == [(0, 4, False), (4, 5, "force")] and 4 in s.states
+    p2 = [B, 1, 2, 3, 4, 5, B, 9, 9, 9]              # departs at 7: rolls back to 4
+    assert np.array_equal(s.feed(p2), want(p2)) and s.stats["rollbacks"] == 1
 
 
 def test_pick():

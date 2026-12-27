@@ -39,7 +39,11 @@ class MoeConfig:
     gpu_group: int = 32              # prefill on the GPU: experts streamed and run together (about 2 MB each)
     vram_slots: int = -1             # experts per layer held in VRAM; -1 = from the free VRAM, 0 = none
     vram_refresh: bool = True        # re-pick the VRAM set from each prompt's routes (False: fixed by the first)
-    vram_margin_mib: int = 700       # left free when vram_slots is automatic (prefill's staging and activations)
+    vram_margin_mib: int = 700       # VRAM kept free for transient use when vram_slots is automatic: a prefill chunk's
+                                     # activations and attention scratch, decode graphs and temporaries.  Everything
+                                     # persistent (the K/V storage for `ctx`, staging slots, buffers) is allocated before
+                                     # the expert slots are sized; they take the rest, are re-sized after each prefill
+                                     # and shrink before one if the free VRAM fell below the margin
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "heat"
     prefetch: int = 8                # next layer's predicted experts read ahead; 0 = off
@@ -172,6 +176,7 @@ class MoeRunner(Runner):
         self.comp = None
         self.stores = None
         self.timing = {}
+        self.decode_reserve_mib = 320    # decode buffers + graph pools until measured (start() measures them)
 
     # ---- the MoE front: router, shared expert (GPU) ---------------------------------------------------------
     def _front(self, layer, h):
@@ -208,9 +213,43 @@ class MoeRunner(Runner):
         self.stores = {i: Store(self.Hkv, self.hd, cap) for i in self.attn_ids}
 
     def free_kv(self):
-        """drop the attention storage (the next prefill allocates it for the current settings)."""
-        self.stores = self.comp = None
+        """drop the attention storage (the next prefill allocates it for the current settings: read mode, ctx)."""
+        self.stores = self.comp = self.kv = None          # self.kv: the decoder's views of the stores
         torch.cuda.empty_cache()
+
+    def _reserve(self):
+        """allocate everything persistent the next prefill and decode need (the K/V storage for mc.ctx in the current
+        read mode, the prefill's staging slots and input buffer).  If that does not fit next to the expert slots, the
+        slots are dropped first (they are re-sized from what is left after the prefill)."""
+        cap = -(-self.mc.ctx // 128) * 128
+        for attempt in range(2):
+            try:
+                if self.stores is None:
+                    self._alloc_kv(cap)
+                if self.mc.prefill_experts == "gpu":
+                    self.tiers.prepare_gpu(self.mc.gpu_group, self.mc.prefill_chunk)
+                break
+            except torch.OutOfMemoryError:
+                if attempt or not self.tiers.slots:
+                    raise
+                self.stores = self.comp = None
+                self.tiers.drop_vram()
+                torch.cuda.empty_cache()
+        self._shrink_vram()
+
+    def _vram_free(self):
+        torch.cuda.empty_cache()
+        return torch.cuda.mem_get_info()[0]
+
+    def _shrink_vram(self):
+        """drop expert slots until mc.vram_margin_mib is free (automatic slots only)"""
+        if self.mc.vram_slots >= 0 or not self.tiers.slots:
+            return
+        lack = self.mc.vram_margin_mib * (1 << 20) - self._vram_free()
+        if lack > 0:
+            per = self.tiers.vram_bytes() // self.tiers.n_slots
+            n = max(0, self.tiers.n_slots - int(-(-lack // per)))
+            self.tiers.set_vram(self.counts, n)
 
     def kv_state(self):
         return None if self.comp is None else {i: kvstore.state(c) for i, c in self.comp.items()}
@@ -240,15 +279,15 @@ class MoeRunner(Runner):
         """ids (list of ints) -> snapshot.  past = {"lin", "T"[, "kv"]}: the recurrent state after the first T
         positions, whose K/V the caches still hold (kv: a saved kv_state() to restore, after a rollback); ids continue
         from there (None: from position 0).  collect: keep every position's
-        hidden state."""
+        hidden state.  fill_vram: re-pick the VRAM expert set from the routes afterwards (True: by the refresh rule;
+        "force": always; False: never)."""
         ids = np.asarray(ids, np.int64)
         p0 = past["T"] if past else 0
         T = p0 + len(ids)
         mm = self.m.model
         cap = -(-self.mc.ctx // 128) * 128
         assert T < cap, (T, cap)
-        if self.stores is None:
-            self._alloc_kv(cap)
+        self._reserve()
         ex = self.mc.exact_read if self.comp is not None else cap
         for i, st in self.stores.items():
             st.n = min(p0, ex)
@@ -263,9 +302,10 @@ class MoeRunner(Runner):
             self.counts[:] = 0
         hid = []
         tm = self.timing = dict(gpu_s=0.0, expert_s=0.0)
-        cuts = [0]                                   # chunk ends; one of them where the exact reads stop
-        while cuts[-1] < len(ids):
-            e = min(cuts[-1] + self.mc.prefill_chunk, len(ids))
+        cuts = [0]                                   # chunk ends: multiples of prefill_chunk in absolute positions
+        C = self.mc.prefill_chunk                    # (so a prompt fed in pieces cut at such multiples is chunked as
+        while cuts[-1] < len(ids):                   # when fed whole), and where the exact reads stop
+            e = min((p0 + cuts[-1]) // C * C + C - p0, len(ids))
             if p0 + cuts[-1] < ex < p0 + e:
                 e = ex - p0
             cuts.append(e)
@@ -302,18 +342,23 @@ class MoeRunner(Runner):
         snap = dict(lin=lin, T=T, last_logits=last, kv=self.kv_state())
         if collect:
             snap["hidden"] = torch.cat(hid)
-        if fill_vram and (self.tiers.slots is None or (self.mc.vram_refresh and (not p0 or len(ids) >= 256))):
+        if fill_vram == "force" or (fill_vram and (self.tiers.slots is None or
+                                                   (self.mc.vram_refresh and (not p0 or len(ids) >= 256)))):
             torch.cuda.synchronize()
-            self.tiers.set_vram(self.counts, self.tiers.n_slots if self.tiers.slots else self.n_vram_slots())
+            self.tiers.set_vram(self.counts, self.n_vram_slots())
         return snap
 
     def n_vram_slots(self):
+        """expert slots per layer: mc.vram_slots, or (automatic) what the free VRAM holds after mc.vram_margin_mib,
+        counting the slots held now as free.  Grows only by 2 or more (no re-upload for one slot's worth)."""
         if self.mc.vram_slots >= 0:
             return self.mc.vram_slots
-        torch.cuda.empty_cache()
-        free = torch.cuda.mem_get_info()[0] - self.mc.vram_margin_mib * (1 << 20)
         per = sum(self.table.expert_nbytes(l) for l in range(self.n_layers))
-        return max(0, min(int(free // per), self.table.n_experts))
+        dec = 0 if self._graphs is not None else self.decode_reserve_mib << 20     # decode not set up yet
+        free = self._vram_free() + self.tiers.vram_bytes() - dec - self.mc.vram_margin_mib * (1 << 20)
+        n = max(0, min(int(free // per), self.table.n_experts))
+        cur = self.tiers.n_slots if self.tiers.slots else 0
+        return cur if cur and cur < n < cur + 2 else n
 
     # ---- decode ---------------------------------------------------------------------------------------------
     def _alloc(self):
@@ -450,6 +495,10 @@ class MoeRunner(Runner):
     @torch.no_grad()
     def start(self, snap):
         """decoder state from a prefill snapshot"""
+        first = self.mc.graph and self._graphs is None
+        if first:
+            torch.cuda.synchronize()
+            f0 = torch.cuda.mem_get_info()[0]
         if not hasattr(self, "b"):
             self._alloc()
             self.segs = self._segments()
@@ -459,8 +508,10 @@ class MoeRunner(Runner):
             for i, c in self.comp.items():
                 kvstore.load(c, snap["kv"][i])
         self.b["yh"].zero_()
-        if self.mc.graph and self._graphs is None:
+        if first:
             self._graphs = self._capture()
+            torch.cuda.synchronize()
+            self.decode_reserve_mib = max(0, f0 - torch.cuda.mem_get_info()[0]) >> 20
 
     @torch.no_grad()
     def step(self, tok, pos):

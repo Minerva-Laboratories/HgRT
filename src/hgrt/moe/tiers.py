@@ -40,6 +40,7 @@ class Tiers:
             cpu_fast.threads(cpu_threads, spin_us=spin_us)
         self.vram = [dict() for _ in range(L)]      # expert -> slot
         self.slots = None                           # per layer gpu.ExpertSlots
+        self.n_slots = 0
         self.reset_stats()
 
     def reset_stats(self):
@@ -171,6 +172,8 @@ class Tiers:
     def set_vram(self, counts, n_slots):
         """counts (layers, experts): routes of the current prompt.  The n_slots most used experts of each layer
         hold a VRAM slot; only the ones not already there are uploaded."""
+        if self.slots is not None and n_slots != self.n_slots:      # resized: the set is rebuilt at the new size
+            self.drop_vram()
         if n_slots <= 0:
             return
         if self.slots is None:
@@ -198,6 +201,26 @@ class Tiers:
                 if e in self.host[l]:
                     del self.host[l].uses[e]
                     self._drop(l, e)
+
+    def drop_vram(self):
+        """free every VRAM slot (the experts stay reachable from host memory / NVMe)"""
+        for s in self.slots or []:
+            s.close()
+        self.slots, self.n_slots = None, 0
+        self.vram = [dict() for _ in range(self.table.n_layers)]
+
+    def vram_bytes(self):
+        """bytes held by the VRAM expert slots"""
+        return self.n_slots * sum(self.table.expert_nbytes(l) for l in range(self.table.n_layers)) if self.slots else 0
+
+    def prepare_gpu(self, group, nt):
+        """allocate the prefill's persistent GPU pieces now (staging slots per expert shape, the chunk's input buffer),
+        so the VRAM plan sees them"""
+        for l in range(self.table.n_layers):
+            st = self._stage(l, group)
+        if not hasattr(self, "batch"):
+            self.batch = gpu.Batch(st)
+        self.batch.set_x(np.zeros((nt, st.d), np.float32))
 
     # ---- one token ------------------------------------------------------------------------------------------
     def step(self, layer, x, ids, p, y):
@@ -278,15 +301,23 @@ class Tiers:
         used = [int(e) for e in np.unique(ids)]
         tok = {e: np.nonzero(ids == e) for e in used}               # (tokens, route position)
 
+        res = {}                                                    # expert -> its weighted rows
+
         def run(slots, holder, es):
             t = time.perf_counter()
             out = self.batch.run(holder, slots, [tok[e][0] for e in es])
             a = 0
             for e in es:
                 t_i, k_i = tok[e]
-                y[t_i] += out[a: a + len(t_i)] * p[t_i, k_i][:, None]
+                res[e] = out[a: a + len(t_i)] * p[t_i, k_i][:, None]
                 a += len(t_i)
             self.stats["gpu_wait_s"] += time.perf_counter() - t
+
+        def total():
+            """summed in expert order: the float sum does not depend on which tier held which expert"""
+            for e in used:
+                y[tok[e][0]] += res[e]
+            return y
 
         v = self.vram[layer]
         on = [e for e in used if e in v]
@@ -301,7 +332,7 @@ class Tiers:
             self.stats["vram"] += len(on)
         off = [e for e in used if e not in v]
         if not off:
-            return y
+            return total()
         host = not self.fast                                        # "ggml" host records are the file's bytes
         groups = [off[a: a + group] for a in range(0, len(off), group)]
 
@@ -335,7 +366,7 @@ class Tiers:
                 for r in recs.values():
                     self.reader.release(r)
         self._sweep(layer)
-        return y
+        return total()
 
     def _stage(self, layer, group):
         key = (tuple(self.types[layer]), self.h[layer])

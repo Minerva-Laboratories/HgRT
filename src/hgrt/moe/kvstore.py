@@ -95,3 +95,28 @@ def attend_chunk(c, q, k, v):
         segment(qe, kx, vx, 1, (col[None, :] > row[:, None])[None].expand(Hkv, -1, -1))
         o = acc[1] + acc[0] @ c.R
         return (o / l[..., None]).reshape(Hkv * G, M, D)
+
+
+def dump(c):
+    """the whole cache (every tensor and scalar attribute) in host memory: restore() makes an equal cache again"""
+    out = {}
+    for k, v in vars(c).items():
+        if isinstance(v, torch.Tensor):
+            out[k] = v.to("cpu", copy=True)
+        elif isinstance(v, (int, float, bool, str)) or v is None:
+            out[k] = v
+        elif isinstance(v, dict) and v and all(isinstance(x, torch.Tensor) for x in v.values()):
+            out[k] = {n: x.to("cpu", copy=True) for n, x in v.items()}      # e.g. the gain tables
+    return out
+
+
+def restore(c, d):
+    """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold)"""
+    for k, v in d.items():
+        cur = getattr(c, k, None)
+        if isinstance(v, dict):
+            setattr(c, k, {n: x.to(c.kraw.device) for n, x in v.items()})
+        elif isinstance(v, torch.Tensor) and isinstance(cur, torch.Tensor) and cur.shape == v.shape:
+            cur.copy_(v)
+        else:
+            setattr(c, k, v.to(cur.device) if isinstance(v, torch.Tensor) and isinstance(cur, torch.Tensor) else v)
