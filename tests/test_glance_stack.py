@@ -206,3 +206,33 @@ def test_dump_restore_then_decode_is_bit_exact():
         kvstore.restore(target, torch.load(buf, weights_only=False))
         same(s0, state(target))
         assert all(torch.equal(x, y) for x, y in zip(oa, run(target)))
+
+
+def test_rollback_cuts_held_at_compressed_length():
+    """a rollback to a state whose compressed length n_comp is below its token count: held rows from n_comp on are
+    dropped (they are re-encoded and held again), so the next clustering sees each position once (2026-12-27 soak:
+    AssertionError (51968, 53120, 1190) after a rolled-back 'length' turn)"""
+    from hgrt.moe import kvstore
+    torch.manual_seed(5)
+    c = _cache(heads="sum", cluster_win=16384)
+    T = 1536
+    k = torch.randn(T, 2, 256).bfloat16().float()
+    v = torch.randn(T, 2, 256).bfloat16().float()
+    c.observe_q(torch.randn(16, T, 256), 0)
+
+    def enc(a0, a1):
+        for a in range(a0, a1, 128):
+            c.raw0 = c.n_comp = max(0, a - 128)
+            c._encode(a, a + 128, k[a:a + 128], v[a:a + 128])
+            c.n_comp = a + 128
+    enc(0, 768)
+    c.n = 800                                                   # 32 raw tokens past the compressed 768
+    st = (c.n, c.n_comp, c.raw0, None, None)
+    enc(768, 1280)                                              # the rejected continuation
+    assert kvstore.rollback_ok(c, kvstore.cut(st))
+    c.rolled_back(kvstore.cut(st))
+    assert max(a + len(kk) for a, kk, _ in c.held) == 768
+    enc(768, 1536)                                              # re-appended
+    c.raw0 = 1536
+    c.end_prefill()                                             # clusters 128 .. 1536: each position held once
+    assert c.segs and c.segs[-1][1] == 1536

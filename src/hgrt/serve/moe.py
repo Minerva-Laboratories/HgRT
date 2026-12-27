@@ -66,7 +66,9 @@ class MoeSession:
 
     def _rollback_ok(self, k):
         from ..moe import kvstore
-        return all(kvstore.rollback_ok(c, k) for c in (getattr(self.r, "comp", None) or {}).values())
+        kv = self.states[k][1] or {}                    # the saved state's compressed length is where a load cuts
+        return all(kvstore.rollback_ok(c, kvstore.cut(kv[i]) if i in kv else k)
+                   for i, c in (getattr(self.r, "comp", None) or {}).items())
 
     def _extend(self, toks, fill_vram=True):
         n = len(self.tokens)

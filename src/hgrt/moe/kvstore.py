@@ -41,11 +41,18 @@ def rollback_ok(c, n):
     return c.rollback_ok(n) if hasattr(c, "rollback_ok") else True
 
 
+def cut(s):
+    """the position a rollback to state s cuts the compressed side at: its n_comp (pages from there on are re-encoded
+    from the restored raw tail).  2026-12-27: cutting at s's length kept held rows in [n_comp, n) that were then
+    encoded and held again (Glance clustering assert after a 1024-token 'length' turn was rolled back)"""
+    return s[1]
+
+
 def load(c, s):
-    if not rollback_ok(c, s[0]):
-        raise ClusteredRollback(f"rollback to {s[0]} inside a clustered window")
+    if not rollback_ok(c, cut(s)):
+        raise ClusteredRollback(f"rollback to {s[0]} (compressed {s[1]}) inside a clustered window")
     if hasattr(c, "rolled_back"):
-        c.rolled_back(s[0])
+        c.rolled_back(cut(s))
     c.n, c.n_comp, c.raw0, k, v = s
     c.kraw[:len(k)].copy_(k)
     c.vraw[:len(v)].copy_(v)
