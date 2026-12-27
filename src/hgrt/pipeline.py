@@ -10,6 +10,7 @@
 
 Maps: one SkipMaps per cut, fitted on the model itself (depthskip.fit_skip_maps, 200 FineWeb-Edu documents x 256
 tokens; 2-5 minutes per cut on the Orin) and cached in HGRT_MAPS_DIR (default ~/.cache/hgrt/maps)."""
+import contextlib
 import os
 
 import torch
@@ -43,6 +44,24 @@ def fit_texts(tok, n_calib=200, n_held=10, tokens=256):
     return [enc(d) for d in docs[:n_calib]], [enc(d) for d in docs[n_calib:]]
 
 
+@contextlib.contextmanager
+def fp32_query_stats():
+    """sparsepage.qwen.Runner.prefill's recorder sums q q^T (the glance read's clustering metric, snap["qm"]) inside the
+    model's bf16 autocast, so its matmul runs in bf16; for the duration its store() runs outside autocast (fp32 sums,
+    as the reference). K/V and the model's own computation are unchanged."""
+    from sparsepage import qwen as Q
+    orig = Q._Recorder.store
+
+    def store(self, k, v, q):
+        with torch.autocast("cuda", enabled=False):
+            return orig(self, k, v, q)
+    Q._Recorder.store = store
+    try:
+        yield
+    finally:
+        Q._Recorder.store = orig
+
+
 class Pipeline:
     def __init__(self, model="Qwen/Qwen3.5-9B", maps_dir=None, prefill_chunk=4096):
         import depthskip
@@ -71,7 +90,8 @@ class Pipeline:
         """ids (T,) long on the GPU -> snapshot for sparsepage.qwen.Runner.decode_teacher / generate."""
         spec = PREFILLS[plan] if isinstance(plan, str) else plan
         if spec is None:
-            return self.R.prefill(ids)
+            with fp32_query_stats():
+                return self.R.prefill(ids)
         import depthskip
         segs = [(n, None if c is None else self.maps(c)) for n, c in spec]
         qm, hooks = self._query_stats()
@@ -104,7 +124,8 @@ class Pipeline:
                     q = mod.q_norm(q).transpose(1, 2)
                     q, _ = self.R.rope(q, q[:, :1], cos, sin)
                     z = q[0].float().reshape(Hkv, -1, hd)                 # (Hkv, G * T, D): heads h*G .. h*G+G-1
-                    a = z.transpose(1, 2) @ z
+                    with torch.autocast("cuda", enabled=False):          # the sums in fp32 (prefill runs in autocast)
+                        a = z.transpose(1, 2) @ z
                     st = stats[i]
                     st[0] = a if st[0] is None else st[0] + a
                     st[1] += z.shape[1]

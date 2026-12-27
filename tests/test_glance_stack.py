@@ -189,3 +189,32 @@ def test_names():
     assert type(make_cache("stack10", H, 4096, device="cpu")) is StackCache                # the old read, by name
     with pytest.raises(ValueError):
         make_glance("glance20-zz", H, 4096, device="cpu")
+
+
+def test_fp32_under_autocast():
+    """the engines prefill under bf16 autocast: the cache's encodes, summaries, metric, clustering and reads must be the
+    fp32 ones whatever the caller's autocast (here CPU autocast, which runs matmuls in bf16)"""
+    W = 1024
+    K, V, q = _kv(W + 700, seed=5)
+    qm = torch.randn(H, D, D)
+    qm = qm @ qm.transpose(1, 2) / D
+
+    def run():
+        c = _cache(len(K) + 64, cluster_win=W, exact_read=0)
+        c.observe_q(torch.randn(H * G, 64, D, generator=torch.Generator().manual_seed(0)), 0)
+        c.prefill(K[:-40], V[:-40])
+        c.after_prefill(qm)
+        for t in range(len(K) - 40, len(K)):
+            c.append(K[t:t + 1], V[t:t + 1])
+        return c, c.attend(q)
+
+    a, oa = run()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        b, ob = run()
+        U_ac = summarize(K[:6 * BLK])[1]                                   # unwrapped: bf16 matmuls
+    assert U_ac.dtype == torch.bfloat16 or not torch.allclose(U_ac.float(), summarize(K[:6 * BLK])[1], atol=1e-4)  # (so the check below has teeth)
+    assert a.perm.keys() == b.perm.keys() and all(torch.equal(a.perm[w][1], b.perm[w][1]) for w in a.perm)
+    for x, y in zip(a.dequant(), b.dequant()):
+        assert torch.equal(x, y)
+    assert torch.equal(a.smu, b.smu) and torch.equal(a.U, b.U) and torch.equal(a.lamres, b.lamres)
+    assert oa.dtype == ob.dtype == torch.float32 and torch.equal(oa, ob)
