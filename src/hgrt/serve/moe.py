@@ -290,7 +290,7 @@ class MoeBackend(Backend):
         drafts = S._draft(snap["hidden_last"][-1:], [x], np.asarray([T - 1]))
         pos = T
         while True:
-            lg = S.verify(x, drafts, pos)
+            lg, drafts = S.verify(x, drafts, pos)
             new, m = [], 0
             for j in range(len(drafts) + 1):
                 seen = out + new

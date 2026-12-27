@@ -48,10 +48,11 @@ if not a.no_gate:
         got = [int(snap["last_logits"].argmax())]
         i = 0
         while i + B <= len(ref) - 1:
-            lg = S.ver.run(ref[i:i + B], T + i)
-            S.ver.keep(B - 1)
+            b = min(B, 128 - (T + i) % 128)              # a pass never crosses a block boundary (Speculator.verify)
+            lg = S._verifier(b).run(ref[i:i + b], T + i)
+            S.ver.keep(b - 1)
             got += [int(t) for t in lg.argmax(-1)]
-            i += B
+            i += b
         n = min(len(got), len(ref))
         agree = sum(x == y for x, y in zip(got[:n], ref[:n]))
         res["gate"].append(dict(prompt=j, agree=agree, of=n, first_diff=next((q for q in range(n) if got[q] != ref[q]), None)))

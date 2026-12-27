@@ -383,7 +383,14 @@ class Speculator:
         return drafts
 
     def verify(self, x, drafts, pos):
-        """one main pass over [x] + drafts -> logits (B, V); the verification time feeds V(M)"""
+        """one main pass over [x] + drafts -> (logits (B, V), the drafts verified); the verification time feeds V(M).
+        A pass never crosses a 128-token block boundary: the compressed caches encode a block in pre_step(), which runs
+        for all B rows before any row's K/V is written, so a block completed inside a pass would be encoded from an
+        unwritten (or a rejected row's) tail.  At most 128 - pos % 128 rows: blocks are encoded at a pass's start only."""
+        room = 128 - pos % 128
+        if len(drafts) + 1 > room:
+            drafts = drafts[:room - 1]
+            self._probs = self._probs[:len(drafts)]
         B = len(drafts) + 1
         v = self._verifier(B)
         t = time.perf_counter()
@@ -392,7 +399,7 @@ class Speculator:
         self.stats["verify_s"] += dt
         self.vt[B] = dt if B not in self.vt else 0.8 * self.vt[B] + 0.2 * dt
         self._tv = dt
-        return lg
+        return lg, drafts
 
     def settle(self, drafts, m):
         """bookkeeping after a pass that kept m of the drafts"""
@@ -428,7 +435,7 @@ class Speculator:
         drafts = self._draft(snap["hidden_last"][-1:], [x], np.asarray([T - 1]))
         pos = T
         while len(out) < max_new:
-            lg = self.verify(x, drafts, pos)
+            lg, drafts = self.verify(x, drafts, pos)
             a = lg.argmax(-1)
             m = 0
             while m < len(drafts) and drafts[m] == a[m]:
