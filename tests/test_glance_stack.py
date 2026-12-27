@@ -84,3 +84,24 @@ def test_cluster_window_is_a_permutation():
     mu_ref = k[128:1024, 0][perm[0]].view(-1, 128, 256).mean(1)
     assert torch.allclose(c.smu[0, 1:8], mu_ref, atol=1e-5)
     assert c.rollback_ok(1024) and c.rollback_ok(1100) and not c.rollback_ok(500)
+
+
+def test_s4_summaries_are_glance_qsym():
+    from hgrt import glance_mla as gm
+    from hgrt.moe.glance_stack import summarize
+    torch.manual_seed(3)
+    k = torch.randn(4 * 128, 2, 256)
+    c4 = _cache(heads="sum", cluster_win=0, sbits=4)
+    c4._encode(0, 512, k, k, hold=False)
+    mu, U = c4._summ()
+    m0, U0, _ = summarize(k)
+    vec = torch.cat([m0[:, :, None], U0], 2)
+    want = gm.qsym(vec, 4)
+    got = torch.cat([mu[:, :4, None], U[:, :4]], 2)
+    assert torch.allclose(got, want, atol=1e-6)
+    c32 = _cache(heads="sum", cluster_win=0)
+    c32._encode(0, 512, k, k, hold=False)
+    q = torch.randn(16, 256)
+    b = torch.zeros(2, 8)
+    s4, s32 = c4._psc(q, 4, lambda qs: b)[:, 1:4], c32._psc(q, 4, lambda qs: b)[:, 1:4]
+    assert (s4 - s32).abs().max() < 0.05

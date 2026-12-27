@@ -65,14 +65,21 @@ def summarize(k, rk=RK, iters=6):
 
 
 class GlanceStack(StackCache):
-    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, heads="sum", cluster_win=16384, offload=False):
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, heads="sum", cluster_win=16384, offload=False, sbits=32):
         assert V2, "the Glance stack runs on FoveaKV codec v2"
         assert heads in ("sum", "max"), heads
         super().__init__(Hkv, Tmax, device, rho=rho, cov=True, bound=False, sig=SIG, offload=offload)
         npg = self.cap // BLK
         self.heads, self.cluster_win = heads, cluster_win
-        self.U = torch.zeros(Hkv, npg, RK, D, device=device)              # fp32 (GLANCE summary_bits 32)
-        self.smu = torch.zeros(Hkv, npg, D, device=device)
+        assert sbits in (32, 4), sbits
+        self.sbits = sbits
+        if sbits == 32:                                                  # GLANCE summary_bits 32
+            self.U = torch.zeros(Hkv, npg, RK, D, device=device)
+            self.smu = torch.zeros(Hkv, npg, D, device=device)
+        else:                                                            # "s4": mu and U_1..8 as 4-bit symmetric codes
+            self.U = self.smu = None                                     # per vector, fp16 absmax scale (glance qsym)
+            self.sq = torch.zeros(Hkv, npg, RK + 1, D // 2, dtype=torch.uint8, device=device)
+            self.ss = torch.zeros(Hkv, npg, RK + 1, dtype=torch.float16, device=device)
         self.lamres = torch.zeros(Hkv, npg, RK + 1, device=device)
         self.kmx = self.kmn = torch.zeros(1, 1, D, dtype=torch.float16, device=device)   # no cap: never read
         self.win = {}                     # window index -> [k (W, Hkv, D) bf16 host, v, filled]
@@ -82,7 +89,7 @@ class GlanceStack(StackCache):
         self.clustered = set()            # clustered window indices (a rollback inside one is refused)
         self.keep_contig = set()          # windows never clustered (the session's pinned system-prompt boundary)
         self.perm = {}                    # window -> (Hkv, n) storage order (diagnostics: needle pages)
-        self.name = f"glance rho={rho:g} {heads} rank{RK} sigma{SIG:g} " + (f"clustered/{cluster_win}" if cluster_win
+        self.name = f"glance rho={rho:g} {heads} rank{RK} sigma{SIG:g} s{sbits} " + (f"clustered/{cluster_win}" if cluster_win
                                                                              else "contiguous")
 
     # ---------------------------------------------------------------------------------------- writes
@@ -90,7 +97,15 @@ class GlanceStack(StackCache):
         fg.GainShape._encode(self, a, b, kx, vx)                         # FoveaKV codes (positional)
         mu, U, lr = summarize(kx)
         p0, p1 = a // BLK, b // BLK
-        self.smu[:, p0:p1], self.U[:, p0:p1], self.lamres[:, p0:p1] = mu, U, lr
+        self.lamres[:, p0:p1] = lr
+        if self.sbits == 32:
+            self.smu[:, p0:p1], self.U[:, p0:p1] = mu, U
+        else:
+            vec = torch.cat([mu[:, :, None], U], 2)                      # (Hkv, P, 9, D)
+            sc = (vec.abs().amax(-1, keepdim=True) / 7).half()
+            c = (torch.round(vec / sc.float().clamp_min(1e-30)).clamp(-7, 7) + 8).to(torch.uint8)
+            self.sq[:, p0:p1] = c[..., 0::2] | (c[..., 1::2] << 4)       # channel 2j: low nibble, 2j + 1: high
+            self.ss[:, p0:p1] = sc[..., 0]
         if hold and self.cluster_win:
             W = self.cluster_win
             for w in range(a // W, (b - 1) // W + 1):
@@ -189,11 +204,12 @@ class GlanceStack(StackCache):
         """q (Hq, D) post-RoPE unscaled -> page scores (Hkv, npg_cap) into self._scores (-inf past npg and at page 0)"""
         npg_cap = self._scores.shape[1]
         qs = (q.float() * self.scale).view(self.Hkv, G, D)
-        y = torch.einsum("hgd,hprd->hgpr", qs, self.U)
+        mu_, U_ = self._summ()
+        y = torch.einsum("hgd,hprd->hgpr", qs, U_)
         y2 = y * y
         lam, nu = self.lamres[..., :RK], self.lamres[..., RK]
         qn2 = (qs * qs).sum(-1)
-        est = torch.einsum("hgd,hpd->hgp", qs, self.smu) + SIG / 2 * (
+        est = torch.einsum("hgd,hpd->hgp", qs, mu_) + SIG / 2 * (
             (lam[:, None] * y2).sum(-1) + nu[:, None] * (qn2[..., None] - y2.sum(-1)))
         valid = torch.arange(npg_cap, device=self.dev)[None, None] < npg_live
         valid = valid & (torch.arange(npg_cap, device=self.dev) > 0)[None, None]
@@ -206,6 +222,14 @@ class GlanceStack(StackCache):
             sc = torch.logsumexp(e - logZ[..., None], 1)
         self._scores.copy_(torch.where(valid[:, 0], sc, torch.full_like(sc, -math.inf)))
         return self._scores
+
+    def _summ(self):
+        """(mu, U) as read by the score: fp32, or the s4 codes dequantised"""
+        if self.sbits == 32:
+            return self.smu, self.U
+        c = torch.stack([self.sq & 15, self.sq >> 4], -1).flatten(-2).float() - 8      # (Hkv, P, 9, D)
+        vec = c * self.ss.float()[..., None]
+        return vec[:, :, 0], vec[:, :, 1:]
 
     def _base_eager(self, qs):
         kt, _ = self._tail_v2()                                          # page 0 + raw tail (n - raw0 tokens)
