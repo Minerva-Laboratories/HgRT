@@ -294,8 +294,12 @@ class MoeRunner(Runner):
         v = a.v_proj(x).view(1, T, -1, hd).transpose(1, 2)
         q, k = self.rope(q, k, cos, sin)
         k, v = k[0].to(torch.bfloat16), v[0].to(torch.bfloat16)
+        # the compressed cache (codec encodes, summaries, clustering, its reads) runs outside the prefill's bf16
+        # autocast, as in decode: under autocast its matmuls (rotation, summaries, q q^T, k-means) ran in bf16
+        off = lambda: torch.autocast(DEV, enabled=False)
         if self.comp is not None and hasattr(self.comp[i], "observe_q"):
-            self.comp[i].observe_q(q[0], c0)                 # glance: the clustering metric's prefill queries
+            with off():
+                self.comp[i].observe_q(q[0], c0)             # glance: the clustering metric's prefill queries
         if self.comp is None or c0 + T <= self.mc.exact_read:
             st.put(k, v)
             o = self._prefill_attn(q, st, T, None)[0]
@@ -303,12 +307,14 @@ class MoeRunner(Runner):
             S = self.mc.attn_chunk                   # attention of a big expert chunk = that of attn_chunk chunks
             cuts = sorted({0, T} | {s - c0 for s in range((c0 // S + 1) * S, c0 + T, S)})
             o = []
-            for s, e in zip(cuts, cuts[1:]):
-                o.append(kvstore.attend_chunk(self.comp[i], q[0, :, s:e], k[:, s:e], v[:, s:e]).to(torch.bfloat16))
-                kvstore.append_rows(self.comp[i], k[:, s:e], v[:, s:e])
+            with off():
+                for s, e in zip(cuts, cuts[1:]):
+                    o.append(kvstore.attend_chunk(self.comp[i], q[0, :, s:e], k[:, s:e], v[:, s:e]).to(torch.bfloat16))
+                    kvstore.append_rows(self.comp[i], k[:, s:e], v[:, s:e])
             o = torch.cat(o, 1)
         if self.comp is not None and c0 + T <= self.mc.exact_read:
-            kvstore.append_rows(self.comp[i], k, v)
+            with off():
+                kvstore.append_rows(self.comp[i], k, v)
         o = o.transpose(0, 1).reshape(1, T, -1) * torch.sigmoid(gate.reshape(1, T, -1))
         return a.o_proj(o)
 
