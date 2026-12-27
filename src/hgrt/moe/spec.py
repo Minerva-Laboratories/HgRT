@@ -294,10 +294,11 @@ class Verifier:
                 u["union"] += len(np.unique(self.np["hids"][:B]))
                 u["single"] += self.np["hids"].shape[1]
                 u["events"] += 1
+                nxt = None
                 if R.mc.prefetch and moe + 1 < R.n_layers:
-                    nxt = list(dict.fromkeys(int(e) for e in self.np["hnext"][:, :R.mc.prefetch].T.reshape(-1)))
-                    tiers.prefetch_n(moe + 1, nxt, 2 * R.mc.prefetch)
-                tiers.rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"])
+                    ids = list(dict.fromkeys(int(e) for e in self.np["hnext"][:, :R.mc.prefetch].T.reshape(-1)))
+                    nxt = [(moe + 1, ids, 2 * R.mc.prefetch)]        # after this layer's demand reads
+                tiers.rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"], nxt)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
         stream.synchronize()

@@ -48,6 +48,10 @@ class MoeConfig:
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "heat"
     prefetch: int = 8                # next layer's predicted experts read ahead; 0 = off
+    host_decay: float = 0.99         # host_policy "lfuh" (LFU with history): decay per token
+    cancel_prefetch: bool = False    # prefetches no token used are cancelled while still queued (never read)
+    demand_first: bool = False       # a layer's demand reads queue before the next layer's prefetches (priority
+                                     # queues in the loader and reader; a prefetch still queued when needed is promoted)
     cpu_kernel: str = "ggml"         # misses on the CPU: "ggml" vec_dot, or "vnni" (ours, repacked; see gate)
     prefetch_depth: int = 1          # layers ahead that are predicted from this layer's MoE input
     cpu_threads: int = 4             # expert tasks ("ggml") or kernel threads ("vnni")
@@ -199,6 +203,8 @@ class MoeRunner(Runner):
         self.table = table
         self.tiers = Tiers(table, ExpertReader(table, self.mc.queue_depth, self.mc.direct), self.mc.host_slots,
                            self.mc.host_policy, self.mc.prefetch, self.mc.cpu_threads,
+                           host_decay=self.mc.host_decay, cancel_prefetch=self.mc.cancel_prefetch,
+                           demand_first=self.mc.demand_first,
                            cpu_kernel=self.mc.cpu_kernel)
         self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
         self.stream_dtype = torch.float32 if self.mc.stream_fp32 else torch.bfloat16
@@ -671,10 +677,9 @@ class MoeRunner(Runner):
                 t1 = time.perf_counter()
                 tm["gpu_s"] += t1 - t
                 np.add.at(self.counts[moe], self.hids_np, 1)
-                for d in range(self.mc.prefetch_depth if self.mc.prefetch else 0):
-                    if moe + 1 + d < self.n_layers:
-                        tiers.prefetch(moe + 1 + d, self.hnext_np[d])
-                tiers.step(moe, self.hx_np, self.hids_np, self.hp_np, self.yh_np)
+                nxt = [(moe + 1 + d, self.hnext_np[d]) for d in range(self.mc.prefetch_depth if self.mc.prefetch else 0)
+                       if moe + 1 + d < self.n_layers]      # queued after this layer's demand reads (lower priority)
+                tiers.step(moe, self.hx_np, self.hids_np, self.hp_np, self.yh_np, nxt)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
         stream.synchronize()

@@ -10,6 +10,7 @@ import numpy as np
 
 from . import cpu, cpu_fast, gpu
 from .policy import Slots
+from .reader import PrioPool
 
 
 _ROW0 = np.zeros(1, np.int32)
@@ -17,13 +18,19 @@ _ROW0 = np.zeros(1, np.int32)
 
 class Tiers:
     def __init__(self, table, reader, host_slots=56, host_policy="heat", prefetch=8, cpu_threads=6,
-                 spin_us=200, pack_threads=8, cpu_kernel="ggml"):
+                 spin_us=200, pack_threads=8, cpu_kernel="ggml", host_decay=0.99, cancel_prefetch=False,
+                 demand_first=False):
         self.table, self.reader = table, reader
         self.work = ThreadPoolExecutor(cpu_threads)         # "ggml" kernel: one expert per task
-        self.loader = ThreadPoolExecutor(pack_threads)      # read + repack off the decode thread
+        self.loader = PrioPool(pack_threads)                # read + repack off the decode thread; demand first
+        self.cancel_prefetch = cancel_prefetch              # unused prefetches still queued are cancelled (no read)
+        self.demand_first = demand_first                    # prefetches queued after the layer's demand reads, at
+                                                            # priority 1 (False: before them, same priority, as before)
         self.n_prefetch = prefetch
         L = table.n_layers
-        self.host = [Slots(host_slots, host_policy) for _ in range(L)]
+        self.host = [Slots(host_slots, host_policy, decay=host_decay if host_policy == "lfuh" else 0.98)
+                     for _ in range(L)]
+        self.tick_host = host_policy == "lfuh"              # (the other policies' runtime behaviour is unchanged)
         self.data = {}                              # (layer, expert) -> repacked record
         self.flight = [dict() for _ in range(L)]    # expert -> read future
         self.dead = []                              # prefetched, not used: buffers to reuse
@@ -45,13 +52,15 @@ class Tiers:
 
     def reset_stats(self):
         self.stats = dict(vram=0, host=0, miss=0, prefetched=0, used_prefetch=0, late_prefetch=0, wasted_prefetch=0,
-                          read_wait_s=0.0, cpu_s=0.0, gpu_wait_s=0.0)   # late: used, still in flight when needed
+                          cancelled_prefetch=0, promoted_prefetch=0, read_wait_s=0.0, cpu_s=0.0, gpu_wait_s=0.0)
+        # late: used, still in flight when needed; wasted: no token used it (cancelled: never read); promoted: still
+        # queued when needed, re-queued as a demand read
         self.reader.bytes_read = self.reader.reads = 0
 
     # ---- host pool ------------------------------------------------------------------------------------------
-    def _load(self, layer, e):
+    def _load(self, layer, e, prio=0):
         """(loader thread) read one record and repack it."""
-        raw = self.reader.submit(layer, e).result()
+        raw = self.reader.submit(layer, e, prio).result()
         if not self.fast:
             return raw
         shapes = self.shapes[layer]
@@ -70,21 +79,46 @@ class Tiers:
         else:
             self.reader.release(rec)
 
-    def _submit(self, layer, e):
-        return self.loader.submit(self._load, layer, e)
+    def _submit(self, layer, e, prio=0):
+        return self.loader.submit(self._load, layer, e, prio, prio=prio)
+
+    def _take(self, layer, e):
+        """the read of a missed expert: its prefetch if one is in flight (re-queued as a demand read while it has not
+        started), else a new demand read"""
+        f = self.flight[layer].pop(e, None)
+        if f is None:
+            return self._submit(layer, e)
+        self.stats["used_prefetch"] += 1
+        if self.demand_first and f.cancel():
+            self.stats["promoted_prefetch"] += 1
+            return self._submit(layer, e)
+        self.stats["late_prefetch"] += not f.done()
+        return f
 
     def prefetch(self, layer, ids):
         f, v = self.flight[layer], self.vram[layer]
         for e in ids[: self.n_prefetch]:
             e = int(e)
             if e not in f and e not in v and (layer, e) not in self.data:
-                f[e] = self._submit(layer, e)
+                f[e] = self._submit(layer, e, prio=int(self.demand_first))
                 self.stats["prefetched"] += 1
+
+    def _then(self, nxt):
+        """prefetches issued after this layer's demand reads are queued: nxt = [(layer, ids)]"""
+        for job in nxt or ():
+            if len(job) == 3:
+                self.prefetch_n(*job)
+            else:
+                self.prefetch(*job)
 
     def _sweep(self, layer):
         """reads of this layer that no token asked for: reuse their buffers when they finish."""
         self.stats["wasted_prefetch"] += len(self.flight[layer])
-        self.dead += [(layer, f) for f in self.flight[layer].values()]
+        for f in self.flight[layer].values():
+            if self.cancel_prefetch and f.cancel():
+                self.stats["cancelled_prefetch"] += 1
+            else:
+                self.dead.append((layer, f))
         self.flight[layer] = {}
         keep = []
         for l, f in self.dead:
@@ -94,7 +128,7 @@ class Tiers:
                 keep.append((l, f))
         self.dead = keep
 
-    def _records(self, layer, ids):
+    def _records(self, layer, ids, nxt=None):
         """repacked records of `ids` (any tier below VRAM); misses are read together, then enter the pool."""
         recs, pend = {}, {}
         for e in ids:
@@ -104,13 +138,8 @@ class Tiers:
                 self.stats["host"] += 1
                 continue
             self.stats["miss"] += 1
-            f = self.flight[layer].pop(e, None)
-            if f is not None:
-                self.stats["used_prefetch"] += 1
-                self.stats["late_prefetch"] += not f.done()
-            else:
-                f = self._submit(layer, e)
-            pend[e] = f
+            pend[e] = self._take(layer, e)
+        self._then(nxt)
         t = time.perf_counter()
         for e, f in pend.items():
             recs[e] = f.result()
@@ -122,7 +151,7 @@ class Tiers:
         cpu.expert(rec, self.types[layer], x, _ROW0, [p], out)
         return out
 
-    def _stream(self, layer, es, pe, x, y):
+    def _stream(self, layer, es, pe, x, y, nxt=None):
         """"ggml" kernel, one token: resident records start at once, misses as their reads land."""
         recs, pend, jobs = {}, {}, {}
         for e in es:
@@ -133,13 +162,8 @@ class Tiers:
                 jobs[e] = self.work.submit(self._one, layer, r, x, pe[e])
                 continue
             self.stats["miss"] += 1
-            f = self.flight[layer].pop(e, None)
-            if f is None:
-                f = self._submit(layer, e)
-            else:
-                self.stats["used_prefetch"] += 1
-                self.stats["late_prefetch"] += not f.done()
-            pend[f] = e
+            pend[self._take(layer, e)] = e
+        self._then(nxt)
         t = time.perf_counter()
         for f in as_completed(pend):
             e = pend[f]
@@ -226,8 +250,14 @@ class Tiers:
         self.batch.set_x(np.zeros((nt, st.d), np.float32))
 
     # ---- one token ------------------------------------------------------------------------------------------
-    def step(self, layer, x, ids, p, y):
-        """x (1, d) fp32 router input, ids/p (k,) routed experts; y (1, d) fp32 <- routed-expert sum."""
+    def step(self, layer, x, ids, p, y, nxt=None):
+        """x (1, d) fp32 router input, ids/p (k,) routed experts; y (1, d) fp32 <- routed-expert sum.  nxt: prefetches
+        [(layer, predicted ids)] queued right after this layer's demand reads."""
+        if self.tick_host:
+            self.host[layer].tick()
+        if not self.demand_first:
+            self._then(nxt)
+            nxt = None
         v = self.vram[layer]
         ids = [int(e) for e in ids]
         on = [j for j, e in enumerate(ids) if e in v]
@@ -245,14 +275,16 @@ class Tiers:
             es = [ids[j] for j in off]
             pe = {ids[j]: p[j] for j in off}
             if self.fast:
-                recs = self._records(layer, es)
+                recs = self._records(layer, es, nxt)
                 t = time.perf_counter()
                 cpu_fast.ffn([recs[e] for e in es], self.types[layer], x,
                              np.asarray([pe[e] for e in es], np.float32)[:, None], y, h=self.h[layer])
                 self.stats["cpu_s"] += time.perf_counter() - t
             else:
-                recs = self._stream(layer, es, pe, x, y)
+                recs = self._stream(layer, es, pe, x, y, nxt)
             self._place(layer, recs)
+        else:
+            self._then(nxt)
         if on:
             if not hasattr(self, "_gy"):
                 self._gy = np.empty(x.shape[1], np.float32)
@@ -275,10 +307,15 @@ class Tiers:
         cpu.expert(rec, self.types[layer], np.ascontiguousarray(x[rows]), np.arange(len(rows), dtype=np.int32), pw, out)
         return out
 
-    def rows(self, layer, x, ids, p, y):
+    def rows(self, layer, x, ids, p, y, nxt=None):
         """x (B, d) fp32, ids / p (B, k) -> y (B, d): every expert once for the rows that route to it; VRAM experts in
         one batched ggml call (on a worker, while the CPU computes the others), the rest on the CPU, misses computed as
         their reads land.  Summed in expert order."""
+        if self.tick_host:
+            self.host[layer].tick(len(x))
+        if not self.demand_first:
+            self._then(nxt)
+            nxt = None
         used = sorted(set(int(e) for e in ids.reshape(-1)))
         tok = {e: np.nonzero(ids == e) for e in used}
         v = self.vram[layer]
@@ -312,13 +349,8 @@ class Tiers:
                 continue
             self.stats["miss"] += 1
             self.stats["host"] += len(t_i) - 1
-            f = self.flight[layer].pop(e, None)
-            if f is None:
-                f = self._submit(layer, e)
-            else:
-                self.stats["used_prefetch"] += 1
-                self.stats["late_prefetch"] += not f.done()
-            pend[f] = e
+            pend[self._take(layer, e)] = e
+        self._then(nxt)
         t = time.perf_counter()
         for f in as_completed(pend):
             e = pend[f]
@@ -424,7 +456,7 @@ class Tiers:
                 if host and (layer, e) in self.data:
                     out[e] = True, self.data[(layer, e)]
                 elif host:
-                    out[e] = False, self.flight[layer].pop(e, None) or self._submit(layer, e)
+                    out[e] = False, self._take(layer, e)
                 else:
                     out[e] = False, self.reader.submit(layer, e)
             return out

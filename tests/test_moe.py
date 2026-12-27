@@ -84,7 +84,7 @@ def test_stream_matches_direct(table, kernel):
     r.close()
 
 
-@pytest.mark.parametrize("policy", ["lru", "heat", "lfu", "static"])
+@pytest.mark.parametrize("policy", ["lru", "heat", "lfu", "lfuh", "static"])
 def test_slots(policy):
     s = Slots(3, policy)
     for k in [1, 2, 3, 4, 1, 5, 2, 6]:
@@ -195,13 +195,15 @@ def test_stream_default_and_fallback(table, monkeypatch):
 
 
 @real
-@pytest.mark.parametrize("kernel", ["ggml", "vnni"])
-def test_tiers_match_direct(table, kernel):
+@pytest.mark.parametrize("kernel,opts", [("ggml", {}), ("vnni", {}),
+                                         ("ggml", dict(host_policy="lfuh", demand_first=True, cancel_prefetch=True)),
+                                         ("vnni", dict(host_policy="lfuh", demand_first=True, cancel_prefetch=True))])
+def test_tiers_match_direct(table, kernel, opts):
     """Tiers (the engine's path) with a pool too small for the routes: evictions and reused buffers, against
-    ggml on the file's own bytes."""
+    ggml on the file's own bytes (also with LFU-history, demand-first priority reads and cancelled prefetches)."""
     from hgrt.moe.tiers import Tiers
     rng = np.random.default_rng(7)
-    t = Tiers(table, ExpertReader(table, 8), host_slots=10, prefetch=4, cpu_kernel=kernel)
+    t = Tiers(table, ExpertReader(table, 8), host_slots=10, prefetch=4, cpu_kernel=kernel, **opts)
     types = [q[2] for q in table.slices(0, 0).parts]
 
     def direct(layer, x, ids, p):
@@ -259,3 +261,37 @@ def test_chunk_gpu_matches_direct(table, kernel):
         p = rng.random((nt, 8)).astype(np.float32) / 4
         assert rel(t.chunk_gpu(0, x, ids, p, group=5), direct(x, ids, p)) < 3e-2, it
     t.close()
+
+
+def test_lfuh_keeps_history():
+    """LFU with history: an evicted key keeps its decayed count, so a frequent key that was evicted once displaces
+    a key seen once; decay renormalisation keeps the order"""
+    s = Slots(2, "lfuh", decay=0.9)
+    for k in [1, 1, 1, 2, 3]:                  # 3 evicts 2 (1 has 3 uses)
+        s.tick()
+        if k in s:
+            s.touch(k)
+        else:
+            s.insert(k)
+    assert set(s.uses) == {1, 3}
+    for _ in range(2400):                      # w passes 1e100: renormalised, counts stay ordered and finite
+        s.tick()
+    s.touch(1)
+    assert s.w <= 1e100 and all(np.isfinite(list(s.freq.values())))
+    s.insert(2)                                # 2 (old count) evicts 3 (older count), not 1 (just used)
+    assert set(s.uses) == {1, 2}
+
+
+def test_prio_pool_order_and_cancel():
+    import threading
+    from hgrt.moe.reader import PrioPool
+    pool = PrioPool(1)
+    gate, order = threading.Event(), []
+    pool.submit(gate.wait)                     # occupies the only worker
+    fs = [pool.submit(order.append, n, prio=p) for n, p in (("pf1", 1), ("d1", 0), ("pf2", 1), ("d2", 0))]
+    assert fs[2].cancel()                      # still queued: never runs
+    gate.set()
+    for f in (fs[0], fs[1], fs[3]):
+        f.result(timeout=5)
+    assert order == ["d1", "d2", "pf1"] and fs[2].cancelled()
+    pool.shutdown()

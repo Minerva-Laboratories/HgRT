@@ -9,7 +9,7 @@ from .policy import Slots
 
 
 def simulate(ids, expert_mb, vram_slots, host_slots, vram_policy="static", host_policy="heat",
-             pred=None, prefetch=0, warmup=64, wasted="host", rows=1):
+             pred=None, prefetch=0, warmup=64, wasted="host", rows=1, host_decay=0.99):
     """wasted: a prefetched read no token used "host" = enters the host pool (as a demand read does), "drop" = freed
     (the runtime before feat/moe-opt: Tiers._sweep frees it).  host_slots / vram_slots: an int or one per layer.
     rows: tokens verified together (speculative verification: B consecutive tokens' experts as one union per layer;
@@ -26,7 +26,7 @@ def simulate(ids, expert_mb, vram_slots, host_slots, vram_policy="static", host_
         # "hot": the VRAM set is the most routed experts of the warmup tokens (chosen online), then fixed
         vram = [Slots(vs_l[l], "static" if vram_policy == "hot" else vram_policy) for l in range(L)]
         seen = [dict() for _ in range(L)]
-        host = [Slots(hs_l[l], host_policy) for l in range(L)]
+        host = [Slots(hs_l[l], host_policy, decay=host_decay if host_policy == "lfuh" else 0.98) for l in range(L)]
         for t in range(0, T - rows + 1, rows):
             count = t >= warmup
             n_tok += rows if count else 0
