@@ -132,3 +132,25 @@ def test_s4_summaries_are_glance_qsym():
     b = torch.zeros(2, 8)
     s4, s32 = c4._psc(q, 4, lambda qs: b)[:, 1:4], c32._psc(q, 4, lambda qs: b)[:, 1:4]
     assert (s4 - s32).abs().max() < 0.05
+
+
+def test_dump_restore_keeps_segments():
+    """kvstore.dump/restore carries the clustered segments, permutations and held tokens (long_ctx's saved states:
+    a restored 153600 cache refused to start at 32768 because the live segments stayed)"""
+    from hgrt.moe import kvstore
+    torch.manual_seed(4)
+    a, b = _cache(heads="sum", cluster_win=512), _cache(heads="sum", cluster_win=512)
+    T = 1536
+    k = torch.randn(T, 2, 256).bfloat16().float()
+    v = torch.randn(T, 2, 256).bfloat16().float()
+    a.observe_q(torch.randn(16, T, 256), 0)
+    for s in range(0, T, 128):
+        a.raw0 = a.n_comp = max(0, s - 128)
+        a._encode(s, s + 128, k[s:s + 128], v[s:s + 128])
+        a.n_comp = s + 128
+    assert a.segs
+    kvstore.restore(b, kvstore.dump(a))
+    assert b.segs == a.segs and b.cl_start == a.cl_start and b.pins == a.pins
+    assert all(torch.equal(b.perm[s], a.perm[s]) for s in a.perm)
+    assert len(b.held) == len(a.held) and all(torch.equal(x[1], y[1]) for x, y in zip(a.held, b.held))
+    assert torch.equal(b.S_all[0], a.S_all[0]) and b.S_all[1] == a.S_all[1]

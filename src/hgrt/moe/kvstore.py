@@ -114,26 +114,67 @@ def attend_chunk(c, q, k, v):
         return (o / l[..., None]).reshape(Hkv * G, M, D)
 
 
+class _T:
+    """a tensor inside a container, in host memory, with the device it came from"""
+    def __init__(self, t):
+        self.t, self.dev = t.to("cpu", copy=True), str(t.device)
+
+
+def _pack(v):
+    if isinstance(v, torch.Tensor):
+        return _T(v)
+    if isinstance(v, (list, tuple, set)):
+        return type(v)(_pack(x) for x in v)
+    if isinstance(v, dict):
+        return {k: _pack(x) for k, x in v.items()}
+    return v
+
+
+def _unpack(v):
+    if isinstance(v, _T):
+        return v.t.to(v.dev)
+    if isinstance(v, (list, tuple, set)):
+        return type(v)(_unpack(x) for x in v)
+    if isinstance(v, dict):
+        return {k: _unpack(x) for k, x in v.items()}
+    return v
+
+
+STATE_CONTAINERS = ("segs", "perm", "held", "pins", "S_all")   # GlanceStack: clustered segments and their inputs
+
+
 def dump(c):
-    """the whole cache (every tensor and scalar attribute) in host memory: restore() makes an equal cache again"""
+    """the whole cache (every tensor, scalar and container attribute -- e.g. the Glance segments, permutations and held
+    tokens) in host memory: restore() makes an equal cache again"""
     out = {}
     for k, v in vars(c).items():
         if isinstance(v, torch.Tensor):
             out[k] = v.to("cpu", copy=True)
         elif isinstance(v, (int, float, bool, str)) or v is None:
             out[k] = v
-        elif isinstance(v, dict) and v and all(isinstance(x, torch.Tensor) for x in v.values()):
-            out[k] = {n: x.to("cpu", copy=True) for n, x in v.items()}      # e.g. the gain tables
-    return out
+        elif k in STATE_CONTAINERS or (isinstance(v, dict) and v and all(isinstance(x, torch.Tensor) for x in v.values())):
+            out[k] = _pack(v)                    # (other containers -- graph partials, kernel argument sets -- are
+    return out                                   # derived from the tensors above and must keep their addresses)
 
 
 def restore(c, d):
-    """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold)"""
+    """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold;
+    containers rebuilt with their tensors back on their devices)"""
     for k, v in d.items():
         cur = getattr(c, k, None)
-        if isinstance(v, dict):
-            setattr(c, k, {n: x.to(c.kraw.device) for n, x in v.items()})
-        elif isinstance(v, torch.Tensor) and isinstance(cur, torch.Tensor) and cur.shape == v.shape:
+        if isinstance(v, torch.Tensor) and isinstance(cur, torch.Tensor) and cur.shape == v.shape:
             cur.copy_(v)
+        elif isinstance(v, torch.Tensor):
+            setattr(c, k, v.to(cur.device) if isinstance(cur, torch.Tensor) else v)
+        elif isinstance(v, (list, tuple, set, dict)):
+            if isinstance(v, dict) and v and all(isinstance(x, _T) for x in v.values()) and isinstance(cur, dict) \
+                    and set(cur) == set(v) and all(isinstance(cur[n], torch.Tensor) and cur[n].shape == v[n].t.shape for n in v):
+                for n in v:                                      # e.g. the gain tables: in place
+                    cur[n].copy_(v[n].t)
+            elif k == "S_all" and isinstance(cur, list) and isinstance(cur[0], torch.Tensor):
+                cur[0].copy_(v[0].t)                             # in place (captured graphs never read it; tidy)
+                cur[1] = v[1]
+            else:
+                setattr(c, k, _unpack(v))
         else:
-            setattr(c, k, v.to(cur.device) if isinstance(v, torch.Tensor) and isinstance(cur, torch.Tensor) else v)
+            setattr(c, k, v)
