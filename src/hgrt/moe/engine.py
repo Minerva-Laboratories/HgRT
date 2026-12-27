@@ -602,9 +602,12 @@ class MoeRunner(Runner):
                 else:
                     c._sync_dev()
             if self._graphs_ga is None:
+                if not first:                            # plain graphs captured by an earlier start (e.g. an exact read)
+                    torch.cuda.synchronize()
+                    f0 = torch.cuda.mem_get_info()[0]
                 self._graphs_ga = self._capture(self._segments(ga=True))
-            torch.cuda.synchronize()
-            self.decode_reserve_mib = max(0, f0 - torch.cuda.mem_get_info()[0]) >> 20
+                torch.cuda.synchronize()
+                self.decode_reserve_mib = max(0, f0 - torch.cuda.mem_get_info()[0]) >> 20
 
     @torch.no_grad()
     def step(self, tok, pos):
