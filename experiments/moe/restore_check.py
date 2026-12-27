@@ -8,7 +8,11 @@ states, the exact stores) to host memory, then four single steps with the same t
   B  after restoring the saved state
   C  after restoring it again        (B vs C: run-to-run determinism of a restored step)
   E  B's state, CUDA graphs off       (eager reads and segments: B vs E separates graph from kernel effects)
-Per pair: max |logit diff|, and the first segment (layer, kind) whose residual stream differs, with its max |diff|.
+  F  B's state, CUDA graphs on but the compressed read outside them (graph_attend off: the eager cache.attend)
+     B vs F: the in-graph read (graph_attend) vs cache.attend; F vs E: graphs vs eager for the same segments
+Per pair: max |logit diff|, and the first layer whose residual stream differs, with its max |diff|. The stream is
+recorded at each layer's end (after its MoE front: the segment that carries moe=i), so the fused in-graph attention
+segment and the eager head / tail pair are compared at the same point (2026-12-27: segment indices did not align).
 Also: every cache tensor / scalar after a restore vs before step A (bitwise), and the Gated DeltaNet states."""
 import argparse
 import json
@@ -62,22 +66,25 @@ def restore():
     return dict(lin=lin, T=a.T, last_logits=snap["last_logits"], kv=snap["kv"])
 
 
-def traced_step(s, graph=True):
-    """one step with the residual stream recorded after every segment"""
-    R.mc.graph = graph
+def traced_step(s, graph=True, graph_attend=True):
+    """one step with the residual stream recorded at each layer's end (the segment with moe=i), keyed by layer"""
+    R.mc.graph, ga0 = graph, R.mc.graph_attend
+    R.mc.graph_attend = graph_attend
     R.start(s)
     trace = []
     lst = R._graphs_ga if (R.ga and graph) else R._graphs if graph else R.segs
     orig = list(lst)
     names = []
     for n, (fn, att, moe) in enumerate(orig):
-        names.append(f"seg{n} att={att} moe={moe}")
+        if moe is None:
+            continue
+        names.append(f"layer{moe} end ({'attention' if moe in R.attn_ids else 'GDN'})")
         lst[n] = ((lambda fn=fn: (fn(), trace.append(R.b["h"].float().clone()))), att, moe)
     try:
         lg = R.step(tok, a.T)
     finally:
         lst[:] = orig
-        R.mc.graph = True
+        R.mc.graph, R.mc.graph_attend = True, ga0
     return lg, trace, names
 
 
@@ -106,6 +113,12 @@ res["cache_attrs_differing_after_restore"] = {i: differing(i, state(c)) for i, c
 B = traced_step(s_b)
 C = traced_step(restore())
 E = traced_step(restore(), graph=False)
+F = traced_step(restore(), graph_attend=False)
 res["A_vs_B"], res["B_vs_C"], res["B_vs_E"], res["A_vs_E"] = compare(A, B), compare(B, C), compare(B, E), compare(A, E)
+res["B_vs_F"], res["F_vs_E"] = compare(B, F), compare(F, E)
+res["layer_max_abs"] = {k: [round(float((p - q).abs().max()), 4) for p, q in zip(x[1], y[1])]
+                        for k, x, y in (("B_vs_F", B, F), ("F_vs_E", F, E))}
+res["top2_gap"] = {k: float(np.diff(np.sort(x[0])[-2:])[0]) for k, x in (("B", B), ("E", E), ("F", F))}
+res["argmax"] = {k: int(np.argmax(x[0])) for k, x in (("A", A), ("B", B), ("E", E), ("F", F))}
 print(json.dumps(res, indent=1, default=str), flush=True)
 json.dump(res, open(a.out, "w"), indent=1, default=str)

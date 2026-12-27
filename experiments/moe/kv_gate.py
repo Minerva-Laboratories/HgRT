@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from hgrt.deps import foveakv_gpu
+from hgrt.moe import kvstore
 from hgrt.moe.engine import MoeConfig, MoeRunner
 
 ARMS = {"exact": (False, False), "sp+fkv": (True, True), "fkv": (False, True), "sp+fkv-old": (True, True),
@@ -32,9 +33,13 @@ ap.add_argument("--n", type=int, default=128)
 ap.add_argument("--cpu-threads", type=int, default=2)
 ap.add_argument("--arms", default="exact,sp+fkv,fkv")
 ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
+ap.add_argument("--set", nargs="*", default=[], help="MoeConfig name=value for every arm (e.g. prefill_span=16384)")
 a = ap.parse_args()
-R = MoeRunner(a.model, MoeConfig(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads,
-                                 prefill_chunk=a.prefill_chunk))
+STR = ("cpu_kernel", "host_policy", "prefill_experts", "page_read", "pf_read", "glance_heads")
+kw = {k: (v if k in STR else (v == "True") if v in ("True", "False") else float(v) if "." in v else int(v))
+      for k, v in (x.split("=", 1) for x in a.set)}
+R = MoeRunner(a.model, MoeConfig(**dict(dict(ctx=a.T + 1024, host_slots=a.host_slots, cpu_threads=a.cpu_threads,
+                                             prefill_chunk=a.prefill_chunk), **kw)))
 enc = lambda s: R.tok.encode(s, add_special_tokens=False).ids
 book = enc(open(a.book).read())
 facts = [enc(f"\nThe secret code for the {k} is {v}.\n") for k, v in FACTS]
@@ -47,7 +52,7 @@ for j, f in enumerate(facts):
 ids += book[last:body]
 assert len(ids) == a.T
 cont = book[body: body + a.n]
-res = dict(T=a.T, arms={})
+res = dict(T=a.T, set=a.set, arms={})
 timer = [0.0]
 attend = R._attend
 
@@ -88,6 +93,7 @@ for arm in a.arms.split(","):
     R.mc.pf_read = "glance" if arm.endswith("-pfg") else "dense"     # the compressed prefill's Glance read (option)
     name = R.mc.kv_read()
     R.free_kv()                                                # each read has its own prefill: codes or exact store
+    kvstore.PF_STATS.update(rows=0, cand_tokens=0, kept_tokens=0, union_tokens=0)
     torch.cuda.reset_peak_memory_stats()
     base, t = torch.cuda.memory_allocated(), time.perf_counter()
     snap = R.prefill(ids)
@@ -103,6 +109,10 @@ for arm in a.arms.split(","):
                top1=[int(l.argmax()) for l in lgs[:-1]], decode_tok_s=round(len(cont) / dt, 2),
                attn_ms_per_step=round(1000 * timer[0] / len(cont), 2),
                scratch_peak_mib=round((torch.cuda.max_memory_allocated() - base) / 2**20, 1))
+    pf = dict(kvstore.PF_STATS)
+    if pf["kept_tokens"]:
+        row["pf_read"] = dict(pf, union_over_kept=round(pf["union_tokens"] / pf["kept_tokens"], 3),
+                              union_over_cand=round(pf["union_tokens"] / pf["cand_tokens"], 3))
     st = R.stores[R.attn_ids[0]]
     row["exact_store_mib"] = round(len(R.attn_ids) * st.k.nbytes * 2 / 2**20, 1)
     if R.comp is not None:
