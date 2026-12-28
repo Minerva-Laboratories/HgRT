@@ -292,7 +292,9 @@ GLANCE_PF_EST = os.environ.get("HGRT_GLANCE_PF_EST", "gemm")   # compressed Glan
                                 # within fp32 rounding of the kernel's, page-set flips only at near ties); "kernel"
                                 # glance_score_k (the decode kernel, one row and head per warp, fp32 CUDA cores)
 assert GLANCE_PF_EST in ("gemm", "kernel")
-GLANCE_PF_EST_PAGES = int(os.environ.get("HGRT_GLANCE_PF_EST_PAGES", "128"))   # pages per GEMM block (working set)
+GLANCE_PF_EST_PAGES = int(os.environ.get("HGRT_GLANCE_PF_EST_PAGES", "32"))   # pages per GEMM block (working set of the
+                                # page scores: ~1.2 KB x rows x pages). 32 (default since 2026-12-28; 128 before): at 128K
+                                # prefill nvidia-smi 5.40 -> 5.01 GiB, +14 s (489 -> 503 s), logits bit-identical
 FOVEA_IRS = ("fp16", "fp32")
 
 
