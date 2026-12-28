@@ -104,6 +104,34 @@ def _kt(x):
     return x.base if isinstance(x, _RecView) else x
 
 
+class _Ws:
+    """the prefill workspace (engine pf_workspace_mb): a fixed byte buffer handed out by a bump pointer; take() past its
+    end allocates (sizes are chosen so that it does not happen; counted in .over)"""
+
+    def __init__(self, buf):
+        self.buf, self.off, self.over = buf, 0, 0
+
+    @property
+    def nbytes(self):
+        return self.buf.numel()
+
+    def take(self, *shape, dtype=torch.float32):
+        n = math.prod(shape)
+        nb = -(-n * torch.empty(0, dtype=dtype).element_size() // 256) * 256
+        if self.off + nb > self.buf.numel():
+            self.over += 1
+            return torch.empty(*shape, dtype=dtype, device=self.buf.device)
+        v = self.buf[self.off:self.off + nb].view(dtype)[:n].view(*shape)
+        self.off += nb
+        return v
+
+    def mark(self):
+        return self.off
+
+    def reset(self, m=0):
+        self.off = m
+
+
 class _RecView:
     """A page-record store's field as the (nch, tokens, w) array glance_tk's torch fallback (kernels._unit_kv) indexes
     by token (X.c[:, tok], X.g[:, tok]); the kernels read the same base through kv.sd / kv.cix. base: the field's first
@@ -140,18 +168,29 @@ PF_CHUNK = 1024                # compressed prefill: chunk S (llama.cpp profile 
 PF_BUDGET = 64 << 20           # compressed prefill: bytes of fp32 logits per row block (R rows x 16 heads x coded tokens)
 PF_FUSED = os.environ.get("HGRT_PF_FUSED", "1") != "0"   # compressed prefill: fused CUDA passes over the logits
                                # (csrc pf_epi / pf_lp / pf_weights); "0": the PyTorch reference path
-PF_AUTO = os.environ.get("HGRT_PF_AUTO", "1") != "0"   # compressed prefill: row blocks / level cache sized by free VRAM
+PF_AUTO = os.environ.get("HGRT_PF_AUTO", "1") != "0"   # compressed prefill: row blocks / level cache sized by the prefill
+                               # workspace (pf_workspace_mb); "0": PF_BUDGET only
+PF_WS_MB = int(os.environ.get("HGRT_PF_WORKSPACE_MB", "128"))
+                               # prefill workspace, MiB (engine pf_workspace_mb overrides): a fixed size, reserved when the
+                               # engine is built (inside the GDN-2 verification slot arena, which a prefill does not use,
+                               # grown if the prefill's buffers + the GEMM workspace + this do not fit) and reused by every
+                               # prefill. The prefill's working sizes come from it alone -- compressed row blocks, dense4
+                               # slices, SparsePage selection row blocks -- never from free VRAM, so a prefill gives the same
+                               # numbers on every machine, engine and call (before 2026-12-28: a quarter / third of free
+                               # VRAM, which changed between the first and later prefills). Its large temporaries (coded
+                               # logits, dense4 keys / values, page-score scratch) are carved from it.
 PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
 FOVEA_PREFILLS = ("compressed", "exact", "dense4")
 PF_CHUNKED = ("compressed", "dense4")   # chunked prefills over the codes (blocks retire at chunk starts, ring + codes only)
-D4_SLICE = int(os.environ.get("HGRT_D4_SLICE", "0"))   # dense4: coded tokens per attention slice (0: by free VRAM)
+D4_SLICE = int(os.environ.get("HGRT_D4_SLICE", "0"))   # dense4: coded tokens per attention slice (0: by the prefill workspace)
 # dense4 (D4_ATTN "mla"): attention of up to this many slices (and the exact part) in flight on side CUDA streams, each
 # the same kernel call on the same slice as the one-at-a-time path, merged in the same order (bit-identical); the in-flight
-# slices' keys / values must fit in half the free VRAM. 1 (default) = one slice at a time. Measured 2026-12-24: on the
+# slices' keys / values must fit in the prefill workspace. 1 (default) = one slice at a time. Measured 2026-12-24: on the
 # 150K dump (free VRAM large) 4 in flight is bit-identical and 3 / 11 / 23 % faster at M = 896 / 256 / 64; in the engine
-# (128K, little free VRAM) it is 6 % slower and not bit-identical, because the slice length follows the free VRAM
-# (_d4_slice_len), which the side streams' allocations change.
+# (128K, little free VRAM) it is 6 % slower and not bit-identical, because the slice length followed the free VRAM
+# (_d4_slice_len), which the side streams' allocations change. Since 2026-12-28 the slice length and the slices in flight
+# come from the fixed prefill workspace (pf_workspace_mb), whose slots hold the in-flight slices' keys / values.
 D4_STREAMS = int(os.environ.get("HGRT_D4_STREAMS", "1"))
 D4_MERGE = os.environ.get("HGRT_D4_MERGE", "torch")      # dense4 slice merge: "torch" (default) | "fused" (one kernel, bit-identical, no measurable gain)
 _MERGE = None
@@ -248,7 +287,6 @@ def _glance_tk_cfg():
     GK.SEL_PREC = os.environ.get("HGRT_GLANCE_SEL_PREC", "x3")
     assert GK.GUARD_REDO in ("rows", "all") and GK.SEL_PREC in ("fp16", "x3")
     _TK_SET = True
-GLANCE_PF_SEL_BUDGET = 256 << 20  # block read: bytes of selection scratch (rows x 16 x pages fp32 estimates)
 GLANCE_PF_EST = os.environ.get("HGRT_GLANCE_PF_EST", "gemm")   # compressed Glance prefill, page scores of the chunk
                                 # rows: "gemm" all rows at once by fp32 GEMMs (the training selector's page_est; values
                                 # within fp32 rounding of the kernel's, page-set flips only at near ties); "kernel"
@@ -406,7 +444,8 @@ class PackedMercuriusEngine:
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
                  fovea_prefill=None, fovea_ir="fp32", glance=None, fovea_offload=None, mtp=True, rope_scaling=None,
-                 exact_offload=False, mtp_kv="bf16", mtp_fovea=None, fovea_code=None, fovea_depth=None, fovea_budgets=None):
+                 exact_offload=False, mtp_kv="bf16", mtp_fovea=None, fovea_code=None, fovea_depth=None, fovea_budgets=None,
+                 pf_workspace_mb=None):
         """fovea_gain: FoveaKV's gain code (foveakv_mla). "fixed" (default): the fixed 10-bit log grid, nothing fitted;
         "prefill": the checkpoint's 8-bit gain with its range calibrated on the prompt and later tokens clipped into
         it -- the codec before HgRT 0.3.1, only to reproduce numbers published with it.
@@ -459,7 +498,9 @@ class PackedMercuriusEngine:
         kept tokens are gathered zero-copy from the host). glance with kv="exact": keys keep, pages, summary_bits,
         cluster ("first_chunk" (default): the clustered layout covers the first PF_CHUNK tokens' pages, metric = the
         first chunk's queries, as the compressed / dense4 prefills of the FoveaKV read; "prompt": every prompt page,
-        metric = every prompt query, the training student's exact-prefill rule; slow at long prompts)."""
+        metric = every prompt query, the training student's exact-prefill rule; slow at long prompts).
+        pf_workspace_mb: the prefill workspace in MiB (default HGRT_PF_WORKSPACE_MB, 128): reserved once when the engine
+        is built and reused by every prefill; the prefill's row blocks / slices are sized from it alone (PF_WS_MB)."""
         from .foveakv_mla import GAINS
         if fovea_gain not in GAINS:
             raise ValueError(f"fovea_gain must be one of {GAINS}, got {fovea_gain!r}")
@@ -622,6 +663,9 @@ class PackedMercuriusEngine:
             self.mtp = m
         if self.x_off and self.glance is not None:
             self._xglance_alloc()
+        self.pf_ws_mb = int(PF_WS_MB if pf_workspace_mb is None else pf_workspace_mb)
+        if self.pf_ws_mb < 16:
+            raise ValueError(f"pf_workspace_mb: at least 16, got {self.pf_ws_mb}")
         self._alloc()
         self.graphs = {}
 
@@ -705,7 +749,9 @@ class PackedMercuriusEngine:
         gd = [d for d in self.layers if d["kind"] == "gdn2"]
         ns = M * gd[0]["Hh"] * gd[0]["Dk"] * gd[0]["Dv"]
         assert all(d["Hh"] * d["Dk"] * d["Dv"] * M == ns for d in gd)
-        self.slot_arena = z(len(gd) * ns)
+        # grown, if needed, to hold the prefill's buffers + the GEMM workspace + the prefill workspace (_pf_alloc), so all
+        # of the prefill's working memory is reserved here, up front
+        self.slot_arena = z(max(len(gd) * ns, self._pf_arena_floats(PF_CHUNK)))
         for i, d in enumerate(gd):
             d["S_slots"] = self.slot_arena[i * ns:(i + 1) * ns].view(M, d["Hh"], d["Dk"], d["Dv"])
         self.b_h = z(M, self.H, dt=BF16)
@@ -982,22 +1028,8 @@ class PackedMercuriusEngine:
         return int(m["logits"][0].argmax())
 
     # ------------------------------------------------------------------------------------------------ prefill
-    def _pf_alloc(self, C):
-        if getattr(self, "pf", None) is not None and self.pf["C"] >= C:
-            return
-        self.pf = None
-        arena, off = self.slot_arena, [0]
-
-        def z(*s, dt=BF16):
-            """a zeroed buffer carved from the GDN-2 verification slots (idle during a prefill), else a new one"""
-            n = math.prod(s)
-            nf = -(-n * torch.empty(0, dtype=dt).element_size() // 4)
-            nf = -(-nf // 64) * 64                                            # 256-byte aligned
-            if off[0] + nf > arena.numel():
-                return torch.zeros(*s, dtype=dt, device=DEV)
-            v = arena[off[0]:off[0] + nf].view(dt)[:n].view(*s)
-            off[0] += nf
-            return v.zero_()
+    def _pf_shapes(self, C):
+        """the prefill buffers for chunks of C rows: [(key, shape, dtype)] in carving order"""
         mla = [d for d in self.layers if d["kind"] == "mla"]
         gdn = [d for d in self.layers if d["kind"] == "gdn2"]
         rmax = max(d["r"] for d in mla)
@@ -1005,11 +1037,69 @@ class PackedMercuriusEngine:
         no = max([d["Hh"] * d["Dv"] for d in gdn] + [d["Hh"] * d["D"] for d in mla])
         F2 = max(d["gu"].N for d in self.layers) // 2
         gw = max(ext().gdn2_prefill_work(C, d["Hh"]) for d in gdn)  # chunked GDN-2 scan scratch (fp32)
-        self.pf = {"C": C, "arena": True, "gw": z(gw, dt=torch.float32), "toks": z(C, dt=torch.long), "pos": z(C, dt=torch.long), "h": z(C, self.H), "x": z(C, self.H),
-                   "hn": z(C, self.H), "y1": z(C * n1), "g": z(C * max(d["gates"].N for d in gdn)),
-                   "z": z(C * max(d["z"].N for d in gdn)), "o": z(C * no), "gu": z(C * 2 * F2), "act": z(C * F2),
-                   "qr": z(C, 16, 64, dt=torch.float32), "ql": z(C * 16 * rmax, dt=torch.float32),
-                   "olat": z(C * 16 * rmax, dt=torch.float32)}
+        f32, L = torch.float32, torch.long
+        return [("gw", (gw,), f32), ("toks", (C,), L), ("pos", (C,), L), ("h", (C, self.H), BF16), ("x", (C, self.H), BF16),
+                ("hn", (C, self.H), BF16), ("y1", (C * n1,), BF16), ("g", (C * max(d["gates"].N for d in gdn),), BF16),
+                ("z", (C * max(d["z"].N for d in gdn),), BF16), ("o", (C * no,), BF16), ("gu", (C * 2 * F2,), BF16),
+                ("act", (C * F2,), BF16), ("qr", (C, 16, 64), f32), ("ql", (C * 16 * rmax,), f32),
+                ("olat", (C * 16 * rmax,), f32)]
+
+    @staticmethod
+    def _floats(n, dt):
+        """fp32 slots of n elements of dt, rounded up to 256 bytes"""
+        nf = -(-n * torch.empty(0, dtype=dt).element_size() // 4)
+        return -(-nf // 64) * 64
+
+    def _gemm_ws_elems(self):
+        """bf16 elements of the prefill GEMMs' dequantized weight workspace (packed_kernels._WS): the largest projection
+        that does not take the direct Q4_0 path (mmb)"""
+        from . import packed_kernels as pk
+        lins = [v for d in self.layers for v in d.values() if isinstance(v, PackedLin)]
+        if self.mtp is not None:
+            lins += [v for v in self.mtp.values() if isinstance(v, PackedLin)]
+        lins.append(self.head)
+        bf = [x for x in lins if pk.PREFILL["mode"] == "bf16" or x.fmt != "q4_0" or x.K % 64]
+        return max((x.N * x.K for x in bf), default=0)
+
+    def _pf_arena_floats(self, C):
+        """fp32 slots a prefill of chunks of C rows takes from the slot arena: its buffers, the GEMM workspace and the
+        prefill workspace (pf_workspace_mb)"""
+        return (sum(self._floats(math.prod(sh), dt) for _, sh, dt in self._pf_shapes(C)) +
+                self._floats(self._gemm_ws_elems(), BF16) + (self.pf_ws_mb << 20) // 4)
+
+    def _pf_ws(self):
+        """the prefill workspace (_Ws): carved by _pf_alloc; engines without prefill buffers (tests calling a read
+        directly) get their own of the same size"""
+        pf = getattr(self, "pf", None)
+        if pf is not None and "ws" in pf:
+            return pf["ws"]
+        if getattr(self, "_ws_own", None) is None:
+            self._ws_own = _Ws(torch.empty(getattr(self, "pf_ws_mb", PF_WS_MB) << 20, device=DEV, dtype=torch.uint8))
+        return self._ws_own
+
+    def _pf_alloc(self, C):
+        if getattr(self, "pf", None) is not None and self.pf["C"] >= C:
+            return
+        from . import packed_kernels as pk
+        self.pf = None
+        arena, off = self.slot_arena, [0]
+
+        def z(n, dt, zero=True):
+            """a buffer carved from the GDN-2 verification slots (idle during a prefill), else a new one"""
+            nf = self._floats(n, dt)
+            if off[0] + nf > arena.numel():
+                return torch.zeros(n, dtype=dt, device=DEV) if zero else torch.empty(n, dtype=dt, device=DEV)
+            v = arena[off[0]:off[0] + nf].view(dt)[:n]
+            off[0] += nf
+            return v.zero_() if zero else v
+        self.pf = {"C": C, "arena": True}
+        for key, sh, dt in self._pf_shapes(C):
+            self.pf[key] = z(math.prod(sh), dt).view(*sh)
+        nw = self._gemm_ws_elems()                           # the GEMM workspace, also scratch of the prefill only
+        if nw:
+            pk._WS = z(nw, BF16, zero=False)
+            self._ws_arena = True
+        self.pf["ws"] = _Ws(z(self.pf_ws_mb << 20, torch.uint8, zero=False))
 
     def _pf_rows(self, M):
         """prefill M prompt tokens (self.pf toks / pos) through every layer: GEMMs over the rows (bf16 weights, fp32
@@ -1244,9 +1334,11 @@ class PackedMercuriusEngine:
             Mc = d["f_Mc"][:nb].to(DEV).float()
             Mcat = torch.cat([d["f_Mr"][:nb].to(DEV).float(), Mc], -1)                # (nb, 64 + r)
         gains = self._pf_fovea_gains(d, nc) if PF_FUSED and nc else None
+        ws = self._pf_ws()
+        w0 = ws.mark()
         budget = PF_BUDGET
-        if PF_AUTO and nc:   # a quarter of the device's free memory for this call's buffers
-            budget = max(PF_BUDGET, self._pf_free() // 4)
+        if PF_AUTO and nc:   # the prefill workspace (fixed size): the coded logits and ranking keys are carved from it
+            budget = max(PF_BUDGET, ws.nbytes)
         # coarse levels expanded once per chunk when they fit a quarter of the budget (else per tile and use)
         lev_b = nc * (64 + r) * 4
         auto = budget > PF_BUDGET
@@ -1262,6 +1354,7 @@ class PackedMercuriusEngine:
         hot = k["hot_frac"]
         for m0 in range(0, M, R):
             Rb = min(R, M - m0)
+            ws.reset(w0)
             Qb = Q[m0:m0 + Rb].reshape(Rb * Hh, -1)
             rows = torch.arange(c0 + m0, c0 + m0 + Rb, device=DEV)                     # positions
             Le = (Qb @ Ke.t()).view(Rb, Hh, -1) * ire
@@ -1274,7 +1367,7 @@ class PackedMercuriusEngine:
             Qc = Qr * shc
             Ls, stats = [], []                                                        # coarse logits per tile (Rb, Hh, n)
             for i, (t0, t1) in enumerate(tiles):
-                Lt = Qc @ lev_c(i).t()                                                # (Rb Hh, n)
+                Lt = torch.mm(Qc, lev_c(i).t(), out=ws.take(Rb * Hh, t1 - t0))       # (Rb Hh, n)
                 if PF_FUSED:                                                          # + q.M_b, x scale / rms; tile max, sum exp
                     mt, st = torch.empty(Rb * Hh, device=DEV), torch.empty(Rb * Hh, device=DEV)
                     ext().pf_epi(Lt, QM, t0 // blk, irc, t0, Hh, mt, st)
@@ -1299,7 +1392,7 @@ class PackedMercuriusEngine:
             hots = None
             if kmax > 0:
                 if PF_FUSED:
-                    lp = torch.empty(Rb, nc, device=DEV)                              # (Rb, nc)
+                    lp = ws.take(Rb, nc)                                              # (Rb, nc)
                     lsec = lse.contiguous()
                     for (t0, t1), Lt in zip(tiles, Ls):
                         ext().pf_lp(Lt.view(Rb * Hh, -1), lsec, Hh, lp, t0)
@@ -1375,6 +1468,7 @@ class PackedMercuriusEngine:
             o += (orot.view(Rb * Hh, nh, 128) @ self.f_R).view(Rb * Hh, r)
             olat[m0:m0 + Rb] = o.view(Rb, Hh, r)
             del Ls, orot, Pb, hots
+        ws.reset(w0)
 
     # ------------------------------------------------------------------------------------------------ dense4 prefill
     # fovea_prefill "dense4" (the llama-mercurius prototype prefill, GGML_OP_MERC_TQ_PREFILL): chunks, retirement and exact
@@ -1386,21 +1480,12 @@ class PackedMercuriusEngine:
     # memory-efficient flash kernel (queries of the group's heads as rows, its log-sum-exp kept), and the slices and the
     # exact part merged by log-sum-exp in fp32. Glance memory mode: each slice's page records (plane 1 + gains) and
     # refinement rows (plane 2) are copied from pinned host (one contiguous copy each).
-    def _pf_free(self):
-        """free device memory as the engine's first coded prefill chunk found it, kept for the engine's lifetime: the
-        prefill's row blocks / key slices are sized from it, their size changes the fp32 summation order, and a later
-        read of mem_get_info sees the caching allocator's reserved blocks (first prefill != later ones)."""
-        if getattr(self, "_free0", None) is None:
-            self._free0 = torch.cuda.mem_get_info()[0]
-        return self._free0
-
     def _d4_slice_len(self, d, nc):
         if D4_SLICE:
             return max(PF_CHUNK, D4_SLICE // PF_CHUNK * PF_CHUNK)
         r, G = d["r"], d["G"] if D4_ATTN == "eff" else 1          # "mla": one shared key matrix
         per = (64 + r) * (2 + 2 + 2 * G + (4 if self.glance is None else 0)) + 2 * r + 1024   # bytes per coded token
-        free = self._pf_free()
-        S = int(free // 3 // per) // PF_CHUNK * PF_CHUNK
+        S = int(self._pf_ws().nbytes) // per // PF_CHUNK * PF_CHUNK          # the prefill workspace (fixed size)
         return max(PF_CHUNK, min(S, 65536, -(-nc // PF_CHUNK) * PF_CHUNK))
 
     def _d4_levels(self, d, s0, s1, gains):
@@ -1479,13 +1564,16 @@ class PackedMercuriusEngine:
             Rh, R64h = self.f_R.half(), self.f_R64.half()
             gains = self._pf_fovea_gains(d, nc) if self.glance is None else None
             S = self._d4_slice_len(d, nc)
+            w0 = self._pf_ws().mark()
             for s0 in range(0, nc, S):
                 s1 = min(nc, s0 + S)
+                self._pf_ws().reset(w0)
                 K, V, irs = self._d4_slice_kv(d, s0, s1, gains, Rh, R64h, skr, skc, sv, nc)
                 o, l = mla_attn(qp, K[0, :, 64:], K[0, :, :64], irs, scale, Hh, G, causal=False, v=V)
                 del K, V
                 self._d4_merge(acc, L, o, l)
                 del o, l
+            self._pf_ws().reset(w0)
         olat.copy_(acc.view(M, Hh, r))
 
     def _d4_slice_kv(self, d, s0, s1, gains, Rh, R64h, skr, skc, sv, nc):
@@ -1495,8 +1583,9 @@ class PackedMercuriusEngine:
         Yr, Yc, tok = self._d4_levels(d, s0, s1, gains)
         Yr = Yr @ R64h                                                           # back from the rotated domain
         Yc = (Yc.view(n, r // 128, 128) @ Rh).view(n, r)
-        K = torch.empty(1, n, 64 + r, device=DEV, dtype=dt)
-        V = torch.empty(n, r, device=DEV, dtype=dt)
+        ws = self._pf_ws()                                                        # carved: the caller resets it
+        K = ws.take(1, n, 64 + r, dtype=dt)
+        V = ws.take(n, r, dtype=dt)
         ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], self._d4_ones(nc), skr, skc, sv, 1.0, K, V)
         return K, V, d["f_ir"][tok.long()].float().contiguous()
 
@@ -1514,9 +1603,10 @@ class PackedMercuriusEngine:
         Rh, R64h = self.f_R.half(), self.f_R64.half()
         gains = self._pf_fovea_gains(d, nc) if self.glance is None else None
         S = self._d4_slice_len(d, nc)                                  # before any slice is allocated (as the path above)
-        free = torch.cuda.mem_get_info()[0]
-        per = S * ((64 + r) * 2 + r * 2 + G * 4) + M * Hh * (r + 1) * 4      # K, V, 1 / rms, partial output of a slice
-        depth = max(1, min(D4_STREAMS, int(free * 0.5 // per)))
+        per = S * ((64 + r) * 2 + r * 2)                               # K, V of a slice, carved from the workspace
+        ws = self._pf_ws()
+        w0 = ws.mark()
+        depth = max(1, min(D4_STREAMS, (ws.nbytes - w0) // per))       # slices in flight: as many as the workspace holds
         Ce, Re = d["f_ring_c"][e_idx].to(dt), d["f_ring_r"][e_idx].to(dt)
         ire = d["f_ir"][nc:c0 + M].float().contiguous()
         jobs = [("x", None)] + [("s", (s0, min(nc, s0 + S))) for s0 in range(0, nc, S)]
@@ -1526,7 +1616,8 @@ class PackedMercuriusEngine:
             st = _D4_SIDE[i % depth]
             if job[0] == "x":
                 ins = (Ce, Re, ire)
-            else:
+            else:                       # slot i % depth of the workspace: its previous slice has retired
+                ws.reset(w0 + (i % depth) * per)
                 K, V, irs = self._d4_slice_kv(d, job[1][0], job[1][1], gains, Rh, R64h, skr, skc, sv, nc)
                 ins = (K, V, irs)
             ready = torch.cuda.Event()
@@ -1560,6 +1651,7 @@ class PackedMercuriusEngine:
             launch(i, job)
         while fly:
             retire()
+        ws.reset(w0)
         olat.copy_(acc.view(M, Hh, r))
 
     def _pf_dense4_attn(self, d, qr, ql, M, c0, olat):
@@ -1597,20 +1689,24 @@ class PackedMercuriusEngine:
             Rh, R64h = self.f_R.half(), self.f_R64.half()
             gains = self._pf_fovea_gains(d, nc) if self.glance is None else None
             S = self._d4_slice_len(d, nc)
+            ws = self._pf_ws()
+            w0 = ws.mark()
             for s0 in range(0, nc, S):
                 s1 = min(nc, s0 + S)
                 n = s1 - s0
+                ws.reset(w0)
                 Yr, Yc, tok = self._d4_levels(d, s0, s1, gains)
                 Yr = Yr @ R64h                                                           # back from the rotated domain
                 Yc = (Yc.view(n, r // 128, 128) @ Rh).view(n, r)
-                K = torch.empty(G, n, E, device=DEV, dtype=dt)
-                V = torch.empty(n, r, device=DEV, dtype=dt)
+                K = ws.take(G, n, E, dtype=dt)
+                V = ws.take(n, r, dtype=dt)
                 ext().d4_kv(Yr, Yc, tok, d["f_Mr"], d["f_Mc"], d["f_ir"], skr, skc, sv, scale, K, V)
                 del Yr, Yc
                 o, l, _, _ = eff(q, K[:, None], V[None, None].expand(G, 1, n, r), None, True, scale=1.0)
                 del K, V
                 self._d4_merge(acc, L, o, l[..., :hg * M])
                 del o, l
+            ws.reset(w0)
         olat.copy_(acc.view(G, hg, M, r).permute(2, 0, 1, 3).reshape(M, Hh, r))
 
     @torch.no_grad()
@@ -1662,7 +1758,7 @@ class PackedMercuriusEngine:
     def free_prefill(self):
         """drop the prefill buffers (and the GEMM workspace)."""
         from . import packed_kernels
-        self.pf, packed_kernels._WS = None, None
+        self.pf, packed_kernels._WS, self._ws_arena = None, None, False
         torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------------------------------------ API
@@ -1740,9 +1836,12 @@ class PackedMercuriusEngine:
 
     def _drop_arena_prefill(self):
         """a speculative block writes the GDN-2 slots, which hold the prefill buffers between prefill() and
-        free_prefill(): those buffers are dropped (pure scratch; the next prefill allocates them again)."""
+        free_prefill(): those buffers are dropped (pure scratch; the next prefill carves them again)."""
         if getattr(self, "pf", None) is not None and self.pf.get("arena"):
             self.pf = None
+        if getattr(self, "_ws_arena", False):
+            from . import packed_kernels as pk
+            pk._WS, self._ws_arena = None, False
 
     # ------------------------------------------------------------------------------------------------ exact_offload
     # kv "exact" with the exact cache in pinned host memory (exact_offload=True), optionally read through Glance page
@@ -2443,8 +2542,10 @@ class PackedMercuriusEngine:
         from . import glance_mla as gm
         g, NP = self.glance, self.g_NP
         npg = max(0, (c0 + M - 128) // 128) if row else max(0, (c0 - 128) // 128)
-        R = max(1, min(M, GLANCE_PF_SEL_BUDGET // (16 * NP * 4)))
-        z = lambda *s_, dt=torch.float32: torch.zeros(*s_, dtype=dt, device=DEV)
+        ws = self._pf_ws()
+        w0 = ws.mark()
+        R = self._glance_pf_sel_rows(M, w0)                                 # row blocks: the prefill workspace
+        z = lambda *s_, dt=torch.float32: ws.take(*s_, dtype=dt).zero_()
         est, psc, bl = z(R * 16 * NP), z(R * NP), z(R * 16)
         plist, npsel, nslot, cnt = z(R * NP, dt=torch.int32), z(R, dt=torch.int32), z(R, dt=torch.int32), z(R, dt=torch.int32)
         psel = torch.zeros(M, npg, dtype=torch.bool, device=DEV)
@@ -2453,6 +2554,7 @@ class PackedMercuriusEngine:
         if int(g.get("share_rows", 0)) > 1 and npg >= 2:
             if row:
                 raise ValueError("glance share_rows is a chunk-start-rule option (HGRT_GLANCE_PF_RULE chunk)")
+            ws.reset(w0)
             return self._glance_pf_select_shared(d, qr, ql, M, npg, blse, int(g["share_rows"]))
         for a in range(0, M, R):
             b = min(M, a + R)
@@ -2467,7 +2569,15 @@ class PackedMercuriusEngine:
             pl = plist[:(b - a) * NP].view(b - a, NP)[:, :npg].long()
             ok = torch.arange(npg, device=DEV)[None] < npsel[:b - a, None]
             psel[a:b].scatter_(1, torch.where(ok, pl, 0), ok)
+        ws.reset(w0)
         return psel
+
+    def _glance_pf_sel_rows(self, M, used=0):
+        """rows per selection block: the page-score scratch of a row (16 x NP fp32 estimates, NP scores, NP list entries)
+        within the prefill workspace (fixed size, minus `used` bytes), at most the chunk's M rows"""
+        NP = self.g_NP
+        per = (16 * NP + 2 * NP) * 4 + 256
+        return max(1, min(M, (self._pf_ws().nbytes - used) // per))
 
     def _glance_pf_select_shared(self, d, qr, ql, M, npg, blse, Rs):
         """OPTION share_rows (read-changing, default off): one page set per block of Rs consecutive chunk rows, as
@@ -2478,7 +2588,7 @@ class PackedMercuriusEngine:
         row's. -> psel (M, npg) bool."""
         NP = self.g_NP
         est = torch.empty(M, 16, NP, device=DEV)
-        Rr = max(1, min(M, GLANCE_PF_SEL_BUDGET // (16 * NP * 4)))
+        Rr = self._glance_pf_sel_rows(M)
         for a in range(0, M, Rr):
             b = min(M, a + Rr)
             self._glance_pf_est(d, qr[a:b], ql[a:b], npg, est[a:b])
