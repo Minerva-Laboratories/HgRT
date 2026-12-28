@@ -1102,11 +1102,15 @@ class PackedMercuriusEngine:
         bf = [x for x in lins if pk.PREFILL["mode"] == "bf16" or x.fmt != "q4_0" or x.K % 64]
         return max((x.N * x.K for x in bf), default=0)
 
+    PF_OVERLAY = ("gu", "act")      # MLP buffers: live only inside the MLP, where the prefill workspace is unused
+
     def _pf_arena_floats(self, C):
         """fp32 slots a prefill of chunks of C rows takes from the slot arena: its buffers, the GEMM workspace and the
-        prefill workspace (pf_workspace_mb)"""
-        return (sum(self._floats(math.prod(sh), dt) for _, sh, dt in self._pf_shapes(C)) +
-                self._floats(self._gemm_ws_elems(), BF16) + (self.pf_ws_mb << 20) // 4)
+        prefill workspace (pf_workspace_mb), which shares its bytes with the MLP buffers (PF_OVERLAY)"""
+        sh = self._pf_shapes(C)
+        ov = sum(self._floats(math.prod(s_), dt) for k, s_, dt in sh if k in self.PF_OVERLAY)
+        return (sum(self._floats(math.prod(s_), dt) for k, s_, dt in sh if k not in self.PF_OVERLAY) +
+                self._floats(self._gemm_ws_elems(), BF16) + max((self.pf_ws_mb << 20) // 4, ov))
 
     def _pf_ws(self):
         """the prefill workspace (_Ws): carved by _pf_alloc; engines without prefill buffers (tests calling a read
@@ -1137,13 +1141,26 @@ class PackedMercuriusEngine:
             off[0] += nf
             return v.zero_() if zero else v
         self.pf = {"C": C, "arena": True}
-        for key, sh, dt in self._pf_shapes(C):
-            self.pf[key] = z(math.prod(sh), dt).view(*sh)
+        shapes = self._pf_shapes(C)
+        for key, sh, dt in shapes:
+            if key not in self.PF_OVERLAY:
+                self.pf[key] = z(math.prod(sh), dt).view(*sh)
         nw = self._gemm_ws_elems()                           # the GEMM workspace, also scratch of the prefill only
         if nw:
             pk._WS = z(nw, BF16, zero=False)
             self._ws_arena = True
-        self.pf["ws"] = _Ws(z(self.pf_ws_mb << 20, torch.uint8, zero=False))
+        # the prefill workspace and the MLP buffers (gu, act) in one region: the workspace is used inside the attention
+        # reads only, the MLP buffers inside the MLP only (each written before it is read)
+        wsb = self.pf_ws_mb << 20
+        ovb = sum(4 * self._floats(math.prod(sh), dt) for k, sh, dt in shapes if k in self.PF_OVERLAY)
+        reg = z(max(wsb, ovb), torch.uint8, zero=False)
+        self.pf["ws"] = _Ws(reg[:wsb])
+        o = 0
+        for key, sh, dt in shapes:
+            if key in self.PF_OVERLAY:
+                n = math.prod(sh)
+                self.pf[key] = reg[o:o + n * torch.empty(0, dtype=dt).element_size()].view(dt).view(*sh)
+                o += 4 * self._floats(n, dt)
 
     def _pf_rows(self, M):
         """prefill M prompt tokens (self.pf toks / pos) through every layer: GEMMs over the rows (bf16 weights, fp32
