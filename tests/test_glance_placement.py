@@ -1,0 +1,73 @@
+"""SparsePage placement options (page budget, summaries / refinement planes on the host, the memory-mode prefill's page
+union): they move bytes, so every setting must give the same tokens and logits. CPU: the page-budget arithmetic and the
+option checks. GPU: needs HGRT_MERCURIUS05."""
+import gc
+import os
+
+import pytest
+import torch
+
+from hgrt import glance_mla as gm
+
+ckpt = pytest.mark.skipif(not (torch.cuda.is_available() and os.environ.get("HGRT_MERCURIUS05")),
+                          reason="needs CUDA and HGRT_MERCURIUS05")
+
+
+@pytest.mark.parametrize("T", [8192, 65536, 139264, 1048576])
+def test_cache_budget_is_respected(T):
+    NP = T // 128
+    for cache in (1, 1.5, 2, 4, 100):
+        mk, C, g = gm.cache_slots(0.2, NP, cache, 0, 8)
+        assert C == min(NP, max(int(cache * mk), mk + 4)), (NP, cache)
+        assert 1 <= g <= 8 and (C == NP or g * mk <= C)          # a row group's kept sets always fit
+    mk, C, g = gm.cache_slots(0.2, NP, 4, 300, 8)
+    assert C == min(NP, max(300, mk + 4))                        # cache_pages overrides cache
+    mk, C, g = gm.cache_slots(0.2, NP, 4, 1, 8)
+    assert C == min(NP, mk + 4) and (g == 1 or C == NP)          # never below one row's kept set
+
+
+def test_maxm_does_not_override_the_budget():
+    mk, C, g = gm.cache_slots(0.2, 1088, 1, 0, 8)                # before: C = max(mk, 8 mk) capped at NP = every page
+    assert (mk, C, g) == (219, 223, 1)
+
+
+def test_placement_option_checks():
+    g = gm.glance_config()
+    assert (g["cache_pages"], g["summaries"], g["refine"], g["qstats"], g["pf_store"]) == \
+        (0, "vram", "vram", "host", "union")
+    for bad in ({"cache_pages": -1}, {"summaries": "nvme"}, {"refine": "x"}, {"qstats": "x"}, {"pf_store": "x"},
+                {"summaries": "host"}):                          # host summaries need summary_bits = 4
+        with pytest.raises(ValueError):
+            gm.glance_config(bad)
+    assert gm.glance_config({"summaries": "host", "summary_bits": 4})["summaries"] == "host"
+
+
+ARMS = {
+    "reference": {"mode": "compute", "qstats": "vram"},
+    "compute_host": {"mode": "compute", "refine": "host", "summaries": "host"},
+    "memory_all": {"mode": "memory", "cache": 100, "pf_store": "all"},
+    "memory_min": {"mode": "memory", "cache": 1, "summaries": "host"},
+    "memory_2x": {"mode": "memory", "cache": 2},
+}
+
+
+@ckpt
+def test_placement_is_lossless():
+    from hgrt.mercurius_packed import PackedMercuriusEngine
+    g = torch.Generator().manual_seed(1)
+    prompt = torch.randint(1000, 50000, (5000,), generator=g).tolist()
+    ref = None
+    for name, opts in ARMS.items():
+        e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=8192, glance={"summary_bits": 4, **opts})
+        e.capture(ks=(0, 3))
+        plain, _ = e.generate(prompt, 300, k=0)
+        lg = e.logits[0].clone().cpu()
+        spec, _ = e.generate(prompt, 300, k=3)
+        if opts["mode"] == "memory":
+            assert sum(int(d["g_pcie"][3]) for d in e.layers if d["kind"] == "mla") == 0, name
+        if ref is None:
+            ref = (plain, lg)
+        assert plain == ref[0] and spec == ref[0], name
+        assert torch.equal(lg, ref[1]), (name, float((lg - ref[1]).abs().max()))
+        del e
+        gc.collect(); torch.cuda.empty_cache()
