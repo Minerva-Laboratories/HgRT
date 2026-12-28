@@ -2896,11 +2896,13 @@ class PackedMercuriusEngine:
             self._tk_luts_key = key
         return self._tk_luts
 
-    def _glance_pf_attn_blk(self, d, qr, ql, qrr, qlr, M, c0, olat):
+    def _glance_pf_attn_blk(self, d, qr, ql, M, c0, olat):
         """GLANCE_PF_READ "block": the chunk's rows through Mercurius-Pipeline's training read (glance_tk.kernels.mla_fwd,
         block page path) with the chunk-start rule (HGRT_GLANCE_PF_RULE row: each row's own, ex["cs"] = -1): Glance
         pages selected by glance_select (batched base lse), the codes in the kernels' layout (_glance_tk_store), the
-        exact region [npg * 128, row] rotated from the ring; output rotated back per 128-channel chunk."""
+        exact region [npg * 128, row] rotated from the ring; output rotated back per 128-channel chunk. The rotated
+        queries, their fp16 parts and lo parts are carved from the prefill workspace after the selection (which is done
+        with it by then): the same values as torch temporaries, without their allocations at the prefill's peak."""
         from .glance_tk import kernels as GK
         _glance_tk_cfg()
         r = d["r"]
@@ -2915,6 +2917,12 @@ class PackedMercuriusEngine:
         del blse
         T = -(-(c0 + M) // 128) * 128
         kv = self._glance_tk_store(d, T, psel)
+        ws = self._pf_ws()
+        w0 = ws.mark()
+        # queries rotated as the decode path does (q_rope @ R64^T, q_lat per 128 @ R^T), into the workspace
+        qrr = torch.matmul(qr, self.f_R64.t(), out=ws.take(*qr.shape, dtype=qr.dtype))
+        qlr = torch.matmul(ql.view(M, 16, r // 128, 128), self.f_R.t(),
+                           out=ws.take(M, 16, r // 128, 128, dtype=ql.dtype)).view(M, 16, r)
         RW = d["f_ring_c"].shape[0]
         i_ = torch.arange(lo, c0 + M, device=DEV) % RW
         rot = lambda x, R_, w: (x.float().view(x.shape[0], -1, w) @ R_.t()).reshape(x.shape[0], -1)
@@ -2924,10 +2932,16 @@ class PackedMercuriusEngine:
                   xx_l=xl.half().contiguous(), xx_r=xr.half().contiguous(),
                   x0=lo, qpos0=c0, sinks=0, rule="runtime", cs=-1 if row else c0)
         q_lo = None
+        qlh = ws.take(*qlr.shape, dtype=torch.float16).copy_(qlr)     # = qlr.half(), qrr.half()
+        qrh = ws.take(*qrr.shape, dtype=torch.float16).copy_(qrr)
         if GK.sel_x3():                 # HGRT_GLANCE_SEL_PREC x3 (default): lo parts of the exact rows and the queries
             ex.update(xs_l_lo=ex["xs_l"], xs_r_lo=ex["xs_r"], xx_l_lo=GK.split_lo(xl, ex["xx_l"]),
                       xx_r_lo=GK.split_lo(xr, ex["xx_r"]))
-            q_lo = (GK.split_lo(qlr, qlr.half()), GK.split_lo(qrr, qrr.half()))
+            # GK.split_lo(x, x.half()) = ((x - float(hi)) * LO_SC).half(), computed in place on the fp32 queries (not
+            # used after this): the same fp32 operations, so the same lo parts
+            assert qlr.dtype == torch.float32 and qrr.dtype == torch.float32
+            q_lo = tuple(ws.take(*x.shape, dtype=torch.float16).copy_(x.sub_(h).mul_(GK.LO_SC))
+                         for x, h in ((qlr, qlh), (qrr, qrh)))
         del xl, xr
         ir = d["f_ir"]                  # (Tmax, G) fp16 / fp32 in place: the kernels widen it to fp32 exactly (before
                                         # 2026-12-25 a zero-padded fp32 copy of [0, T) per chunk; tokens >= c0 + M are
@@ -2941,12 +2955,13 @@ class PackedMercuriusEngine:
             for md in range(4):
                 PB.CFG[md] = (rb, PB.BN, PB.WARPS, PB.STAGES)
         try:
-            o, _, _ = GK.mla_fwd(qlr.half(), qrr.half(), kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
+            o, _, _ = GK.mla_fwd(qlh, qrh, kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
                                  tmap=d["g_tmap"][:npg * 128].contiguous(), q_lo=q_lo)
         finally:
             if rb:
                 PB.CFG.clear()
                 PB.CFG.update(cfg0)
+            ws.reset(w0)
         olat.copy_((o.view(M, 16, r // 128, 128) @ self.f_R).view(M, 16, r))
 
     def _glance_pf_attn(self, d, qr, ql, M, c0, olat):
@@ -2956,15 +2971,15 @@ class PackedMercuriusEngine:
         from . import glance_mla as gm
         gx, mem, g = gm.gext(), self.glance["mode"] == "memory", self.glance
         r = d["r"]
-        qrr = (qr @ self.f_R64.t()).contiguous()
-        qlr = (ql.view(M, 16, r // 128, 128) @ self.f_R.t()).reshape(M, 16, r).contiguous()
         pos = self.pf["pos"]
         lse_all = None
         if self._g_split() and c0 < GLANCE_EXACT_UNTIL:            # rows below the split: [0, row] exactly (cs = 0)
             c0 = 0
         npg = max(0, (c0 - 128) // 128)                           # glance_ops npg_cs: every row of the chunk
-        if GLANCE_PF_READ == "block" and npg >= 2:
-            return self._glance_pf_attn_blk(d, qr, ql, qrr, qlr, M, c0, olat)
+        if GLANCE_PF_READ == "block" and npg >= 2:                # (rotates the queries itself, in the workspace)
+            return self._glance_pf_attn_blk(d, qr, ql, M, c0, olat)
+        qrr = (qr @ self.f_R64.t()).contiguous()
+        qlr = (ql.view(M, 16, r // 128, 128) @ self.f_R.t()).reshape(M, 16, r).contiguous()
         if GLANCE_PF_BLSE == "batched" and npg >= 1:
             lse_all = self._glance_pf_blse(d, qr, ql, M, c0)
         if mem:
