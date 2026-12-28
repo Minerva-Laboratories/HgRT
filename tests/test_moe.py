@@ -184,7 +184,9 @@ def test_stream_default_and_fallback(table, monkeypatch):
 @real
 @pytest.mark.parametrize("kernel,opts", [("ggml", {}), ("vnni", {}),
                                          ("ggml", dict(host_policy="lfuh", demand_first=True, cancel_prefetch=True)),
-                                         ("vnni", dict(host_policy="lfuh", demand_first=True, cancel_prefetch=True))])
+                                         ("vnni", dict(host_policy="lfuh", demand_first=True, cancel_prefetch=True)),
+                                         ("ggml", dict(host_policy="lfuh", demand_first=True, cancel_prefetch=True,
+                                                       revise_prefetch=True, min_precision=0.3, pack_threads=2))])
 def test_tiers_match_direct(table, kernel, opts):
     """Tiers (the engine's path) with a pool too small for the routes: evictions and reused buffers, against
     ggml on the file's own bytes (also with LFU-history, demand-first priority reads and cancelled prefetches)."""
@@ -207,8 +209,8 @@ def test_tiers_match_direct(table, kernel, opts):
         ids = rng.choice(40, 8, replace=False)[None]
         p = rng.random((1, 8)).astype(np.float32) / 4
         y = np.zeros_like(x)
-        t.prefetch(layer, rng.choice(40, 8, replace=False))
-        t.step(layer, x, ids[0], p[0], y)
+        t.prefetch(layer, rng.choice(40, 8, replace=False), 8, 1 + it % 2)
+        t.step(layer, x, ids[0], p[0], y, [(1 - layer, rng.choice(40, 8, replace=False), 6, 1)])
         assert rel(y, direct(layer, x, ids, p)) < 3e-3, it
         if it % 4 == 3:
             x = rng.standard_normal((5, 2048)).astype(np.float32)
@@ -248,6 +250,14 @@ def test_chunk_gpu_matches_direct(table, kernel):
         p = rng.random((nt, 8)).astype(np.float32) / 4
         assert rel(t.chunk_gpu(0, x, ids, p, group=5), direct(x, ids, p)) < 3e-2, it
     t.close()
+
+
+def test_prefetch_counts():
+    from hgrt.moe.engine import MoeConfig
+    assert MoeConfig(prefetch=4, prefetch_depth=1).prefetch_counts() == [4]
+    assert MoeConfig(prefetch=4, prefetch_depth=2).prefetch_counts() == [4, 4]
+    assert MoeConfig(prefetch=0).prefetch_counts() == []
+    assert MoeConfig(prefetch=4, prefetch_sched="8,4").prefetch_counts() == [8, 4]
 
 
 def test_lfuh_keeps_history():

@@ -16,10 +16,20 @@ from .reader import PrioPool
 _ROW0 = np.zeros(1, np.int32)
 
 
+def _rank_bucket(r):
+    return r if r < 4 else 4 if r < 6 else 6 if r < 8 else 8 if r < 12 else 12
+
+
+def _history_bucket(slots, e):
+    """the expert's decayed use count at this layer (the "lfuh" policy keeps it for evicted and absent experts too)"""
+    f = slots.freq.get(e, 0.0) / slots.w
+    return 0 if f < 0.05 else 1 if f < 0.2 else 2 if f < 0.6 else 3 if f < 1.5 else 4
+
+
 class Tiers:
     def __init__(self, table, reader, host_slots=56, host_policy="heat", prefetch=8, cpu_threads=6,
                  spin_us=200, pack_threads=8, cpu_kernel="ggml", host_decay=0.99, cancel_prefetch=False,
-                 demand_first=False):
+                 demand_first=False, revise_prefetch=False, min_precision=0.0):
         self.table, self.reader = table, reader
         self.work = ThreadPoolExecutor(cpu_threads)         # "ggml" kernel: one expert per task
         self.loader = PrioPool(pack_threads)                # read + repack off the decode thread; demand first
@@ -27,8 +37,16 @@ class Tiers:
         self.cancel_prefetch = cancel_prefetch              # unused prefetches still queued are cancelled (no read)
         self.demand_first = demand_first                    # prefetches queued after the layer's demand reads, at
                                                             # priority 1 (False: before them, same priority, as before)
+        self.revise_prefetch = revise_prefetch              # a later (nearer) prediction of a layer cancels its queued,
+                                                            # unstarted prefetches that it no longer names and moves the
+                                                            # ones it still names up to the nearer priority
         self.n_prefetch = prefetch
+        self.min_precision = min_precision                  # > 0: of the predicted experts, read those whose running hit
+                                                            # precision (by predictor rank, use history and distance) is
+                                                            # at least this; 0: the first `cap` predictions
+        self.precision = {}                                 # (dist, rank bucket, history bucket) -> [used, seen]
         L = table.n_layers
+        self.cands = [dict() for _ in range(L)]             # dist -> {expert: bucket}, scored when the layer routes
         self.host = [Slots(host_slots, host_policy, decay=host_decay if host_policy == "lfuh" else 0.98)
                      for _ in range(L)]
         self.tick_host = host_policy == "lfuh"              # (the other policies' runtime behaviour is unchanged)
@@ -81,7 +99,9 @@ class Tiers:
             self.reader.release(rec)
 
     def _submit(self, layer, e, prio=0):
-        return self.loader.submit(self._load, layer, e, prio, prio=prio)
+        f = self.loader.submit(self._load, layer, e, prio, prio=prio)
+        f.prio = prio
+        return f
 
     def _take(self, layer, e):
         """the read of a missed expert: its prefetch if one is in flight (re-queued as a demand read while it has not
@@ -96,21 +116,63 @@ class Tiers:
         self.stats["late_prefetch"] += not f.done()
         return f
 
-    def prefetch(self, layer, ids):
+    def prefetch(self, layer, ids, cap=None, dist=1):
+        """read ahead the first `cap` (default n_prefetch) predicted experts of `layer`, `dist` layers ahead of the
+        layer being computed.  With demand_first the queue order is demand (0), then nearer layers, then farther."""
         f, v = self.flight[layer], self.vram[layer]
-        for e in ids[: self.n_prefetch]:
-            e = int(e)
-            if e not in f and e not in v and (layer, e) not in self.data:
-                f[e] = self._submit(layer, e, prio=int(self.demand_first))
+        ids = [int(e) for e in ids[: self.n_prefetch if cap is None else cap]]
+        prio = dist if self.demand_first else 0
+        order = {}
+        if self.min_precision > 0:
+            h, cand, keep = self.host[layer], {}, []
+            for rank, e in enumerate(ids):
+                if e in v or (layer, e) in self.data:
+                    continue
+                b = (dist, _rank_bucket(rank), _history_bucket(h, e))
+                cand[e] = b
+                used, seen = self.precision.get(b, (0, 0))
+                est = (used + 1) / (seen + 2)
+                if est >= self.min_precision:
+                    keep.append(e)
+                    order[e] = 0.9 * (1 - est)                  # likelier first within a distance
+            self.cands[layer][dist] = cand
+            ids = keep
+        if self.revise_prefetch:
+            want = set(ids)
+            for e in [e for e in f if e not in want]:
+                if f[e].cancel():
+                    del f[e]
+                    self.stats["cancelled_prefetch"] += 1
+        for e in ids:
+            g = f.get(e)
+            if g is not None:
+                if self.revise_prefetch and prio < g.prio and g.cancel():     # still queued: move it up
+                    f[e] = self._submit(layer, e, prio=prio)
+            elif e not in v and (layer, e) not in self.data:
+                f[e] = self._submit(layer, e, prio=prio + order.get(e, 0) if self.demand_first else 0)
                 self.stats["prefetched"] += 1
 
+    def _score(self, layer, routed):
+        """the layer has routed: update the running precision of the predictions made for it"""
+        c = self.cands[layer]
+        if not c:
+            return
+        for cand in c.values():
+            for e, b in cand.items():
+                t = self.precision.get(b)
+                if t is None:
+                    t = self.precision[b] = [0, 0]
+                t[0] += e in routed
+                t[1] += 1
+                if t[1] >= 4096:                            # keep following the text
+                    t[0] //= 2
+                    t[1] //= 2
+        self.cands[layer] = {}
+
     def _then(self, nxt):
-        """prefetches issued after this layer's demand reads are queued: nxt = [(layer, ids)]"""
+        """prefetches issued after this layer's demand reads are queued: nxt = [(layer, ids[, cap[, dist]])]"""
         for job in nxt or ():
-            if len(job) == 3:
-                self.prefetch_n(*job)
-            else:
-                self.prefetch(*job)
+            self.prefetch(*job)
 
     def _sweep(self, layer):
         """reads of this layer that no token asked for: reuse their buffers when they finish."""
@@ -279,6 +341,7 @@ class Tiers:
             nxt = None
         v = self.vram[layer]
         ids = [int(e) for e in ids]
+        self._score(layer, set(ids))
         on = [j for j, e in enumerate(ids) if e in v]
         off = [j for j, e in enumerate(ids) if e not in v]
         if on:
@@ -315,11 +378,7 @@ class Tiers:
 
     # ---- a few rows (speculative verification) ----------------------------------------------------------------
     def prefetch_n(self, layer, ids, cap):
-        n, self.n_prefetch = self.n_prefetch, cap
-        try:
-            self.prefetch(layer, ids)
-        finally:
-            self.n_prefetch = n
+        self.prefetch(layer, ids, cap)
 
     def _rows_one(self, layer, rec, x, rows, pw):
         out = np.zeros((len(rows), x.shape[1]), np.float32)
@@ -336,6 +395,7 @@ class Tiers:
             self._then(nxt)
             nxt = None
         used = sorted(set(int(e) for e in ids.reshape(-1)))
+        self._score(layer, set(used))
         tok = {e: np.nonzero(ids == e) for e in used}
         v = self.vram[layer]
         on = [e for e in used if e in v]

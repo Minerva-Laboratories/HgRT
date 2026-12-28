@@ -81,6 +81,13 @@ class MoeConfig:
                                      # queues in the loader and reader; a prefetch still queued when needed is promoted)
     cpu_kernel: str = "ggml"         # misses on the CPU: "ggml" vec_dot, or "vnni" (ours, repacked; see gate)
     prefetch_depth: int = 1          # layers ahead that are predicted from this layer's MoE input
+    prefetch_sched: str = ""         # experts read ahead per distance, e.g. "8,4" (next layer 8, the one after 4);
+                                     # "" = `prefetch` at each of `prefetch_depth` distances
+    prefetch_revise: bool = False    # a nearer prediction of a layer drops its queued reads that it no longer names
+    prefetch_min_precision: float = 0.0  # > 0: of each distance's predictions read only those whose running hit
+                                     # precision (predictor rank x the expert's use history) is at least this
+    io_inflight: int = 8             # expert records being read at once (the loader's threads); the drive is saturated
+                                     # by about one, and a demand read waits behind those already started
     cpu_threads: int = 4             # expert tasks ("ggml") or kernel threads ("vnni")
     direct: bool = True              # O_DIRECT reads (False: through the page cache)
     queue_depth: int = 16
@@ -119,6 +126,12 @@ class MoeConfig:
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
+
+    def prefetch_counts(self):
+        """experts read ahead at distance 1, 2, ... ([] = no prefetch)"""
+        if self.prefetch_sched:
+            return [int(n) for n in str(self.prefetch_sched).split(",")]
+        return [self.prefetch] * self.prefetch_depth if self.prefetch else []
 
     def kv_read(self):
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
@@ -241,6 +254,8 @@ class MoeRunner(Runner):
                            self.mc.host_policy, self.mc.prefetch, self.mc.cpu_threads,
                            host_decay=self.mc.host_decay, cancel_prefetch=self.mc.cancel_prefetch,
                            demand_first=self.mc.demand_first,
+                           pack_threads=self.mc.io_inflight, revise_prefetch=self.mc.prefetch_revise,
+                           min_precision=self.mc.prefetch_min_precision,
                            cpu_kernel=self.mc.cpu_kernel)
         self.tiers.gpu_rows = self.mc.gpu_rows
         self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
@@ -554,10 +569,12 @@ class MoeRunner(Runner):
         H = self.H
         pin = lambda *s, dtype=torch.float32: torch.zeros(*s, dtype=dtype, pin_memory=True)
         hb = self.stream_dtype
+        sched = self.mc.prefetch_counts()
+        self.npred = max([self.topk] + sched)        # experts predicted per later layer
         b = dict(emb=pin(1, H), pos=torch.zeros(1, 1, dtype=torch.long, device=DEV),
                  h=torch.zeros(1, 1, H, dtype=hb, device=DEV), r=torch.zeros(1, 1, H, dtype=hb, device=DEV),
                  sh=torch.zeros(1, H, device=DEV), ye=torch.zeros(1, H, device=DEV), hx=pin(1, H),
-                 hids=pin(self.topk, dtype=torch.long), hp=pin(self.topk), hnext=pin(max(self.mc.prefetch_depth, 1), self.topk, dtype=torch.long),
+                 hids=pin(self.topk, dtype=torch.long), hp=pin(self.topk), hnext=pin(max(len(sched), 1), self.npred, dtype=torch.long),
                  yh=pin(1, H), hf=pin(1, H), q={}, k={}, v={}, gate={}, o={})
         for i in self.attn_ids:
             q = torch.zeros(1, self.Hkv * self.G, 1, self.hd, dtype=torch.bfloat16, device=DEV)
@@ -588,12 +605,12 @@ class MoeRunner(Runner):
         b["hx"].copy_(x, non_blocking=True)
         b["hids"].copy_(ids[0], non_blocking=True)
         b["hp"].copy_(p[0], non_blocking=True)
-        for d in range(self.mc.prefetch_depth if self.mc.prefetch else 0):   # later routers on this MoE input
+        for d in range(len(self.mc.prefetch_counts())):   # later routers on this MoE input
             if i + 1 + d >= self.n_layers:
                 break
             nx = layers[i + 1 + d]
             xn = nx.post_attention_layernorm(b["h"].float()).reshape(-1, self.H)
-            b["hnext"][d].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, self.topk, dim=-1)[1][0], non_blocking=True)
+            b["hnext"][d].copy_(torch.topk(xn @ nx.mlp.gate.weight.T, self.npred, dim=-1)[1][0], non_blocking=True)
 
     def _segments(self, ga=False):
         """[(fn, layer whose attention read follows, layer whose experts follow)]; ga: compressed reads in the graphs"""
@@ -785,8 +802,8 @@ class MoeRunner(Runner):
                 t1 = time.perf_counter()
                 tm["gpu_s"] += t1 - t
                 np.add.at(self.counts[moe], self.hids_np, 1)
-                nxt = [(moe + 1 + d, self.hnext_np[d]) for d in range(self.mc.prefetch_depth if self.mc.prefetch else 0)
-                       if moe + 1 + d < self.n_layers]      # queued after this layer's demand reads (lower priority)
+                nxt = [(moe + 1 + d, self.hnext_np[d], n, d + 1) for d, n in enumerate(self.mc.prefetch_counts())
+                       if n and moe + 1 + d < self.n_layers]   # queued after this layer's demand reads (lower priority)
                 tiers.step(moe, self.hx_np, self.hids_np, self.hp_np, self.yh_np, nxt)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
