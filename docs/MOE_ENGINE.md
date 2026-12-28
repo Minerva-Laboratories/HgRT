@@ -16,7 +16,7 @@ is retrained. Outputs differ from a reference only by kernel rounding.
 - **Misses are not uploaded to the GPU in the critical path.** At the measured PCIe rate, computing a missed expert on the CPU is faster, and only the activation crosses PCIe.
 - **Read-ahead.** The next layer's router is applied to the current layer's MoE input, and the predicted experts are read ahead (`prefetch`, `prefetch_depth`). A layer's demand reads queue before the next layer's prefetches (`demand_first`), and prefetches that no token used are cancelled while still queued (`cancel_prefetch`).
 - **Prefill.** Routed experts are streamed to VRAM and run batched in groups (`prefill_experts="gpu"`, `gpu_group`). Each chunk of `prefill_chunk` tokens is one pass over the experts it routes to.
-- **KV of the 10 attention layers.** By default these use SparsePage page selection plus FoveaKV 2+2 codes (`keep`, `page_read`, `summary_bits`). Memory mode (`kv_mem`, an option) moves the code planes to pinned host memory.
+- **KV of the 10 attention layers.** By default these use SparsePage page selection plus FoveaKV 2+2 codes (`keep`, `page_read`, `summary_bits`). Memory mode (`kv_mem`) moves the code planes to pinned host memory. The KV storage tier (`kv_tier="nvme"`, `docs/KV_TIER.md`) moves them to a file. Both are options.
 
 ## Host pool: fixed or adaptive
 
@@ -58,6 +58,7 @@ The aim is about 6 GB of host memory in all, so other programs keep their share.
 | `--keep`, `--exact-read` | 0.2, 1024 | fraction of KV pages read per step; exact attention up to this context |
 | `--page-read`, `--summary-bits` | `glance`, 32 | page selection (`stack` = the earlier read); summaries fp32 or 4-bit |
 | `--kv-mem`, `--mem-cache` | off, 1.5 | KV code planes in pinned host memory, VRAM page cache size |
+| `--kv-tier`, `--tier-dir`, `--tier-host`, `--tier-margin` | off, -, 6.0, 0.5 | KV storage tier under memory mode |
 | `--prefill-chunk` | 512 | tokens per expert pass in the prefill |
 | `--mtp DIR`, `--mtp-k` | off, `auto` | drafted decoding with the MTP head |
 | `--yarn` | 0 | static YaRN factor for contexts past 262,144 |
