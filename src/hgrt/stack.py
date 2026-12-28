@@ -24,11 +24,17 @@ from .deps import foveakv_gpu, sparsepage_path
 
 fg = foveakv_gpu()
 sparsepage_path()                                       # the submodule when the package is not installed
-from sparsepage import summarize                       # noqa: E402
+from sparsepage import summarize as _summarize          # noqa: E402
 from sparsepage.ext import ext as sparsepage_ext            # noqa: E402
 
 BLK, D, G = fg.BLK, fg.D, fg.G
 SIG = 0.5
+
+
+def summarize(kx):
+    """this read's summaries: SparsePage's older ones (rank 2, Quest's per-channel max / min, the Gram-Schmidt of the
+    first public version), whatever the package's defaults (since SparsePage 0.2 the final read's: rank 8, no bounds)"""
+    return _summarize(kx, rk=2, bounds=True, gs=False)
 V2 = getattr(fg, "CODEC", "v1") == "v2"
 
 
@@ -105,7 +111,7 @@ class StackCache(fg.GainShape):
         npg = self._npg()
         qs = (q.float() * self.scale).view(self.Hkv, G, D)
         s = page_scores(qs @ self.Rt, self.kmu[:, :npg], self.U[:, :npg], self.lamres[:, :npg], self.kmx[:, :npg],
-                        self.kmn[:, :npg], self.cov, self.bound, self.sig, q_b=qs)
+                        self.kmn[:, :npg], self.cov, self.bound, self.sig, q_b=qs, heads="max")
         if V2:
             s[:, 0] = -math.inf
         return s

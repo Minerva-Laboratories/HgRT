@@ -51,7 +51,7 @@ def test_summaries_and_max_rule_match_reference():
     c.smu[:, :6], c.U[:, :6], c.lamres[:, :6] = mu, U, lr
     q = torch.randn(H * G, D)
     sc = c._psc(q, 6, None)[:, :6]
-    want = ref.final_scores((q * D ** -0.5).view(H, G, D), mu, U, lr)
+    want = ref.final_scores((q * D ** -0.5).view(H, G, D), mu, U, lr, heads="max")
     assert torch.allclose(sc[:, 1:], want[:, 1:], rtol=1e-4, atol=1e-4) and torch.isinf(sc[:, 0]).all()
 
 

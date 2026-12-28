@@ -1,7 +1,7 @@
 """GPU KV-cache schemes for batch-1 decode with custom CUDA kernels (gpu/kernels.cu).
 
 Every cache stores one attention layer: Hkv KV heads, head_dim D (256, or 128 with FOVEAKV_HEAD_DIM=128), GQA group G in 4..8
-(G = FOVEAKV_GQA_GROUP, set from the model config by gpu.runner.configure; kernels compiled per (D, G); for G > 4 the
+(G = FOVEAKV_GQA_GROUP, default 4; kernels compiled per (D, G); for G > 4 the
 kernels pad the group to 8 zero-query virtual heads internally, every buffer here keeps the real G). Keys are post-RoPE.
 Common interface:  prefill(k, v) ; append(k, v) ; attend(q) -> (Hq, D) fp32 ; read_bits() ; reference(q)
 Compressed schemes keep an exact bf16 recent window: tokens are encoded in 128-token blocks once the whole block is
@@ -70,7 +70,7 @@ MAX_IN = os.environ.get("FOVEAKV_MAX_IN", "1") != "0"
 
 # Gain (per-token norm) code. FINAL codec:
 # fixed 10-bit log grid, nothing fitted on data: g = exp(-8 + (c + 0.5) / 64), c = 0..1023 (1/64-nat steps, 0.0003..3000).
-# "prefill8" = the legacy 8-bit uniform-in-log code over the prefill's [min, max] per KV head (earlier paper numbers only).
+# "prefill8" = the legacy 8-bit uniform-in-log code over the prefill's [min, max] per KV head (for reproducing earlier numbers only).
 GAIN_MODE = os.environ.get("FOVEAKV_GAIN", "fixed10")
 FINE_TPB = int(os.environ.get("FOVEAKV_FINE_TPB", 128))     # tokens per thread block of the fine (selected) pass
 SHARED_EXACT = None        # (K, V) head-major 16-bit buffers an exact-copy scheme may use instead of its own copy
@@ -137,13 +137,13 @@ class Base:
     rotated = False
     name = "base"
     full_raw = False      # True: keep every raw token (bf16 baseline, prefill recorder). False: keep only the unencoded tail.
-    # Exact (unquantized) regions, per method (user rule 2026-12-20: each method's own definition; SETTINGS.md):
+    # Exact (unquantized) regions, per method (each method's own definition):
     #  "fovea"  FoveaKV / gs4: first BLK + last W tokens exact, [BLK, n - W) compressed. Blocks are encoded as soon as
     #           complete; every token older than the window lies in a complete block, so the window is exactly W tokens.
     #  "none"   TurboQuant: every token quantized on arrival (paper: quantization also during streaming), nothing exact.
     #  "kivi"   KIVI (R = 128) / SpeCache's KIVI copy (R = 64), as KIVI's reference code: keys quantized in groups of R
     #           once R accumulate (n mod R exact), values exact for the last R tokens.
-    #  "legacy" the pre-2026-12-20 streaming layout (window W..W+BLK-1 tokens, block-aligned); Quest, diagnostics.
+    #  "legacy" the earlier streaming layout (window W..W+BLK-1 tokens, block-aligned); Quest, diagnostics.
     layout = "legacy"
     resid = 128                                               # KIVI-layout residual length
 
@@ -331,7 +331,7 @@ class GainShape(Base):
 
     def __init__(self, Hkv, Tmax, device="cuda", mode="gs", bits=4, block_mean=True, gain_mode=None, seed=0, shrink=None,
                  offload=False, residual=None):
-        # FOVEAKV_LEGACY_LAYOUT=1: the pre-2026-12-20 streaming layout (diagnostics of stored results only)
+        # FOVEAKV_LEGACY_LAYOUT=1: the earlier streaming layout (diagnostics of stored results only)
         self.layout = "legacy" if os.environ.get("FOVEAKV_LEGACY_LAYOUT", "0") == "1" else ("fovea" if mode == "gs" else "none")
         super().__init__(Hkv, Tmax, device)
         self.gain_mode = gain_mode or GAIN_MODE
@@ -617,7 +617,7 @@ class FoveaKV(GainShape):
         return m, l, a
 
     def attend(self, q, tpb=None):
-        """Reference formulation (user decision 2026-12-20): every token counted once, at the precision it was selected
+        """Reference formulation: every token counted once, at the precision it was selected
         for; no subtract-and-add delta. Same bytes as the old pass-1 + delta:
           A (KV_NO_V): coarse keys of all compressed tokens -> logits buffer + running max / normalizer (no values);
           selection on those logits (unchanged rule); selected tokens' logits set to -inf in the same buffer;
@@ -1020,17 +1020,17 @@ def make(name, Hkv, Tmax, device="cuda"):
     }
     for kf in (0.02, 0.05, 0.10, 0.15, 0.20):
         table[f"dyn{int(kf*100)}"] = (lambda kf=kf: FoveaKV(Hkv, Tmax, device, kf))
-        table[f"dyn{int(kf*100)}-gmean"] = (lambda kf=kf: FoveaKV(Hkv, Tmax, device, kf, block_mean=False))
+        table[f"dyn{int(kf*100)}-gmean"] = (lambda kf=kf: FoveaKV(Hkv, Tmax, device, kf, block_mean=False, gain_mode="prefill8"))
         table[f"dyn{int(kf*100)}-noshrink"] = (lambda kf=kf: FoveaKV(Hkv, Tmax, device, kf, shrink=False))
         table[f"quest{int(kf*100)}"] = (lambda kf=kf: Quest(Hkv, Tmax, device, kf))
         table[f"dyn{int(kf*100)}-2stage"] = (lambda kf=kf: FoveaKV(Hkv, Tmax, device, kf, two_stage=True))
         table[f"static{int(kf*100)}"] = (lambda kf=kf: FoveaKV(Hkv, Tmax, device, kf, static=True))
         table[f"specache{int(kf*100)}"] = (lambda kf=kf: SpeCacheStyle(Hkv, Tmax, device, kf))
     table["specache5-eqtraffic"] = lambda: SpeCacheStyle(Hkv, Tmax, device, 0.05 / 8)
-    # matched-condition arms (2026-12-22): equal VRAM-resident bits / equal per-step traffic with FoveaKV k=5% (~2.26 bits)
+    # matched-condition arms: equal VRAM-resident bits / equal per-step traffic with FoveaKV k=5% (~2.26 bits)
     table["kivi2-g128"] = lambda: KIVI(Hkv, Tmax, device, 2, kgrp=128, vgrp=128)                  # 2.25 bits (group sweep)
     table["specache5-eqtraffic-g128"] = lambda: SpeCacheStyle(Hkv, Tmax, device, 0.05 / 8, kgrp=128)  # 2.25 + 0.10 bits
-    # g128 cannot run (SpeCache encodes every R=64 tokens); g64 divides the cadence: secondary arm (2026-12-22)
+    # g128 cannot run (SpeCache encodes every R=64 tokens); g64 divides the cadence: secondary arm
     table["specache5-eqtraffic-g64"] = lambda: SpeCacheStyle(Hkv, Tmax, device, 0.05 / 8, kgrp=64)
     table["quest8"] = lambda: Quest(Hkv, Tmax, device, 0.08)                                        # 1 + 16*0.08 = 2.28 bits read
     # offloaded variants: residual planes / exact copies in pinned host memory, read over PCIe
