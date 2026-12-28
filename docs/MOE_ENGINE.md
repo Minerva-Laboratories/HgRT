@@ -60,6 +60,9 @@ The aim is about 6 GB of host memory in all, so other programs keep their share.
 | `--kv-mem`, `--mem-cache` | off, 1.5 | KV code planes in pinned host memory, VRAM page cache size |
 | `--kv-tier`, `--tier-dir`, `--tier-host`, `--tier-margin` | off, -, 6.0, 0.5 | KV storage tier under memory mode |
 | `--prefill-chunk` | 512 | tokens per expert pass in the prefill |
+| `--prefetch`, `--prefetch-sched` | 4, - | experts read ahead from the next layer's router (per distance with `--prefetch-sched`, e.g. `16,16`) |
+| `--prefetch-min-precision` | 0 | > 0: read only predictions whose running hit rate (rank x use history x distance) is at least this |
+| `--prefetch-revise`, `--io-inflight` | off, 8 | nearer predictions drop queued reads they no longer name; expert records read at once |
 | `--mtp DIR`, `--mtp-k` | off, `auto` | drafted decoding with the MTP head |
 | `--yarn` | 0 | static YaRN factor for contexts past 262,144 |
 | `--preset lowmem` | - | see above |
@@ -72,6 +75,7 @@ Qwen3.6-35B-A3B Q4_K_M. Other machines give other absolute numbers.
 | measurement | setup | result |
 |---|---|---|
 | expert reads | 953 missed records (1.82 GB) from 32 tokens' routes, same order | mmap page faults 0.88 GB/s; `O_DIRECT`, one layer's misses in flight 1.9-2.0 GB/s; 16 layers in flight 2.3 GB/s |
+| read-ahead and host pool (2026-12-28, CPU replay of the Tiers code with real reads, GPU as measured sleeps) | routing trace, VRAM 28, prefetch 4 | host 24 / 32 / 48 / 64 slots: 90-93 / 83 / 74 / 67 ms per token, NVMe 122 / 103 / 75 / 56 MB; gated read-ahead (16 candidates, precision >= 0.45, 2 in flight) -5 ms at host 24, none at 48; depth 2 and earlier (attention-input) prediction no gain; perfect prediction bound 66 ms at host 24. Drive: 2.2 GB/s for three-slice expert reads, 2.95 GB/s for contiguous 1.8 MB records. |
 | CPU expert kernel, batch 1 | one call per ms, 6 random experts, layers 0 / 20 / 39 | ggml `vec_dot` 1 thread 112-118 µs per expert; VNNI 1 thread 57-66 µs, 2 threads 48-52 µs; outputs within 2e-6 of `vec_dot` |
 | decode | 32 host slots, 4 prompts, same tokens in both modes | plain 9.09 tok/s; drafted k = 2: 9.95 tok/s |
 | long conversation, fixed pool | plain decode, ctx 184,320, 2 CPU threads, 16 host slots, one tool-calling conversation grown by appends to 150K | decode 6.0-6.4 tok/s to 54K, 5.0-5.3 tok/s from 100K to 150K; process RSS flat at 5.65-5.68 GB from 107K on |
