@@ -72,7 +72,8 @@ def summarize(k, rk=RK, iters=6):
 
 class GlanceStack(StackCache):
     def __init__(self, Hkv, Tmax, device="cuda", rho=0.2, heads="sum", cluster_win=16384, offload=False, sbits=32,
-                 mem=False, mem_cache=1.5):
+                 mem=False, mem_cache=1.5, tier="", tier_dir=None, tier_host=6.0, tier_margin=0.5, tier_threads=4,
+                 tier_direct=True, tier_budget=0):
         assert V2, "the Glance stack runs on FoveaKV codec v2"
         assert heads in ("sum", "max"), heads
         super().__init__(Hkv, Tmax, device, rho=rho, cov=True, bound=False, sig=SIG, offload=offload)
@@ -90,7 +91,24 @@ class GlanceStack(StackCache):
         self.lamres = torch.zeros(Hkv, npg, RK + 1, device=device)
         self.kmx = self.kmn = torch.zeros(1, 1, D, dtype=torch.float16, device=device)   # no cap: never read
         self.mem, self.mem_cache = mem, mem_cache
-        if mem:                           # memory mode: every code plane in pinned host memory (written by _encode)
+        assert tier in ("", "nvme"), f"tier: '' (off) | 'nvme', got {tier!r}"
+        self.tier = None
+        self.tier_margin, self.tier_budget = float(tier_margin), int(tier_budget)
+        if tier:                          # storage tier: the code planes as page records in a file, LRU host cache
+            assert not offload, "tier: the codes' planes are stored whole (no residual offload)"
+            assert mem or torch.device(device).type == "cpu", "tier: GPU decode needs memory mode (mem=True)"
+            assert tier_host >= 1.0 and tier_margin >= 0
+            from ..kvtier import KVTier
+            m_max = min(npg, max(1, math.ceil(rho * npg)))
+            pinned = torch.device(device).type == "cuda"
+            self.tier = KVTier(self.TIER, [getattr(self, nm) for nm in self.TIER], Hkv, self.cap,
+                               max(m_max + 1, math.ceil(tier_host * m_max)), path_dir=tier_dir, threads=tier_threads,
+                               direct=tier_direct, pinned=pinned)
+            for nm in self.TIER:
+                setattr(self, nm, self.tier.plane(nm))
+            if pinned:
+                torch.cuda.empty_cache()
+        elif mem:                         # memory mode: every code plane in pinned host memory (written by _encode)
             pin = lambda t: torch.zeros(t.shape, dtype=t.dtype).pin_memory()
             for nm in ("khi", "vhi", "klo", "vlo", "kg8", "vg8"):
                 setattr(self, nm, pin(getattr(self, nm)))
@@ -102,7 +120,11 @@ class GlanceStack(StackCache):
 
     # ---------------------------------------------------------------------------------------- writes
     def _encode(self, a, b, kx, vx, hold=True):
-        fg.GainShape._encode(self, a, b, kx, vx)                         # FoveaKV codes (positional)
+        if self.tier is not None:                                        # codes -> page records (file + host cache)
+            with self.tier.staging(a, b):
+                fg.GainShape._encode(self, a, b, kx, vx)
+        else:
+            fg.GainShape._encode(self, a, b, kx, vx)                     # FoveaKV codes (positional)
         mu, U, lr = summarize(kx)
         p0, p1 = a // BLK, b // BLK
         self.lamres[:, p0:p1] = lr
@@ -121,6 +143,7 @@ class GlanceStack(StackCache):
             self._maybe_cluster()                                         # (not from the re-encode itself)
         elif self.mem:
             self._mem_invalidate()                                        # re-encoded pages: cached copies are stale
+                                                                          # (the tier replaces its own copies on write)
 
     def reset_glance(self):
         self.held = []                    # [(first position, k (n, Hkv, D) bf16 host, v)] from cl_start on
@@ -215,6 +238,8 @@ class GlanceStack(StackCache):
         """after a cut to n: segments past n are gone (their positions are re-appended positionally)"""
         if self.mem:
             self._mem_invalidate()
+        if self.tier is not None:
+            self.tier.forget_from(-(-n // BLK))                           # pages from n on are encoded again
         self.segs = [(s0, e) for s0, e in self.segs if e <= n]
         self.perm = {s0: p for s0, p in self.perm.items() if any(s0 == a for a, _ in self.segs)}
         if self.cl_start > n:
@@ -227,6 +252,7 @@ class GlanceStack(StackCache):
 
     # ---------------------------------------------------------------------------------------- memory mode
     PLANES = ("khi", "klo", "vhi", "vlo", "kg8", "vg8", "kmu", "vmu")
+    TIER = PLANES[:6]                     # the planes a storage tier keeps (the block means stay in VRAM)
 
     def graph_setup(self, ns_win=4):
         super().graph_setup(ns_win)
@@ -261,6 +287,24 @@ class GlanceStack(StackCache):
         gs = self._gs_args(1, 1, self.k16, self.v16)
         gs.update({nm: self.slot[nm] for nm in self.PLANES})
         self.gs_mem = gs
+        if self.tier is not None:
+            self._tier_setup(npg_cap)
+
+    def _tier_setup(self, npg_cap):
+        """pinned step buffers of the storage tier: the VRAM cache's miss list copied out, the (host slot, VRAM slot)
+        list the resolve writes back (read by fetch_planes in place, zero-copy), the margin selection for prefetch"""
+        H = self.Hkv
+        pin = lambda *s_: torch.zeros(s_, dtype=torch.int32).pin_memory()
+        self.miss_h, self.nmiss_h, self.hmiss, self.hn = pin(H, 2 * npg_cap), pin(H, 1), pin(H, 2 * npg_cap), pin(H, 1)
+        self.tier.store.bind_resolve(self.miss_h, self.nmiss_h, self.hmiss, self.hn)
+        self.rho_pf = min(1.0, self.rho * (1.0 + self.tier_margin))
+        self.m_pf = 0
+        if self.tier_margin > 0:
+            self.m_pf = min(npg_cap, max(1, math.ceil(self.rho_pf * npg_cap)))
+            self._sel_pf = torch.zeros(H, self.m_pf, dtype=torch.int32, device=self.dev)
+            self.ntok_pf = torch.zeros(1, dtype=torch.int32, device=self.dev)
+            self.sel_pf_h, self.ntok_pf_h = pin(H, self.m_pf), pin(1)
+            self.tier.store.bind_prefetch(self.sel_pf_h, self.ntok_pf_h, BLK, self.tier_budget)
 
     def _mem_invalidate(self):
         if getattr(self, "page_slot", None) is not None:
@@ -272,14 +316,48 @@ class GlanceStack(StackCache):
         npg_cap = self.cap // BLK
         torch.floor_divide(n_dev, BLK, out=self.np_dev) if n_dev.dtype == torch.int32 else \
             self.np_dev.copy_(n_dev // BLK)
+        if self.tier is not None:
+            self._tier_fetch(ex, npg_cap)
+        else:
+            for h in range(self.Hkv):
+                ex.page_cache(self._sel[h], self.np_dev, npg_cap, self.page_slot[h], self.slot_page[h],
+                              self.slot_stamp[h], self.pused[h], self.stepc[h], self.lru_key[h], self.miss[h],
+                              self.nmiss[h], self.rec_bytes, self.pcie)
+                ex.fetch_planes([getattr(self, nm)[h] for nm in self.PLANES], [self.slot[nm][h] for nm in self.PLANES],
+                                self.rb, self.miss[h], self.nmiss[h], 64)
+        m = self.slot_sel.shape[1]
+        self.slot_sel.copy_(self.page_slot.gather(1, self._sel[:, :m].long()).clamp_min(0).int())
+
+    def _tier_fetch(self, ex, npg_cap):
+        """memory mode's fetch with the storage tier: the same page_cache / fetch_planes kernels; between them a host
+        node maps the VRAM misses to host cache slots (records not cached are read from the file first), and the
+        planes are fetched from those slots; the block means (VRAM) with the original miss list. Then the margin
+        selection is copied out and its uncached pages are queued for reading (no wait)."""
+        from .. import kvtier
+        n6 = len(self.TIER)
         for h in range(self.Hkv):
             ex.page_cache(self._sel[h], self.np_dev, npg_cap, self.page_slot[h], self.slot_page[h], self.slot_stamp[h],
                           self.pused[h], self.stepc[h], self.lru_key[h], self.miss[h], self.nmiss[h], self.rec_bytes,
                           self.pcie)
-            ex.fetch_planes([getattr(self, nm)[h] for nm in self.PLANES], [self.slot[nm][h] for nm in self.PLANES],
-                            self.rb, self.miss[h], self.nmiss[h], 64)
-        m = self.slot_sel.shape[1]
-        self.slot_sel.copy_(self.page_slot.gather(1, self._sel[:, :m].long()).clamp_min(0).int())
+        self.miss_h.copy_(self.miss, non_blocking=True)
+        self.nmiss_h.copy_(self.nmiss, non_blocking=True)
+        kvtier.ext().launch_resolve(self.tier.store)
+        for h in range(self.Hkv):
+            ex.fetch_planes([self.tier.arena[nm][h] for nm in self.TIER], [self.slot[nm][h] for nm in self.TIER],
+                            self.rb[:n6], self.hmiss[h], self.hn[h], 64)
+            ex.fetch_planes([getattr(self, nm)[h] for nm in self.PLANES[n6:]],
+                            [self.slot[nm][h] for nm in self.PLANES[n6:]], self.rb[n6:], self.miss[h], self.nmiss[h], 64)
+        if self.m_pf:
+            from sparsepage.ext import ext as sparsepage_ext
+            sparsepage_ext(D).select(self._scores, npg_cap, self.m_pf, self._sel_pf, self.npg_dev, float(self.rho_pf),
+                                     self.ntok_pf)
+            self.sel_pf_h.copy_(self._sel_pf, non_blocking=True)
+            self.ntok_pf_h.copy_(self.ntok_pf, non_blocking=True)
+            kvtier.ext().launch_prefetch(self.tier.store)
+
+    def tier_stats(self):
+        """storage tier counters (host cache hits / misses, prefetches, bytes read and written) or None"""
+        return None if self.tier is None else self.tier.stats()
 
     def mem_stats(self):
         """fetched bytes so far (all heads): the PCIe page traffic"""

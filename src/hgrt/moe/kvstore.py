@@ -25,6 +25,8 @@ def reset(c):
         c.reset_glance()
         if getattr(c, "mem", False):
             c._mem_invalidate()
+    if getattr(c, "tier", None) is not None:                 # storage tier: every stored page is dropped
+        c.tier.forget_from(0)
 
 
 def state(c):
@@ -289,13 +291,22 @@ def dump(c):
             out[k] = v
         elif k in STATE_CONTAINERS or (isinstance(v, dict) and v and all(isinstance(x, torch.Tensor) for x in v.values())):
             out[k] = _pack(v)                    # (other containers -- graph partials, kernel argument sets -- are
-    return out                                   # derived from the tensors above and must keep their addresses)
+                                                 # derived from the tensors above and must keep their addresses)
+    if getattr(c, "tier", None) is not None:     # storage tier: the stored page records (host copy)
+        out["_tier"] = c.tier.snapshot()
+    return out
 
 
 def restore(c, d):
     """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold;
     containers rebuilt with their tensors back on their devices)"""
     for k, v in d.items():
+        if k == "_tier":
+            assert getattr(c, "tier", None) is not None, "restore: a dump with a storage tier into a cache without one"
+            c.tier.restore(v)
+            if getattr(c, "page_slot", None) is not None:
+                c._mem_invalidate()
+            continue
         cur = getattr(c, k, None)
         if isinstance(v, torch.Tensor) and isinstance(cur, torch.Tensor) and cur.shape == v.shape:
             cur.copy_(v)

@@ -451,6 +451,13 @@ def main(argv=None):
     ap.add_argument("--page-read", default="glance", help="glance (final read) | stack (older SparsePage read)")
     ap.add_argument("--kv-mem", action="store_true", help="memory mode: KV code planes in pinned host memory")
     ap.add_argument("--mem-cache", type=float, default=1.5, help="memory mode: VRAM page cache = this x the kept pages")
+    ap.add_argument("--kv-tier", choices=["", "nvme"], default="",
+                    help="memory mode storage tier: nvme = KV code pages in a file, LRU host cache (default off)")
+    ap.add_argument("--tier-dir", default="", help="kv tier: directory of the record file (default HGRT_KV_TIER_DIR "
+                                                   "or the temp dir; put it on the NVMe drive)")
+    ap.add_argument("--tier-host", type=float, default=6.0, help="kv tier: host cache = this x the kept pages")
+    ap.add_argument("--tier-margin", type=float, default=0.5,
+                    help="kv tier: prefetch the pages of a keep x (1 + margin) selection (0: off)")
     ap.add_argument("--mtp", default=None, help="MTP head directory (scripts/mtp_convert.py): speculative decoding")
     ap.add_argument("--mtp-k", default="auto", help="drafted tokens per main pass, or auto (default: Speculator select=prefix; measured: ties k=2 at short context, faster at 32K)")
     ap.add_argument("--no-constrain", action="store_true",
@@ -472,6 +479,9 @@ def main(argv=None):
     mc.yarn = a.yarn
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
     mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
+    mc.kv_tier, mc.tier_dir, mc.tier_host, mc.tier_margin = a.kv_tier, a.tier_dir, a.tier_host, a.tier_margin
+    if mc.kv_tier and not mc.kv_mem:
+        ap.error("--kv-tier needs --kv-mem (the tier sits under memory mode's VRAM page cache)")
     mc.host_floor_gb = a.host_floor_gb
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
                     mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain)
