@@ -170,6 +170,13 @@ PF_FUSED = os.environ.get("HGRT_PF_FUSED", "1") != "0"   # compressed prefill: f
                                # (csrc pf_epi / pf_lp / pf_weights); "0": the PyTorch reference path
 PF_AUTO = os.environ.get("HGRT_PF_AUTO", "1") != "0"   # compressed prefill: row blocks / level cache sized by the prefill
                                # workspace (pf_workspace_mb); "0": PF_BUDGET only
+GDN_COMMIT = os.environ.get("HGRT_GDN_COMMIT", "recompute")
+                               # speculative verification of the GDN-2 layers: "recompute" (default) writes no per-row
+                               # state; the accepted rows are re-run in place from the block's start state afterwards
+                               # (gdn2_step_k, same arithmetic -> the state of plain decoding bit for bit). No verification
+                               # slots are kept (maxM x 24 layers x 32 x 128 x 128 fp32 = 384 MiB at maxM 8); the prefill's
+                               # working memory is then its own allocation, made for the prefill and released when decoding
+                               # starts. "slots": every row writes its state to its own slot, commit = copy of slot nacc.
 PF_WS_MB = int(os.environ.get("HGRT_PF_WORKSPACE_MB", "128"))
                                # prefill workspace, MiB (engine pf_workspace_mb overrides): a fixed size, reserved when the
                                # engine is built (inside the GDN-2 verification slot arena, which a prefill does not use,
@@ -749,16 +756,22 @@ class PackedMercuriusEngine:
             else:
                 d["b_qdk"] = z(M, d["qdk"].N, dt=BF16)
                 d["b_o"] = z(M, d["Hh"] * d["D"], dt=BF16)
-        # the GDN-2 verification slots of every layer in one allocation: pure scratch of a speculative block (row i writes
-        # slot i before row i + 1 reads it), so the prefill borrows it for its buffers (_pf_alloc)
+        # the GDN-2 verification slots of every layer in one allocation (HGRT_GDN_COMMIT=slots): pure scratch of a
+        # speculative block (row i writes slot i before row i + 1 reads it), so the prefill borrows it for its buffers
+        # (_pf_alloc), grown, if needed, to hold the prefill's buffers + the GEMM workspace + the prefill workspace.
+        # GDN_COMMIT=recompute: no slots; the prefill arena is allocated by _pf_alloc and released when decoding starts.
         gd = [d for d in self.layers if d["kind"] == "gdn2"]
         ns = M * gd[0]["Hh"] * gd[0]["Dk"] * gd[0]["Dv"]
         assert all(d["Hh"] * d["Dk"] * d["Dv"] * M == ns for d in gd)
-        # grown, if needed, to hold the prefill's buffers + the GEMM workspace + the prefill workspace (_pf_alloc), so all
-        # of the prefill's working memory is reserved here, up front
-        self.slot_arena = z(max(len(gd) * ns, self._pf_arena_floats(PF_CHUNK)))
-        for i, d in enumerate(gd):
-            d["S_slots"] = self.slot_arena[i * ns:(i + 1) * ns].view(M, d["Hh"], d["Dk"], d["Dv"])
+        self.gdn_commit = GDN_COMMIT
+        if self.gdn_commit not in ("recompute", "slots"):
+            raise ValueError(f"HGRT_GDN_COMMIT={self.gdn_commit!r}: recompute | slots")
+        if self.gdn_commit == "slots":
+            self.slot_arena = z(max(len(gd) * ns, self._pf_arena_floats(PF_CHUNK)))
+            for i, d in enumerate(gd):
+                d["S_slots"] = self.slot_arena[i * ns:(i + 1) * ns].view(M, d["Hh"], d["Dk"], d["Dv"])
+        else:
+            self.slot_arena = None
         self.b_h = z(M, self.H, dt=BF16)
         self.b_x = z(M, self.H, dt=BF16)
         FFmax = max(d["gu"].N for d in self.layers)
@@ -895,7 +908,10 @@ class PackedMercuriusEngine:
         qkv = d["qkv"](x, M, d["b_qkv"])
         gates = d["gates"](x, M, d["b_gates"])
         z = d["z"](x, M, d["b_z"])
-        if slots:                                                # row i: state of row i - 1 -> slot i
+        if slots and self.gdn_commit == "recompute":             # conv state per row, no recurrent state (gdn_commit)
+            co, so = d["conv_slots"], d["S"]
+            cst, sst = co[0].numel(), -1
+        elif slots:                                              # row i: state of row i - 1 -> slot i
             co, so = d["conv_slots"], d["S_slots"]
             cst, sst = co[0].numel(), so[0].numel()
         else:                                                    # plain decoding: one row, in place
@@ -945,6 +961,24 @@ class PackedMercuriusEngine:
                                self.pm, self.pl, self.pacc, olat)
         ext().mla_out(olat, d["WvT"], y, y.stride(0), M, Hh, bool(d["gated"]), d["b_o"], d["b_o"].stride(0))
         return d["b_o"]
+
+    def gdn_commit_rows(self, rows):
+        """after a speculative block: the GDN-2 conv / recurrent states become those after its first `rows` rows.
+        "recompute": the rows are re-run in place from the block's start state (their inputs are still in b_qkv /
+        b_gates / b_z; gdn2_step_k keeps the state in registers across rows, so the result is the slots' bit for bit).
+        "slots": copy of slot rows - 1."""
+        for d in self.layers:
+            if d["kind"] != "gdn2":
+                continue
+            if self.gdn_commit == "recompute":
+                co = d["conv_slots"]
+                ext().gdn2_step(d["b_qkv"], d["conv"], co, co[0].numel(), d["conv_w"], d["b_gates"], d["A_log"],
+                                d["dt_bias"], d["S"], d["S"], 0, d["b_z"], d["gn"], d["gn_eps"], d["b_o"], d["Hh"], d["Hq"],
+                                rows)
+                d["conv"].copy_(co[rows - 1])
+            else:
+                d["conv"].copy_(d["conv_slots"][rows - 1])
+                d["S"].copy_(d["S_slots"][rows - 1])
 
     def _rows(self, M, slots):
         """the M tokens in self.toks at positions self.posM -> self.logits[:M], self.hn[:M], self.pick[:M]."""
@@ -1089,6 +1123,9 @@ class PackedMercuriusEngine:
             return
         from . import packed_kernels as pk
         self.pf = None
+        if self.slot_arena is None:                          # GDN_COMMIT=recompute: the prefill's own arena
+            self.slot_arena = torch.empty(self._pf_arena_floats(PF_CHUNK), device=DEV)
+            self._arena_own = True
         arena, off = self.slot_arena, [0]
 
         def z(n, dt, zero=True):
@@ -1766,6 +1803,8 @@ class PackedMercuriusEngine:
         """drop the prefill buffers (and the GEMM workspace)."""
         from . import packed_kernels
         self.pf, packed_kernels._WS, self._ws_arena = None, None, False
+        if getattr(self, "_arena_own", False):
+            self.slot_arena, self._arena_own = None, False
         torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------------------------------------ API
@@ -1849,6 +1888,9 @@ class PackedMercuriusEngine:
         if getattr(self, "_ws_arena", False):
             from . import packed_kernels as pk
             pk._WS, self._ws_arena = None, False
+        if getattr(self, "_arena_own", False):              # GDN_COMMIT=recompute: release the prefill arena
+            self.pf, self.slot_arena, self._arena_own = None, None, False
+            torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------------------------------------ exact_offload
     # kv "exact" with the exact cache in pinned host memory (exact_offload=True), optionally read through Glance page
@@ -3010,7 +3052,7 @@ class PackedMercuriusEngine:
     @torch.no_grad()
     def _run(self, toks, use_graph=True, slots=False):
         M = len(toks)
-        if slots:
+        if slots or getattr(self, "_arena_own", False):           # decoding starts: drop the prefill's arena buffers
             self._drop_arena_prefill()
         self.toks[:M].copy_(torch.tensor(toks, device=DEV))
         self.posM[:M].copy_(self.pos + torch.arange(M, device=DEV))
@@ -3139,10 +3181,7 @@ class PackedMercuriusEngine:
                     done = True
                     break
             if drafts:
-                for d in self.layers:                                 # commit the state after row nacc
-                    if d["kind"] == "gdn2":
-                        d["conv"].copy_(d["conv_slots"][nacc])
-                        d["S"].copy_(d["S_slots"][nacc])
+                self.gdn_commit_rows(nacc + 1)                        # commit the state after row nacc
             hrows = self.hn[:nacc + 1].clone()
             base = int(self.pos)
             self.pos.add_(nacc + 1)
@@ -3208,10 +3247,7 @@ class PackedMercuriusEngine:
                 if eos is not None and t == eos:
                     done = True
                     break
-            for d in self.layers:                                     # commit the state after row nacc
-                if d["kind"] == "gdn2":
-                    d["conv"].copy_(d["conv_slots"][nacc])
-                    d["S"].copy_(d["S_slots"][nacc])
+            self.gdn_commit_rows(nacc + 1)                            # commit the state after row nacc
             hrows = self.hn[:nacc + 1].clone()
             base = int(self.pos)
             self.pos.add_(nacc + 1)

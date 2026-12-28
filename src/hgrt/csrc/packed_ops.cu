@@ -363,7 +363,8 @@ __device__ __forceinline__ float conv_ch(const __nv_bfloat16* __restrict__ x, co
 
 // M rows in one launch, in order: the head's recurrent state stays in registers between rows (fp32, so bit-identical to
 // running the rows one by one). Row m reads conv / state from row m - 1 (row 0: csi / Si) and writes them to
-// cso + m cs_stride / So + m S_stride (plain decoding: M = 1, in place).
+// cso + m cs_stride / So + m S_stride (plain decoding: M = 1, in place). So == nullptr: no recurrent state is written
+// (speculative verification with HGRT_GDN_COMMIT=recompute: the accepted rows are re-run in place afterwards).
 __global__ void __launch_bounds__(GD) gdn2_step_k(const __nv_bfloat16* __restrict__ qkv, int ldq,
     const __nv_bfloat16* csi, __nv_bfloat16* cso, long cs_stride, const __nv_bfloat16* __restrict__ cw,
     const __nv_bfloat16* __restrict__ gates, int ldg, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
@@ -397,7 +398,7 @@ __global__ void __launch_bounds__(GD) gdn2_step_k(const __nv_bfloat16* __restric
     sb[v] = bf(1.f / (1.f + __expf(-__bfloat162float(g[H * GD + h * GD + v])))) * sk[v];
     const float wv = bf(1.f / (1.f + __expf(-__bfloat162float(g[2 * H * GD + h * GD + v])))) * __bfloat162float(__float2bfloat16(vv));
     __syncthreads();
-    float* Soh = So + (size_t)m * S_stride + (size_t)h * GD * GD;
+    float* Soh = So ? So + (size_t)m * S_stride + (size_t)h * GD * GD : nullptr;
     float erase = 0.f;
 #pragma unroll
     for (int k = 0; k < GD; k++) {
@@ -409,7 +410,7 @@ __global__ void __launch_bounds__(GD) gdn2_step_k(const __nv_bfloat16* __restric
 #pragma unroll
     for (int k = 0; k < GD; k++) {
       col[k] = fmaf(sk[k], d, col[k]);
-      Soh[k * GD + v] = col[k];
+      if (Soh) Soh[k * GD + v] = col[k];
       o = fmaf(sq[k], col[k], o);
     }
     // gated RMSNorm over the head's Dv outputs
@@ -424,6 +425,7 @@ __global__ void __launch_bounds__(GD) gdn2_step_k(const __nv_bfloat16* __restric
 
 // rows qkv / gates / z / out (M, ld*); conv / recurrent state read from (csi, Si) and written to (cso, So) + m stride: the
 // same tensors (stride 0) for plain decoding, per-row slots for speculative verification. Each block owns one head.
+// S_stride < 0: the recurrent state is not written (So unused).
 void gdn2_step(torch::Tensor qkv, torch::Tensor csi, torch::Tensor cso, int64_t cs_stride, torch::Tensor cw, torch::Tensor gates,
                torch::Tensor A_log, torch::Tensor dt_bias, torch::Tensor Si, torch::Tensor So, int64_t S_stride, torch::Tensor z,
                torch::Tensor gn, double gn_eps, torch::Tensor out, int64_t H, int64_t Hq, int64_t M) {
@@ -433,7 +435,7 @@ void gdn2_step(torch::Tensor qkv, torch::Tensor csi, torch::Tensor cso, int64_t 
       reinterpret_cast<const __nv_bfloat16*>(qkv.data_ptr()), qkv.stride(0),
       reinterpret_cast<const __nv_bfloat16*>(csi.data_ptr()), reinterpret_cast<__nv_bfloat16*>(cso.data_ptr()), cs_stride,
       reinterpret_cast<const __nv_bfloat16*>(cw.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(gates.data_ptr()),
-      gates.stride(0), A_log.data_ptr<float>(), dt_bias.data_ptr<float>(), Si.data_ptr<float>(), So.data_ptr<float>(), S_stride,
+      gates.stride(0), A_log.data_ptr<float>(), dt_bias.data_ptr<float>(), Si.data_ptr<float>(), S_stride < 0 ? nullptr : So.data_ptr<float>(), S_stride < 0 ? 0 : S_stride,
       reinterpret_cast<const __nv_bfloat16*>(z.data_ptr()), z.stride(0), gn.data_ptr<float>(), (float)gn_eps,
       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), out.stride(0), H, Hq, M);
 }

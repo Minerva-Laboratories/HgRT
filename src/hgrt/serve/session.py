@@ -583,10 +583,7 @@ class Session:
                 t = t_bonus
             blocks += 1; acc += a; drafted += len(drafts)
             if drafts:
-                for d_ in e.layers:                            # commit the state after the last fed row
-                    if d_["kind"] == "gdn2":
-                        d_["conv"].copy_(d_["conv_slots"][rows - 1])
-                        d_["S"].copy_(d_["S_slots"][rows - 1])
+                e.gdn_commit_rows(rows)                        # commit the state after the last fed row
             hrows = e.hn[:rows].clone()
             base = len(self.tokens)
             self.tokens.extend(block[:rows])
