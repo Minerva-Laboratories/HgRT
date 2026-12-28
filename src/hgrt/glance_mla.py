@@ -21,7 +21,8 @@ PAGE = 128
 RANK = 8
 GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0,
               mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False,   # page selection only
-              cache_pages=0, summaries="vram", refine="vram", qstats="host", pf_store="union")       # placement only
+              cache_pages=0, summaries="vram", refine="vram", qstats="host", pf_store="union",       # placement only
+              s0="host")
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # READ-CHANGING OPTIONS (default off; the model was not trained with them -- A/B only):
@@ -46,6 +47,9 @@ CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 #   summaries: "vram" | "host" (4-bit summaries in pinned host memory, read by the score kernel over PCIe each row).
 #   refine (compute mode): "vram" | "host" (the refinement planes in pinned host memory, as memory mode's).
 #   qstats: "host" (the clustering query statistics move to host memory once the layout is built) | "vram".
+#   s0: "host" (default since 2026-12-28) | "vram": the summaries' subspace-iteration start (G x 128 x Da x 8 fp32 per
+#     latent rank: 27 MiB for Mercurius-0.5's three ranks), built on the GPU and kept in pinned host memory; the summary
+#     kernel copies a page's 8 x Da start into shared memory once per page (zero-copy, ~18 KB per page and group).
 #   pf_store (memory mode, "block" prefill read): "union" = a chunk copies only the records of the pages some row
 #     selected, into the page cache's buffer when they fit | "all" = every summarised page's record, a new buffer.
 # summary_bits: 32 = fp32 summaries (today's training), 4 = "s4" (symmetric per vector, fp16 absmax scale).
@@ -139,7 +143,7 @@ def glance_config(over=None):
     if g["mode"] not in ("compute", "memory") or g["summary_bits"] not in (32, 4) or not g["cache"] >= 1:
         raise ValueError(f"glance read: mode compute | memory, summary_bits 32 | 4, cache >= 1, got {g}")
     if int(g["cache_pages"]) < 0 or g["summaries"] not in ("vram", "host") or g["refine"] not in ("vram", "host") or \
-            g["qstats"] not in ("vram", "host") or g["pf_store"] not in ("union", "all"):
+            g["qstats"] not in ("vram", "host") or g["pf_store"] not in ("union", "all") or g["s0"] not in ("vram", "host"):
         raise ValueError(f"glance read: cache_pages >= 0, summaries / refine / qstats vram | host, pf_store union | all, got {g}")
     if g["summaries"] == "host" and g["summary_bits"] != 4:
         raise ValueError("glance read: summaries='host' stores 4-bit summaries (summary_bits=4)")
@@ -287,14 +291,21 @@ def _cholqr2(A):
     return X
 
 
-def summary_start(G, Da, dev="cuda"):
+def summary_start(G, Da, dev="cuda", host=False):
     """selector._start(G * 128, Da, 8): the subspace iteration's start of a complete 128-page summary group, (G * 128,
-    Da, 8) fp32; page p of group g starts from row g * 128 + p % 128."""
-    key = ("S0", G, Da, str(dev))
+    Da, 8) fp32; page p of group g starts from row g * 128 + p % 128. host: built on dev, kept in pinned host memory
+    (the same values; the device copy is not kept)."""
+    key = ("S0", G, Da, str(dev), bool(host))
     if key not in _CACHE:
         B = G * PAGE
         g = torch.Generator(device=dev).manual_seed(0)
-        _CACHE[key] = _cholqr2(torch.randn(B, Da, RANK, device=dev, generator=g)).contiguous()
+        x = _cholqr2(torch.randn(B, Da, RANK, device=dev, generator=g)).contiguous()
+        if host:                                 # page-locked at its exact size, readable by the kernels zero-copy
+            from .mercurius_packed import pinned_exact
+            h = pinned_exact(*x.shape, dtype=x.dtype)
+            h.copy_(x)
+            x = h
+        _CACHE[key] = x
     return _CACHE[key]
 
 
