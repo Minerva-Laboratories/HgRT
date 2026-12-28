@@ -360,7 +360,10 @@ def _fkv_truncate(c, p):
     if p > c.n:
         raise ValueError(f"MTP FoveaKV cache: write at {p} past its length {c.n}")
     if p < c.n_comp:
-        raise ValueError(f"MTP FoveaKV cache: position {p} is already encoded (n_comp {c.n_comp}); restore a state")
+        if getattr(c, "layout", None) == "fovea" and p >= c.raw0:   # codec v2: rows >= raw0 are still held raw
+            c.n_comp = p // 128 * 128                                # re-encoded at the next append
+        else:
+            raise ValueError(f"MTP FoveaKV cache: position {p} is already encoded (n_comp {c.n_comp}); restore a state")
     c.n = p
 
 
@@ -1243,7 +1246,7 @@ class PackedMercuriusEngine:
         gains = self._pf_fovea_gains(d, nc) if PF_FUSED and nc else None
         budget = PF_BUDGET
         if PF_AUTO and nc:   # a quarter of the device's free memory for this call's buffers
-            budget = max(PF_BUDGET, torch.cuda.mem_get_info()[0] // 4)
+            budget = max(PF_BUDGET, self._pf_free() // 4)
         # coarse levels expanded once per chunk when they fit a quarter of the budget (else per tile and use)
         lev_b = nc * (64 + r) * 4
         auto = budget > PF_BUDGET
@@ -1383,12 +1386,20 @@ class PackedMercuriusEngine:
     # memory-efficient flash kernel (queries of the group's heads as rows, its log-sum-exp kept), and the slices and the
     # exact part merged by log-sum-exp in fp32. Glance memory mode: each slice's page records (plane 1 + gains) and
     # refinement rows (plane 2) are copied from pinned host (one contiguous copy each).
+    def _pf_free(self):
+        """free device memory as the engine's first coded prefill chunk found it, kept for the engine's lifetime: the
+        prefill's row blocks / key slices are sized from it, their size changes the fp32 summation order, and a later
+        read of mem_get_info sees the caching allocator's reserved blocks (first prefill != later ones)."""
+        if getattr(self, "_free0", None) is None:
+            self._free0 = torch.cuda.mem_get_info()[0]
+        return self._free0
+
     def _d4_slice_len(self, d, nc):
         if D4_SLICE:
             return max(PF_CHUNK, D4_SLICE // PF_CHUNK * PF_CHUNK)
         r, G = d["r"], d["G"] if D4_ATTN == "eff" else 1          # "mla": one shared key matrix
         per = (64 + r) * (2 + 2 + 2 * G + (4 if self.glance is None else 0)) + 2 * r + 1024   # bytes per coded token
-        free = torch.cuda.mem_get_info()[0]
+        free = self._pf_free()
         S = int(free // 3 // per) // PF_CHUNK * PF_CHUNK
         return max(PF_CHUNK, min(S, 65536, -(-nc // PF_CHUNK) * PF_CHUNK))
 
