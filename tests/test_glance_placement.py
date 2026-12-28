@@ -74,3 +74,26 @@ def test_placement_is_lossless():
         assert torch.equal(lg, ref[1]), (name, float((lg - ref[1]).abs().max()))
         del e
         gc.collect(); torch.cuda.empty_cache()
+
+
+def test_list_sort_in_batches_is_one_sort(monkeypatch):
+    """glance_tk's deterministic list sort in batches of whole units (GLANCE_SORT_BATCH, bounded memory) gives the
+    permutation of one sort over every entry (ties inside units kept in order)"""
+    from hgrt.glance_tk import kernels as GK
+    g = torch.Generator().manual_seed(0)
+    for trial in range(20):
+        UR = int(torch.randint(1, 400, (1,), generator=g))
+        cnt = torch.randint(0, 50, (UR,), generator=g)
+        if trial % 5 == 0:
+            cnt[0] = 300                                         # one unit larger than a batch
+        lptr = torch.zeros(UR + 1, dtype=torch.int32)
+        lptr[1:] = torch.cumsum(cnt, 0)
+        NL = int(lptr[-1])
+        ltok = torch.randint(-1, 60, (max(NL, 1),), generator=g, dtype=torch.int32)
+        llev = torch.randint(1, 3, (max(NL, 1),), generator=g, dtype=torch.int8)
+        monkeypatch.setattr(GK, "SORT_BATCH", 1 << 40)
+        a = GK._sort_lists(lptr, ltok, llev, NL, 5000)
+        for sb in (1, 7, 64, 333):
+            monkeypatch.setattr(GK, "SORT_BATCH", sb)
+            b = GK._sort_lists(lptr, ltok, llev, NL, 5000)
+            assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]), (trial, sb)

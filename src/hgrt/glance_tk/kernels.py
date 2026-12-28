@@ -115,6 +115,9 @@ ATOM_SEM = "relaxed"
 # (PG_IMPL "block": the output / dq rows are owned by one program, no fp32 atomics) forward and backward are bit for bit
 # the same run to run. The rows path (pg_k) keeps its fp32 output / gradient atomics. False = before (unordered).
 DETERMINISTIC = os.environ.get("GLANCE_DETERMINISTIC", "1") != "0"
+SORT_BATCH = int(os.environ.get("GLANCE_SORT_BATCH", str(1 << 20)))   # DETERMINISTIC list sort: at most this many
+                                           # list entries per sort (whole units; same permutation as one sort over all of
+                                           # them), so its int64 keys / indices do not grow with the context (HgRT)
 # The refinement (2026-12-20, the reference formulation): every token is read once, at the precision it was selected
 # for: the page / band passes skip the listed tokens (bitmap, _listed), ref_fwd_k reads them refined with its own
 # running max, and the two parts merge by the standard softmax combine (_fwd_out). Before, the refinement was a
@@ -2047,6 +2050,28 @@ def _sort_lists(lptr, ltok, llev, NL, T):
     if NL <= 1:
         return ltok, llev
     UR = lptr.numel() - 1
+    if NL > SORT_BATCH:
+        # units in batches of at most SORT_BATCH entries (a unit larger than that is a batch of its own): the keys of a
+        # batch's units all lie below the next batch's, and ties only occur inside a unit, so the stable sorts of the
+        # batches, concatenated, are the stable sort of all entries
+        lp = lptr.cpu()
+        out_t, out_l = torch.empty_like(ltok[:NL]), torch.empty_like(llev[:NL])
+        u0 = 0
+        while u0 < UR:
+            u1 = max(u0 + 1, int(torch.searchsorted(lp, lp[u0] + SORT_BATCH, right=True)) - 1)
+            u1 = min(u1, UR)
+            a, b = int(lp[u0]), int(lp[u1])
+            if b > a:
+                cnt = (lptr[u0 + 1:u1 + 1] - lptr[u0:u1]).long()
+                unit = torch.repeat_interleave(torch.arange(u1 - u0, device=ltok.device), cnt, output_size=b - a)
+                key = unit * (T + 1) + torch.where(ltok[a:b] >= 0, ltok[a:b], T).long()
+                del unit
+                perm = torch.sort(key, stable=True).indices.add_(a)
+                del key
+                out_t[a:b], out_l[a:b] = ltok[perm], llev[perm]
+                del perm
+            u0 = u1
+        return out_t, out_l
     unit = torch.repeat_interleave(torch.arange(UR, device=ltok.device), (lptr[1:] - lptr[:-1]).long(), output_size=NL)
     key = unit * (T + 1) + torch.where(ltok[:NL] >= 0, ltok[:NL], T).long()
     del unit
