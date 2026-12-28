@@ -1336,13 +1336,13 @@ __global__ void __launch_bounds__(1024) glance_cache_k(const int* __restrict__ p
   if (n_miss == 0) return;
   for (int i = tid; i < C; i += blockDim.x) { const int st = slot_stamp[i]; key[i] = st == step ? -INFINITY : -(float)st; }
   __syncthreads();
-  const float th = block_kth(key, 0, C, n_miss, hist, sbk);
-  const int tie = block_tie(key, C, th, n_miss, sw, sbase);
+  const float th = block_kth(key, 0, C, min(n_miss, C), hist, sbk);
+  const int tie = block_tie(key, C, th, min(n_miss, C), sw, sbase);
   if (tid == 0) base = 0;
   __syncthreads();
   for (int i0 = 0; i0 < C; i0 += blockDim.x) {          // victims in slot order, paired with the misses in page order
     const int i = i0 + tid;
-    const bool v = i < C && (key[i] > th || (key[i] == th && i <= tie));
+    const bool v = i < C && key[i] != -INFINITY && (key[i] > th || (key[i] == th && i <= tie));   // never a slot in use
     const unsigned b = __ballot_sync(0xffffffff, v);
     if (lane == 0) sw[w] = __popc(b);
     __syncthreads();
@@ -1360,7 +1360,12 @@ __global__ void __launch_bounds__(1024) glance_cache_k(const int* __restrict__ p
     if (tid == 0) { int t_ = 0; for (int k = 0; k < 32; k++) t_ += sw[k]; base += t_; }
     __syncthreads();
   }
-  if (tid == 0) atomicAdd(pcie, (unsigned long long)n_miss * RB);
+  for (int q = base + tid; q < n_miss; q += blockDim.x) miss[2 * q + 1] = -1;   // no slot: not fetched (read in bounds)
+  __syncthreads();
+  if (tid == 0) {
+    atomicAdd(pcie, (unsigned long long)n_miss * RB);
+    if (base < n_miss) atomicAdd(pcie + 3, (unsigned long long)(n_miss - base));   // pages with no slot (engine raises)
+  }
 }
 
 // fetch: the misses' page records from pinned host to their cache slots (SM-driven zero-copy, 16-B loads), a fixed grid
@@ -1368,6 +1373,7 @@ __global__ void __launch_bounds__(256) glance_fetch_k(const uint8_t* hrec, uint8
     const int* __restrict__ nmiss, int RB) {
   const int n = nmiss[0];
   for (int i = blockIdx.x; i < n; i += gridDim.x) {
+    if (miss[2 * i + 1] < 0) continue;
     const uint4* src = reinterpret_cast<const uint4*>(hrec + (size_t)miss[2 * i] * RB);
     uint4* dst = reinterpret_cast<uint4*>(cache + (size_t)miss[2 * i + 1] * RB);
     for (int k = threadIdx.x; k < RB / 16; k += blockDim.x) dst[k] = src[k];
@@ -1380,6 +1386,7 @@ struct Planes { const uint8_t* src[8]; uint8_t* dst[8]; int rb[8]; int n; };
 __global__ void __launch_bounds__(256) fetch_planes_k(Planes P, const int* __restrict__ miss, const int* __restrict__ nmiss) {
   const int n = nmiss[0];
   for (int i = blockIdx.x; i < n; i += gridDim.x) {
+    if (miss[2 * i + 1] < 0) continue;
     const size_t sp = miss[2 * i], dp = miss[2 * i + 1];
     for (int j = 0; j < P.n; j++) {
       const uint4* s = reinterpret_cast<const uint4*>(P.src[j] + sp * P.rb[j]);

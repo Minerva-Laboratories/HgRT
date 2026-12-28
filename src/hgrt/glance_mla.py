@@ -20,7 +20,8 @@ from .foveakv_mla import _Phi, _cond_mean, _phi, gaussian_lloyd_max
 PAGE = 128
 RANK = 8
 GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0,
-              mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False)   # page selection only
+              mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False,   # page selection only
+              cache_pages=0, summaries="vram", refine="vram", qstats="host", pf_store="union")       # placement only
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # READ-CHANGING OPTIONS (default off; the model was not trained with them -- A/B only):
@@ -37,6 +38,16 @@ CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # give 6-bit cell indices 4 x i4 (third plane 0), levels l2 / l4 = CB4's 4 / 16 levels.
 # mode: "compute" = codes on the GPU, unselected pages skipped; "memory" = coarse page records and refinement planes in
 # pinned host memory, VRAM page cache of `cache` x the largest kept set (LRU), kept pages fetched zero-copy in the graph.
+# Placement options (the same numbers whatever their value):
+#   cache, cache_pages (memory mode): the VRAM page budget per MLA layer, in pages of 128 tokens: cache_pages if > 0, else
+#     cache x the kept set (ceil(keep NP) + 1); at least the kept set + 4, at most NP (every page). Decode rows and the
+#     "rows" prefill read are served in groups of (budget // kept set) rows when the budget is below NP. compute <- NP ..
+#     kept set -> least VRAM.
+#   summaries: "vram" | "host" (4-bit summaries in pinned host memory, read by the score kernel over PCIe each row).
+#   refine (compute mode): "vram" | "host" (the refinement planes in pinned host memory, as memory mode's).
+#   qstats: "host" (the clustering query statistics move to host memory once the layout is built) | "vram".
+#   pf_store (memory mode, "block" prefill read): "union" = a chunk copies only the records of the pages some row
+#     selected, into the page cache's buffer when they fit | "all" = every summarised page's record, a new buffer.
 # summary_bits: 32 = fp32 summaries (today's training), 4 = "s4" (symmetric per vector, fp16 absmax scale).
 FILL = 3                                                            # memory mode: fill ring of 3 pages (384 tokens)
 KMEANS = dict(iters=8, rounds=4, seed=0, chunk=8192, m=16)        # selector.KMEANS
@@ -127,10 +138,25 @@ def glance_config(over=None):
         raise ValueError(f"glance read: pages clustered | contiguous, got {g}")
     if g["mode"] not in ("compute", "memory") or g["summary_bits"] not in (32, 4) or not g["cache"] >= 1:
         raise ValueError(f"glance read: mode compute | memory, summary_bits 32 | 4, cache >= 1, got {g}")
+    if int(g["cache_pages"]) < 0 or g["summaries"] not in ("vram", "host") or g["refine"] not in ("vram", "host") or \
+            g["qstats"] not in ("vram", "host") or g["pf_store"] not in ("union", "all"):
+        raise ValueError(f"glance read: cache_pages >= 0, summaries / refine / qstats vram | host, pf_store union | all, got {g}")
+    if g["summaries"] == "host" and g["summary_bits"] != 4:
+        raise ValueError("glance read: summaries='host' stores 4-bit summaries (summary_bits=4)")
     R, rb = int(g["share_rows"]), int(g["share_rb"])
     if R < 0 or R == 1 or (R and 1024 % R) or rb < 0 or (rb and (not R or R % rb)):
         raise ValueError(f"glance read: share_rows 0 or a divisor of 1024 > 1, share_rb 0 or a divisor of it, got {g}")
     return g
+
+
+def cache_slots(keep, NP, cache, cache_pages, M):
+    """memory mode's VRAM page cache -> (mk, C, group): mk = the largest kept set of one row (ceil(keep NP) + page 0),
+    C = slots per layer (cache_pages if > 0, else cache x mk; at least mk + 4 for tied page scores, at most NP),
+    group = rows read per cache update (all M when every page fits, else C // mk, at least 1)."""
+    mk = min(NP, max(1, math.ceil(keep * NP))) + 1
+    budget = int(cache_pages) or int(cache * mk)
+    C = min(NP, max(budget, mk + 4))
+    return mk, C, M if C >= NP else max(1, min(M, C // mk))
 
 
 def glance_exact_config(over=None):

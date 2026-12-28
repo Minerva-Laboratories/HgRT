@@ -465,8 +465,15 @@ class Session:
             self.f_enc = max(self.f_enc, len(self.tokens) - self.e.kvc["window"])
         return lg
 
+    def decode(self, *args, **kw):
+        """_decode, then the engine's page-cache check (memory mode)."""
+        out = self._decode(*args, **kw)
+        if self.glance:
+            self.e.glance_check()
+        return out
+
     @torch.no_grad()
-    def decode(self, logits, params, max_new, stop_ids, generator=None, banned=None, k=0, on_token=None, stop_check=None):
+    def _decode(self, logits, params, max_new, stop_ids, generator=None, banned=None, k=0, on_token=None, stop_check=None):
         """sample up to max_new tokens after feed() -> (tokens, finish "stop" | "length", stats). k > 0 (an engine with
         MTP): speculative, k MTP drafts per block; k="auto": the depth of every block chosen by the engine's
         spec_policy.DepthPolicy (0 .. the largest captured k; capture(ks) with a k > 0), as engine.generate(k="auto").

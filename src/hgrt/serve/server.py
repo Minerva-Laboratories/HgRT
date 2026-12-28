@@ -437,6 +437,17 @@ def main(argv=None):
     ap.add_argument("--glance-summary-bits", type=int, choices=[32, 4], default=4,
                     help="page summaries: 4 (default; s4, the design of record's 4-bit summaries, 1/8 of fp32) or 32 "
                          "(fp32, as the training student computes them today)")
+    ap.add_argument("--glance-cache", type=float, default=4,
+                    help="memory mode: VRAM page budget per layer as a multiple of the kept set (default 4; 1: the kept "
+                         "set alone, least VRAM; capped at every page)")
+    ap.add_argument("--glance-cache-pages", type=int, default=0,
+                    help="memory mode: VRAM page budget per layer in pages of 128 tokens (0 = use --glance-cache; never "
+                         "below the kept set)")
+    ap.add_argument("--glance-summaries", choices=["vram", "host"], default="vram",
+                    help="page summaries on the GPU (default) or in pinned host memory (4-bit summaries only)")
+    ap.add_argument("--glance-refine", choices=["vram", "host"], default="vram",
+                    help="compute mode: refinement planes on the GPU (default) or in pinned host memory (memory mode: "
+                         "always host)")
     ap.add_argument("--fovea-ir", choices=["fp32", "fp16"], default="fp32",
                     help="kv foveakv: storage of the per-token 1 / rms: fp32 (as trained; default) or fp16 (HgRT 0.3.1)")
     ap.add_argument("--mtp", type=int, default=3, help="MTP drafts per block (speculative, lossless for sampling); 0 = off")
@@ -453,8 +464,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     from hgrt import cuda_sched
     print(json.dumps({"cuda_sync": cuda_sched.apply()}), flush=True)   # before the first CUDA call
-    gopt = {"mode": a.glance_mode, "summary_bits": a.glance_summary_bits,
-            }
+    gopt = {"mode": a.glance_mode, "summary_bits": a.glance_summary_bits, "cache": a.glance_cache,
+            "cache_pages": a.glance_cache_pages, "summaries": a.glance_summaries, "refine": a.glance_refine}
     be = Backend(a.model, a.tmax, a.name, a.slots, a.kv, a.glance, a.mtp, a.log, a.prefill, a.mtp_kv, a.depth, gopt,
                  a.fovea_ir, a.kv_depth)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
