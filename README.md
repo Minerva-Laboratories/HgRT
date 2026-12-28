@@ -224,7 +224,7 @@ python -m hgrt.serve.moe --model DIR --chat                      # terminal chat
 | `--yarn` | 0 | static YaRN factor for contexts past 262,144 |
 | `--preset lowmem` | - | about 6 GB of host memory in all, 2 CPU threads, 180K context |
 
-Further settings are fields of `hgrt.moe.engine.MoeConfig`.
+Further settings are fields of `hgrt.moe.engine.MoeConfig`. Design, measurements and limitations: `docs/MOE_ENGINE.md`.
 
 ## Environment variables
 
