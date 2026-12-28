@@ -631,7 +631,7 @@ void glance_set_blse_kernel(int64_t k) { g_blse_kernel = (int)k; }
 // per row (one block of 1024): page scores, top (m - 1) candidates + page 0, the ascending page list, slot count
 __global__ void __launch_bounds__(1024) glance_select_k(const float* __restrict__ est, const float* __restrict__ blse,
     const long* __restrict__ npos, int NP, float keep, float* __restrict__ psc, int* __restrict__ plist,
-    int* __restrict__ npsel, int* __restrict__ nslot, int* __restrict__ cnt, int cs) {
+    int* __restrict__ npsel, int* __restrict__ nslot, int* __restrict__ cnt, int cs, int SS = 0, int* ovf = nullptr) {
   const int m = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const long t = npos[m];
   const int npg = cs >= 0 ? npg_cs(cs) : npg_of(t);
@@ -687,7 +687,15 @@ __global__ void __launch_bounds__(1024) glance_select_k(const float* __restrict_
     if (tid == 0) { int s = 0; for (int k = 0; k < 32; k++) s += wcnt[k]; base += s; }
     __syncthreads();
   }
-  if (tid == 0) { npsel[m] = base; nslot[m] = base * PG + (int)(t + 1 - (long)npg * PG); }
+  if (tid == 0) {
+    const int part = (int)(t + 1 - (long)npg * PG);            // the partial region (exact)
+    int b = base;
+    // SS > 0: the slot scratch holds SS slots per row, sized for the kept set + 4 spare pages (glance_slot_stride);
+    // more pages only with > 4 page scores tied at the threshold: the row keeps what fits and the overflow is counted
+    // (the engine raises on it: glance_check), never a write past the scratch
+    if (SS > 0 && b * PG + part > SS) { b = max(1, (SS - part) / PG); if (ovf) atomicAdd(ovf, 1); }
+    npsel[m] = b; nslot[m] = b * PG + part;
+  }
 }
 
 // q . M_b (unrotated, fp16 means) per row, head and block b <= t / 128: grid (NB / 8, M), 8 warps = blocks
@@ -723,6 +731,8 @@ struct GlRead {
   const void* ir; const int* tmap; const int* plist; const int* npsel; const int* nslot;
   const float* qmb; const float* rank; const float* thr;
   int RW, sinks, rule, G, NP, NB, Tmax;
+  int SS;                                                        // slot stride of the score / rank scratch (sc, rank):
+                                                                 // a bound on a row's slots (glance_attn g[5]), else Tmax
   float sk[3], sv[3];                                            // shrinkage per level (2, 4, 6 bits): keys, values
   // storage: cmod > 0: the plane-1 / gain arrays above are a ring of cmod rows (row = token % cmod: memory mode's fill
   // ring; the refinement planes c2 / c3 / r2 / r3 stay token-indexed, in pinned host memory in memory mode);
@@ -818,7 +828,7 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
   for (int e = 0; e < NE; e++) { ax[e] = 0.f; if (!TC) ar[e] = 0.f; }
 #pragma unroll
   for (int j = 0; j < (TC ? NT : 1); j++) { arm[j][0] = 0.f; arm[j][1] = 0.f; arm[j][2] = 0.f; arm[j][3] = 0.f; }
-  float* scr = sc + ((size_t)m * AH + h) * F.Tmax;
+  float* scr = sc + ((size_t)m * AH + h) * F.SS;
   const float* qmbr = F.qmb + ((size_t)m * AH + h) * F.NB;
   // a unit's slot setup (threads tid < CH, slot s0 + tid): token, tier, the page's cache slot (memory mode), the RoPE
   // gain code. With pf (HGRT_GLANCE_READ_PF, default 1) the next unit's setup is fetched into these registers while
@@ -836,7 +846,7 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
       const bool A = q_tok < F.sinks || q_tok >= exf;
       if (A) q_tr = 0;
       else if (PASS == 1) q_tr = 1;
-      else { const float rk = F.rank[(size_t)m * F.Tmax + sl];
+      else { const float rk = F.rank[(size_t)m * F.SS + sl];
              const bool in6 = rk > th6 || (rk == th6 && sl <= tie6), in4 = rk > th4 || (rk == th4 && sl <= tie4);
              q_tr = in6 ? 3 : (in4 ? 2 : 1); }
       if (F.mem && sl < nps * PG) q_cs = F.page_slot[F.plist[(size_t)m * F.NP + (sl >> 7)]];
@@ -1145,14 +1155,14 @@ __global__ void __launch_bounds__(256) glance_rank_k(const float* __restrict__ s
     if (!(tok < F.sinks || tok >= exf)) {
       float v[AH], mx = -INFINITY;
 #pragma unroll
-      for (int h = 0; h < AH; h++) { v[h] = sc[((size_t)m * AH + h) * F.Tmax + s] - lse[m * AH + h]; mx = fmaxf(mx, v[h]); }
+      for (int h = 0; h < AH; h++) { v[h] = sc[((size_t)m * AH + h) * F.SS + s] - lse[m * AH + h]; mx = fmaxf(mx, v[h]); }
       float a = 0.f;
 #pragma unroll
       for (int h = 0; h < AH; h++) a += expf(v[h] - mx);
       rk = mx + logf(a) - logf((float)AH);
       coded = 1;
     }
-    rank[(size_t)m * F.Tmax + s] = rk;
+    rank[(size_t)m * F.SS + s] = rk;
   }
   const int c = __syncthreads_count(coded);
   if (threadIdx.x == 0 && c) atomicAdd(cnt + m, c);
@@ -1181,7 +1191,7 @@ static int g_rank_grid = -1;            // HGRT_GLANCE_RANK_GRID: slots (1, defa
 void glance_set_rank_grid(int64_t k) { g_rank_grid = (int)k; }
 static int rank_blocks(const GlRead& F, float keep) {
   if (g_rank_grid < 0) { const char* v = getenv("HGRT_GLANCE_RANK_GRID"); g_rank_grid = v && !strcmp(v, "tmax") ? 0 : 1; }
-  const int full = (F.Tmax + 255) / 256;
+  const int full = (F.SS + 255) / 256;
   if (!g_rank_grid || F.cs >= 0) return full;                               // prefill rows: the chunk's own rows are slots too
   const int mk = (int)ceilf(keep * (float)F.NP) + 1;                 // selected pages + page 0
   const long smax = (long)(mk + 2) * PG;                              // + the partial region (< 2 pages)
@@ -1412,6 +1422,7 @@ GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::ve
   F.ir = t[16].data_ptr(); F.ir32 = t[16].scalar_type() == torch::kFloat; F.tmap = ptr<int>(t[17]); F.plist = ptr<int>(t[18]); F.npsel = ptr<int>(t[19]);
   F.nslot = ptr<int>(t[20]); F.qmb = ptr<float>(t[21]); F.rank = ptr<float>(t[22]); F.thr = ptr<float>(t[23]);
   F.RW = t[14].size(0); F.G = t[16].size(1); F.Tmax = t[16].size(0);   // 1/rms rows = Tmax (the code planes may be a fill ring)
+  F.SS = F.Tmax;                                                       // glance_attn: g[5] (a bound on a row's slots)
   F.sinks = i[0]; F.rule = i[1]; F.NP = i[2]; F.NB = i[3];
   for (int k = 0; k < 3; k++) { F.sk[k] = f[k]; F.sv[k] = f[3 + k]; }
   // t[24..27] = [cache, page_slot, (unused), pcie] (memory mode; empty = absent), i[4] = cmod, i[5] = mem
@@ -1529,8 +1540,11 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
   int* cnt = ptr<int>(sel[8]);
   float *lse = ptr<float>(sel[9]), *sc = ptr<float>(sel[10]);
   float *pm = ptr<float>(sel[11]), *pl = ptr<float>(sel[12]), *pax = ptr<float>(sel[13]), *par = ptr<float>(sel[14]);
-  TORCH_CHECK(sel[10].numel() >= M * AH * F.Tmax && sel[13].numel() >= M * ns * AH * r && sel[3].numel() >= M * AH * F.NP,
+  if (g.size() > 5) F.SS = (int)g[5];                   // g[5]: slot stride of sc / rank (a bound on a row's slots)
+  TORCH_CHECK(sel[10].numel() >= M * AH * F.SS && sel[13].numel() >= M * ns * AH * r && sel[3].numel() >= M * AH * F.NP,
               "glance_attn: scratch");
+  // the overflow counter of the slot bound: cnt's last element when cnt has more than M (glance_slot_stride)
+  int* ovf = g.size() > 5 && sel[8].numel() > M ? cnt + sel[8].numel() - 1 : nullptr;
   // sel[17], sel[18] (optional): 4-bit summaries (nibbles, scales); sel[19..]: memory mode cache state
   // [slot_page, slot_stamp, pused, stepc, key, miss, nmiss, hrec]
   const uint8_t* sq = sel.size() > 17 && sel[17].numel() ? ptr<uint8_t>(sel[17]) : nullptr;
@@ -1543,7 +1557,7 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
   GLANCE_BLSE(M, qr, ql, r, np_, scale, ptr<__nv_bfloat16>(sel[6]), ptr<__nv_bfloat16>(sel[7]),
               F.ring_c, F.ring_r, F.RW, F.ir, F.ir32, F.cs, F.G, blse);
   glance_select_k<<<M, 1024, 0, st>>>(est, blse, np_, F.NP, keep, psc, const_cast<int*>(F.plist), const_cast<int*>(F.npsel),
-                                      const_cast<int*>(F.nslot), cnt, F.cs);
+                                      const_cast<int*>(F.nslot), cnt, F.cs, g.size() > 5 ? F.SS : 0, ovf);
   // memory mode: the page cache update and the misses' fetch (PCIe) on a side stream, overlapped with q . M_b on this
   // one (it reads none of what they write); joined before the read (HGRT_GLANCE_FETCH_FORK=0: all in order here)
   const bool fork = F.mem && fetch_fork();
@@ -1570,9 +1584,9 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
     glance_read_k<AR, 1, false><<<dim3(ns, M), 16 * 32, gread_smem(AR, false), st>>>(qr, ql, qrr, qlr, np_, scale, F, \
                                                          sc, ns, nullptr, nullptr, nullptr, nullptr, read_pf());      \
   }                                                                                                                   \
-  glance_lse_k<<<dim3(AH, M), 256, 0, st>>>(sc, F.nslot, F.Tmax, lse);                                                \
+  glance_lse_k<<<dim3(AH, M), 256, 0, st>>>(sc, F.nslot, F.SS, lse);                                                \
   glance_rank_k<<<dim3(rank_blocks(F, keep), M), 256, 0, st>>>(sc, lse, np_, F, const_cast<float*>(F.rank), cnt);    \
-  glance_thr_k<<<M, 1024, 0, st>>>(F.rank, F.nslot, cnt, F.Tmax, g[3], g[4], const_cast<float*>(F.thr));              \
+  glance_thr_k<<<M, 1024, 0, st>>>(F.rank, F.nslot, cnt, F.SS, g[3], g[4], const_cast<float*>(F.thr));              \
   if (read_tc())                                                                                                      \
     glance_read_k<AR, 2, true><<<dim3(ns, M), 16 * 32, gread_smem(AR, true), st>>>(qr, ql, qrr, qlr, np_, scale, F,   \
                                                                                   sc, ns, pm, pl, pax, par, read_pf()); \

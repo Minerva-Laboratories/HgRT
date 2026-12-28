@@ -696,8 +696,11 @@ class PackedMercuriusEngine:
         self._E = z(0)                                    # "absent" for optional kernel arguments
         if self.kv == "foveakv":
             from .foveakv_mla import nested_codebook, rht
-            self.f_sc, self.f_lse = z(M * 16 * self.Tmax), z(M * 16)      # per row: scores, logsumexp per head,
-            self.f_lp, self.f_thr = z(M * self.Tmax), z(2 * M)            # ranking key, hot threshold + tie cut
+            # per row: scores (per head), logsumexp per head, ranking key, hot threshold + tie cut. Their slot stride:
+            # Tmax for the read without SparsePage (every coded token is a slot), the bound on a row's slots with it
+            SS = self.g_SS = self._glance_slot_stride()
+            self.f_sc, self.f_lse = z(M * 16 * SS), z(M * 16)
+            self.f_lp, self.f_thr = z(M * SS), z(2 * M)
             self.f_pax, self.f_par = z(M * NSB * 16 * rmax), z(M * NSB * 16 * rmax)
             # fovea_stage (HGRT_FOVEA_STAGE, default on; offload only): per call, the hot tokens' refinement rows are gathered
             # from pinned host into these VRAM buffers (Tmax rows of the widest layer: working memory shared by the layers)
@@ -859,6 +862,8 @@ class PackedMercuriusEngine:
             if hasattr(f, "raw0"):
                 f.raw0 = 0
         self.pos.zero_()
+        if getattr(self, "g_cnt", None) is not None:
+            self.g_cnt.zero_()                            # (its last element: the slot-bound overflow counter)
         self.fovea_on = False
         self.f_enc = 0                                    # compressed prefill: tokens encoded so far
         self.g_t1 = None                                  # HGRT_GLANCE_EXACT_UNTIL: (row, f_enc) of a layout built in decode
@@ -2213,7 +2218,7 @@ class PackedMercuriusEngine:
         z = lambda *s, dt=torch.float32: torch.zeros(*s, dtype=dt, device=DEV)
         self.g_est, self.g_blse, self.g_psc = z(M * 16 * NP), z(M * 16), z(M * NP)
         self.g_plist, self.g_npsel = z(M * NP, dt=torch.int32), z(M, dt=torch.int32)
-        self.g_nslot, self.g_cnt = z(M, dt=torch.int32), z(M, dt=torch.int32)
+        self.g_nslot, self.g_cnt = z(M, dt=torch.int32), z(M + 1, dt=torch.int32)   # + the slot-bound overflow counter
         self.g_qmb, self.g_thr = z(M * 16 * NP), z(M * 4)    # thresholds + tie slots (4 per row)
         gm.set_luts(DEV, self.fovea["code"])
         self.g_glut128, self.g_glut64 = gm.gain_table(128, dev=DEV), gm.gain_table(64, dev=DEV)
@@ -2224,7 +2229,7 @@ class PackedMercuriusEngine:
         self.g_S0 = {}
         for d in self.layers:
             if d["kind"] == "mla" and 64 + d["r"] not in self.g_S0:
-                self.g_S0[64 + d["r"]] = gm.summary_start(d["G"], 64 + d["r"], DEV)
+                self.g_S0[64 + d["r"]] = gm.summary_start(d["G"], 64 + d["r"], DEV, host=g["s0"] == "host")
         if g["mode"] == "memory":
             # VRAM page cache per layer: the budget (cache_pages / cache), see glance_mla.cache_slots
             mk, C, grp = gm.cache_slots(g["keep"], NP, g["cache"], g["cache_pages"], M)
@@ -2243,13 +2248,30 @@ class PackedMercuriusEngine:
                 d["g_nmiss"] = z(1, dt=torch.int32)
 
     def glance_check(self):
-        """memory mode: a row group's kept pages must fit the page cache (only tied page scores past the 4 spare slots can
-        break that); the cache kernel counts the pages it could not place. Raises instead of returning wrong numbers."""
-        if self.glance is None or self.glance.get("mode") != "memory" or self.x_off:
+        """a decode row's kept pages must fit the score scratch (glance_slot_stride: the kept set + 4 spare pages), and
+        in memory mode a row group's kept pages the page cache: only page scores tied at the threshold past the 4 spare
+        pages can break either; the kernels count it. Raises instead of returning wrong numbers."""
+        if self.glance is None or self.x_off:
+            return
+        o = int(self.g_cnt[-1])
+        if o:
+            raise RuntimeError(f"SparsePage: {o} decode rows selected more pages than the score scratch holds (ties)")
+        if self.glance.get("mode") != "memory":
             return
         n = sum(int(d["g_pcie"][3]) for d in self.layers if d["kind"] == "mla")
         if n:
             raise RuntimeError(f"SparsePage page cache too small: {n} kept pages found no slot (raise glance cache / cache_pages)")
+
+    def _glance_slot_stride(self):
+        """slots per row of the decode read's score / rank scratch (f_sc, f_lp): Tmax without SparsePage; with it a
+        row reads at most the kept pages + 4 spare (tied scores) + page 0, its partial region (< 256 tokens) and, for the
+        "rows" prefill read, a chunk's exact region (< PF_CHUNK + 256): far below Tmax at long contexts (the same values;
+        the stride only)"""
+        if self.glance is None or self.kv != "foveakv" or self.x_off:
+            return self.Tmax
+        NP = -(-self.Tmax // 128)
+        mk = min(NP, max(1, math.ceil(self.glance["keep"] * NP))) + 1
+        return min(self.Tmax, -(-((mk + 4) * 128 + PF_CHUNK + 256 + self.maxM) // 256) * 256)
 
     def _glance_reset_cache(self, d):
         d["g_pslot"].fill_(-1); d["g_spage"].fill_(-1); d["g_sstamp"].fill_(-1); d["g_pused"].fill_(-1)
@@ -2396,7 +2418,7 @@ class PackedMercuriusEngine:
         g = self.glance
         gx.glance_attn([self.b_qr[a:a + M], ql, self.b_qrr[a:a + M], qlr], posM, M, self.nsf, sel, t,
                        [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)] + extra, self.g_shr,
-                       [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]])
+                       [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1], self.g_SS])
 
     # ---- Glance with the chunked compressed prefill (fovea_prefill "compressed"): a prompt row of the chunk at c0 reads
     # [0, nc) through Glance + FoveaKV 2+2+2 (pages 1 .. nc / 128 - 1 selectable, page 0 always) and [nc, row] exactly
@@ -2926,7 +2948,7 @@ class PackedMercuriusEngine:
                 t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
             gx.glance_attn([qr[a:b], ql[a:b], qrr[a:b], qlr[a:b]], pos[a:b], b - a, self.nsf, sel, t,
                            [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem), c0, int(lse_all is not None)], self.g_shr,
-                           [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]])
+                           [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]] + ([self.g_SS] if mem else []))
 
     def _graph(self, M, slots):
         if self.x_off:
@@ -3268,6 +3290,8 @@ class PackedMercuriusEngine:
         for d in self.layers:        # the calibration's degenerate selections are not the engine's (page-cache counters)
             if "g_pcie" in d:
                 d["g_pcie"].zero_()
+        if getattr(self, "g_cnt", None) is not None:
+            self.g_cnt.zero_()
         self.reset()
         self._vab = {M: (cost[(M, Ts[0])], (cost[(M, Ts[1])] - cost[(M, Ts[0])]) / (Ts[1] - Ts[0])) for M in range(1, kmax + 2)}
         return self._vab

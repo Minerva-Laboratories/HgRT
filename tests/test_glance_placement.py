@@ -65,6 +65,8 @@ def test_placement_is_lossless():
         spec, _ = e.generate(prompt, 300, k=3)
         if opts["mode"] == "memory":
             assert sum(int(d["g_pcie"][3]) for d in e.layers if d["kind"] == "mla") == 0, name
+        assert e.g_SS < e.Tmax and e.f_sc.numel() == e.maxM * 16 * e.g_SS, name   # the score scratch is slot-bounded
+        assert int(e.g_cnt[-1]) == 0, name                                        # no row overflowed it
         if ref is None:
             ref = (plain, lg)
         assert plain == ref[0] and spec == ref[0], name
