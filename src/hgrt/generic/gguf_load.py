@@ -1,5 +1,5 @@
 """GGUF (llama.cpp) checkpoints -> HF-named tensors for runner.load_w8. Reader and the inverse of llama.cpp's Qwen3.5
-conversion adapted from HgRT's teacher (hgrt/teacher/gguf.py, same author): norms stored as 1 + w; ssm_a = -exp(A_log);
+conversion: norms stored as 1 + w; ssm_a = -exp(A_log);
 conv1d squeezed; GDN value heads reordered grouped -> tiled (inverted here).
 Q8_0 linears are yielded as 8-bit codes + fp32 scales per 32 (keep8) or dequantized exactly to bf16 (the values
 code * fp16 scale are representable in bf16 only to bf16 precision: the dequant path rounds them once; keep8 is exact)."""

@@ -1,6 +1,5 @@
 """RoPE frequency tables shared by the engines. yarn_inv_freq is the YaRN rule the Mercurius engine has used since
-0.3.0 (HF _compute_yarn_parameters over the rotary_dim frequencies), moved here unchanged so the teacher prefill
-(hgrt.teacher) reads the same table."""
+0.3.0 (HF _compute_yarn_parameters over the rotary_dim frequencies), kept in one place so every engine reads the same table."""
 import math
 
 import torch
