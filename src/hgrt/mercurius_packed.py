@@ -1567,6 +1567,12 @@ class PackedMercuriusEngine:
             c2 = d["g_c2"][s0:s1].to(DEV, non_blocking=True)
             r2 = d["g_r2"][s0:s1].to(DEV, non_blocking=True)
             ext().d4_lev(rec, E, E, E, E, c2, r2, tok, s0, self.d4_l4, self.g_glut128, self.g_glut64, Yr, Yc)
+        elif not d["g_c2"].is_cuda:                   # compute mode, refine="host": the slots' refinement rows from pinned host
+            assert s0 % 128 == 0 and s1 % 128 == 0 and (s0 == 0 or s0 >= PF_CHUNK)
+            c2 = d["g_c2"][s0:s1].to(DEV, non_blocking=True)
+            r2 = d["g_r2"][s0:s1].to(DEV, non_blocking=True)
+            ext().d4_lev(E, d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"], c2, r2, tok, s0, self.d4_l4,
+                         self.g_glut128, self.g_glut64, Yr, Yc)
         else:
             ext().d4_lev(E, d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"], d["g_c2"], d["g_r2"], tok, 0, self.d4_l4,
                          self.g_glut128, self.g_glut64, Yr, Yc)
