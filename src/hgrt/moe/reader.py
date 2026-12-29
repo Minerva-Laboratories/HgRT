@@ -71,15 +71,29 @@ class ExpertReader:
         self.owner = {}                      # address of a view -> mmap
         self.bytes_read = self.reads = 0
 
+    @staticmethod
+    def span(n):
+        """buffer bytes for an n-byte slice at any file offset (one alignment block of slack: every slice of a shape
+        uses buffers of one size, so freed and reserved buffers fit any of them)"""
+        return ((n + ALIGN - 1) // ALIGN + 1) * ALIGN
+
+    def reserve(self, spans):
+        """allocate (and fault in) buffers up front: spans = {span bytes: count}, added to the free lists"""
+        for span, k in spans.items():
+            bufs = [mmap.mmap(-1, span, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | mmap.MAP_POPULATE) for _ in range(k)]
+            with self.lock:
+                self.free.setdefault(span, []).extend(bufs)
+
     def _slice(self, off, n):
         a = off // ALIGN * ALIGN
-        span = (off + n - a + ALIGN - 1) // ALIGN * ALIGN
+        span = self.span(n)
         with self.lock:
             stack = self.free.get(span)
             buf = stack.pop() if stack else None
         if buf is None:
             buf = mmap.mmap(-1, span, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | mmap.MAP_POPULATE)
-        got = os.preadv(self.fd, [buf], a)
+        need = (off + n - a + ALIGN - 1) // ALIGN * ALIGN      # O_DIRECT: whole blocks, only those the slice spans
+        got = os.preadv(self.fd, [memoryview(buf)[:need]], a)
         if got < off + n - a:
             raise IOError(f"short read at {a}: {got}")
         view = np.frombuffer(buf, np.uint8, n, off - a)

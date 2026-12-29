@@ -253,6 +253,19 @@ class Tiers:
             else:
                 self._free(layer, r)
 
+    def reserve_host(self):
+        """allocate the host pool's record buffers now ("ggml" records are the reader's buffers; the vnni kernel's
+        repacked records are not reserved)"""
+        if self.fast:
+            return
+        spans = {}
+        for l in range(self.table.n_layers):
+            for part in self.table.slices(l, 0).parts:
+                sp = self.reader.span(part[1])
+                spans[sp] = spans.get(sp, 0) + self.host[l].capacity
+        self.reader.reserve(spans)
+        return sum(k * sp for sp, k in spans.items())
+
     def resize_host(self, n):
         """host pool capacity n experts per layer; shrinking evicts each layer's coldest (the policy's victim) and gives
         their pages back"""

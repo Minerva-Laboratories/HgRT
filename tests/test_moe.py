@@ -292,3 +292,33 @@ def test_prio_pool_order_and_cancel():
         f.result(timeout=5)
     assert order == ["d1", "d2", "pf1"] and fs[2].cancelled()
     pool.shutdown()
+
+
+def test_host_pool_gb_to_slots():
+    from hgrt.moe.engine import MoeConfig
+
+    class T:
+        n_layers = 40
+
+        def expert_nbytes(self, l):
+            return 1910988                              # Qwen3.6-35B-A3B Q4_K_M mean record (76.4 MB per slot)
+    assert MoeConfig().host_slots_for(T()) == 32        # default 2.5 GB
+    assert MoeConfig(host_pool_gb=3.5).host_slots_for(T()) == 45
+    assert MoeConfig(host_pool_gb=0).host_slots_for(T()) == 0
+    assert MoeConfig(host_pool_gb=3.5, host_slots=24).host_slots_for(T()) == 24
+
+
+@real
+def test_reader_reserve_and_uniform_spans(table):
+    """reserved buffers are used by reads of any expert of the shape; bytes match the direct read"""
+    r = ExpertReader(table, 4)
+    parts = table.slices(3, 0).parts
+    r.reserve({r.span(p[1]): 2 for p in parts})
+    before = {k: len(v) for k, v in r.free.items()}
+    for e in (0, 77, 201):
+        rec = r.submit(3, e).result()
+        for v, p in zip(rec, table.slices(3, e).parts):
+            assert np.array_equal(v, plain(p[0], p[1]))
+        r.release(rec)
+    assert {k: len(v) for k, v in r.free.items()} == before
+    r.close()

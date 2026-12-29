@@ -71,7 +71,12 @@ class MoeConfig:
     host_grow_after: int = 3
     host_check: int = 64
     host_max: int = 72
-    host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
+    host_pool_gb: float = 2.5        # the host expert pool in GB (1e9 bytes), allocated once at startup and turned into
+                                     # slots per layer (Qwen3.6-35B-A3B Q4_K_M: 76.4 MB per slot across 40 layers, so
+                                     # 2.5 GB = 32 slots).  Decode cost per GB: see docs/MOE_ENGINE.md
+    host_slots: int = -1             # >= 0: experts per layer in host memory, overriding host_pool_gb
+    host_prealloc: bool = True       # the fixed pool's buffers are allocated (and faulted in) at startup, so its memory is
+                                     # taken once and does not grow while decoding (off with the adaptive pool)
     host_policy: str = "lfuh"        # default since the 2026-12-27 decode gate (32 host slots, 4 prompts, same tokens):
     prefetch: int = 4                # plain 9.09 / k=2 spec 9.95 tok/s vs heat + prefetch 8: 7.19 / 7.07
                                      # (next layer's predicted experts read ahead; 0 = off)
@@ -126,6 +131,13 @@ class MoeConfig:
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
+
+    def host_slots_for(self, table):
+        """experts per layer in the host pool: host_slots if set, else host_pool_gb over one slot's bytes (all layers)"""
+        if self.host_slots >= 0:
+            return int(self.host_slots)
+        per = sum(table.expert_nbytes(l) for l in range(table.n_layers))
+        return max(0, int(self.host_pool_gb * 1e9 // per))
 
     def prefetch_counts(self):
         """experts read ahead at distance 1, 2, ... ([] = no prefetch)"""
@@ -250,7 +262,8 @@ class MoeRunner(Runner):
         self.g.meta = {k: v for k, v in self.g.meta.items() if not k.startswith("tokenizer.")}
         table = ExpertTable(self.g)
         self.table = table
-        self.tiers = Tiers(table, ExpertReader(table, self.mc.queue_depth, self.mc.direct), self.mc.host_slots,
+        self.host_slots = self.mc.host_slots_for(table)
+        self.tiers = Tiers(table, ExpertReader(table, self.mc.queue_depth, self.mc.direct), self.host_slots,
                            self.mc.host_policy, self.mc.prefetch, self.mc.cpu_threads,
                            host_decay=self.mc.host_decay, cancel_prefetch=self.mc.cancel_prefetch,
                            demand_first=self.mc.demand_first,
@@ -258,6 +271,8 @@ class MoeRunner(Runner):
                            min_precision=self.mc.prefetch_min_precision,
                            cpu_kernel=self.mc.cpu_kernel)
         self.tiers.gpu_rows = self.mc.gpu_rows
+        if self.mc.host_prealloc and self.mc.host_floor_gb <= 0:
+            self.tiers.reserve_host()
         self.counts = np.zeros((table.n_layers, table.n_experts), np.int64)
         self.stream_dtype = torch.float32 if self.mc.stream_fp32 else torch.bfloat16
         self._graphs = self._graphs_ga = None

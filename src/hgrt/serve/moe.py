@@ -427,8 +427,11 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8083)
     ap.add_argument("--ctx", type=int, default=16384, help="context (compressed K/V: about 6 KB of VRAM per position; exact: 20 KB)")
-    ap.add_argument("--host-slots", type=int, default=72, help="experts per layer in host memory (72: about 5.5 GB); "
-                    "with --host-floor-gb the starting size")
+    ap.add_argument("--host-pool-gb", type=float, default=2.5,
+                    help="host expert pool in GB, allocated at startup (2.5 GB = 32 experts per layer for "
+                         "Qwen3.6-35B-A3B Q4_K_M); 3.5+ GB with about 8 GB of RAM free, 4.6-7 GB on 32 GB machines")
+    ap.add_argument("--host-slots", type=int, default=-1, help="experts per layer in host memory, overriding "
+                    "--host-pool-gb; with --host-floor-gb the starting size")
     ap.add_argument("--host-floor-gb", type=float, default=0.0,
                     help="> 0: adaptive host pool keeping MemAvailable above this many GB (0: host_slots fixed; with "
                          "the lowmem preset an explicit --host-slots alone fixes the size)")
@@ -483,7 +486,11 @@ def main(argv=None):
                 setattr(a, k, v)
         if "--host-slots" in given and "--host-floor-gb" not in given:
             a.host_floor_gb = 0.0                      # an explicit size is a fixed size
-    mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
+        if "--host-pool-gb" in given and "--host-slots" not in given:
+            a.host_slots = -1                          # the pool in GB, fixed
+            if "--host-floor-gb" not in given:
+                a.host_floor_gb = 0.0
+    mc = MoeConfig(host_slots=a.host_slots, host_pool_gb=a.host_pool_gb, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
