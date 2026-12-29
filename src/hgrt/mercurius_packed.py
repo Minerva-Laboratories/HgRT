@@ -523,6 +523,28 @@ def mtp_fovea_restore(c, s):
     c.kraw[:t].copy_(s["kraw"]); c.vraw[:t].copy_(s["vraw"])
 
 
+_MARK_K = None
+
+
+def _mark_tokens(ltok, mark):
+    """mark[t] = 1 for every t >= 0 in ltok (int32, 1-D), in one pass over the lists and no extra memory."""
+    global _MARK_K
+    if _MARK_K is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def mark_k(l_ptr, m_ptr, n, BLOCK: tl.constexpr):
+            o = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            t = tl.load(l_ptr + o, mask=o < n, other=-1)
+            tl.store(m_ptr + t, tl.full([BLOCK], 1, tl.int8), mask=t >= 0)
+        _MARK_K = mark_k
+    n = ltok.numel()
+    if n:
+        assert ltok.dtype == torch.int32 and ltok.is_contiguous()
+        _MARK_K[(-(-n // 1024),)](ltok, mark, n, BLOCK=1024)
+
+
 class PackedMercuriusEngine:
     rope_scaling, rope_mscale2 = None, 1.0   # rope_scaling (set in __init__)
     f_stg = []                       # fovea_stage buffers (set in __init__)
@@ -2948,9 +2970,9 @@ class PackedMercuriusEngine:
         hc2, hr2 = d["g_c2"], d["g_r2"]
 
         def gather(kv, ltok):
-            cnt = torch.zeros(kv.T, device=DEV, dtype=torch.int32)
-            cnt.index_put_((ltok.clamp_min(0).long(),), (ltok >= 0).int(), accumulate=True)
-            tok = (cnt > 0).nonzero().squeeze(1)                                   # sorted (one host sync)
+            cnt = torch.zeros(kv.T, device=DEV, dtype=torch.int8)
+            _mark_tokens(ltok, cnt)                       # in place: no index copies of the lists (12 B / entry before)
+            tok = cnt.nonzero().squeeze(1)                                         # sorted (one host sync)
             U = tok.numel()
             rix = torch.zeros(kv.T, device=DEV, dtype=torch.int32)
             rix[tok] = torch.arange(U, device=DEV, dtype=torch.int32)
