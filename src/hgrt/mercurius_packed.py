@@ -267,6 +267,11 @@ GLANCE_EXACT_UNTIL = int(os.environ.get("HGRT_GLANCE_EXACT_UNTIL", str(PF_CHUNK)
                                 # MLA layer, bounded scratch, so rolled-back or rejected rows are overwritten).
 assert GLANCE_EXACT_UNTIL in (0, PF_CHUNK)
 _TK_SET = False
+PF_REF = os.environ.get("HGRT_GLANCE_PF_REF", "listed")   # block prefill, refinement planes in pinned host (memory mode,
+                               # compute refine="host"): "listed" (default) gathers the rows of the tokens the call's lists
+                               # refine (zero-copy, after mla_fwd built them; PCIe and VRAM per call = listed tokens);
+                               # "copy" copies the rows of every token < T per layer call (before 2026-12-29: bytes per call
+                               # grow with T, so with T^2 over a prompt). Same bytes read either way.
 TK_STORE = os.environ.get("HGRT_GLANCE_TK_STORE", "sd")   # "sd": the planes read in place (strided store, default);
                                 # "copy": the chunk-major copies per chunk (before 2026-12-25; A/B reference only)
 
@@ -2811,8 +2816,7 @@ class PackedMercuriusEngine:
                     cix[d["g_tmap"][:npg * 128].long()] = torch.arange(npg * 128, device=DEV, dtype=torch.int32)
             g16 = rec[128 * (L + 16):].view(torch.int16)
             h = lambda key: d[key][:T].to(DEV, non_blocking=True)
-            c2, r2 = h("g_c2"), h("g_r2")
-            c3, r3 = (h("g_c3"), h("g_r3")) if cb6 else (None, None)
+            c2, r2, c3, r3, gat = self._glance_tk_ref(d, T, cb6, h)
             lat = ((RB, L, 32), (RB // 2, nch, 1))
             rop = ((RB, 16, 0), (RB // 2, 1, 0))
             cc = _RecView(rec, cix, lat[0], 32, nch)
@@ -2825,10 +2829,13 @@ class PackedMercuriusEngine:
             cc = d["g_cc"].view(Tm, nch, 32).permute(1, 0, 2)                # views: (nch, rows, W / 4)
             rc = d["g_rc"].view(Tm, 1, 16).permute(1, 0, 2)
             gc, gr = d["f_gc"].t(), d["f_gr"][None]
-            # refine="host": the tokens < T copied for this call (the block kernels take device planes)
-            h = lambda key: d[key] if d[key].is_cuda else d[key][:T].to(DEV, non_blocking=True)
-            c2, r2 = h("g_c2"), h("g_r2")
-            c3, r3 = (h("g_c3"), h("g_r3")) if cb6 else (None, None)
+            # refine="host": the listed tokens' rows gathered per call (PF_REF "listed"), or the tokens < T copied
+            if d["g_c2"].is_cuda:
+                c2, r2 = d["g_c2"], d["g_r2"]
+                c3, r3 = (d["g_c3"], d["g_r3"]) if cb6 else (None, None)
+                gat = None
+            else:
+                c2, r2, c3, r3, gat = self._glance_tk_ref(d, T, cb6, lambda key: d[key][:T].to(DEV, non_blocking=True))
             lat = ((128 * L, L, 32), (128 * nch, nch, 1))
             rop = ((128 * 16, 16, 0), (128, 1, 0))
         key = "g_tk_sd"                                                     # constant per layer and mode
@@ -2844,7 +2851,46 @@ class PackedMercuriusEngine:
         kv = _TkStore(T, r, nch, cc, tm(c2, 128), tm(c3, 128), gc, gl[0], mu,
                       rc, tm(r2, 64), tm(r3, 64), gr, gl[1], mur, self._glance_tk_luts())
         kv.sd, kv.cix = d[key], cix
+        if gat is not None:
+            kv.ref_gather = gat              # called as ref_gather(kv, ltok): no kv -> closure -> kv cycle
         return kv
+
+    def _glance_tk_ref(self, d, T, cb6, h):
+        """the block read's refinement planes when they sit in pinned host memory -> (c2, r2, c3, r3, gather).
+        PF_REF "copy" (or CB6): the rows of every token < T copied for this layer call (gather None). "listed": nothing
+        copied here; mla_fwd calls gather(kv, ltok) once its lists are built, which reads the rows of the listed tokens
+        (sorted, unique) zero-copy from pinned host into compact buffers and sets kv.rix (token -> row) and the planes'
+        views; ref_fwd_k (RIX) and the torch fallback (_RecView through rix) then read the same bytes. Per call: PCIe and
+        VRAM = listed tokens x (r / 4 + 16) B + 4 B x T for rix (before: T x (r / 4 + 16) B)."""
+        if PF_REF == "copy" or cb6:
+            c3, r3 = (h("g_c3"), h("g_r3")) if cb6 else (None, None)
+            return h("g_c2"), h("g_r2"), c3, r3, None
+        if PF_REF != "listed":
+            raise ValueError(f"HGRT_GLANCE_PF_REF must be 'listed' or 'copy', got {PF_REF!r}")
+        from . import glance_mla as gm
+        r = d["r"]
+        L, nch = r // 4, r // 128
+        hc2, hr2 = d["g_c2"], d["g_r2"]
+
+        def gather(kv, ltok):
+            cnt = torch.zeros(kv.T, device=DEV, dtype=torch.int32)
+            cnt.index_put_((ltok.clamp_min(0).long(),), (ltok >= 0).int(), accumulate=True)
+            tok = (cnt > 0).nonzero().squeeze(1)                                   # sorted (one host sync)
+            U = tok.numel()
+            rix = torch.zeros(kv.T, device=DEV, dtype=torch.int32)
+            rix[tok] = torch.arange(U, device=DEV, dtype=torch.int32)
+            c2g = torch.empty(max(U, 1), L, device=DEV, dtype=torch.uint8)
+            r2g = torch.empty(max(U, 1), 16, device=DEV, dtype=torch.uint8)
+            gx = gm.gext()
+            gx.gather_rows(hc2, tok, c2g)
+            gx.gather_rows(hr2, tok, r2g)
+            pl = _RecView(c2g.view(-1), rix, (128 * L, L, 32), 32, nch)
+            kv.K.p2 = kv.V.p2 = pl
+            kv.KR.p2 = _RecView(r2g.view(-1), rix, (128 * 16, 16, 0), 16, 1)
+            kv.rix = rix
+            kv.ref_rows = U
+        z = lambda w: torch.zeros(1, w, device=DEV, dtype=torch.uint8)            # placeholders until the lists exist
+        return z(L), z(16), None, None, gather
 
     def _glance_tk_store_copy(self, d, T):
         """HGRT_GLANCE_TK_STORE=copy (A/B reference of _glance_tk_store, the store before 2026-12-25): the layer's codes

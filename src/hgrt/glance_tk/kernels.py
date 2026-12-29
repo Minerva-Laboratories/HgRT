@@ -478,16 +478,20 @@ def _dec(c_ptr, g_ptr, glut_ptr, mu_ptr, tok, okt, T, npg, ch, L0, L1, L2, L3, W
 
 @triton.jit
 def _ref_idx(c_ptr, p2_ptr, p3_ptr, tok, okt, lev, T, ch, W: tl.constexpr, NPL: tl.constexpr,
-             CM: tl.constexpr = CD, SD: tl.constexpr = False, sd_ptr=None, sdo=0, x=None):
+             CM: tl.constexpr = CD, SD: tl.constexpr = False, sd_ptr=None, sdo=0, x=None, RIX: tl.constexpr = False,
+             xr=None):
     """Index into the refined table lr of tokens tok, chunk ch (BN, W). NPL = 3 (CB6): lr = [l4 (16) | l6 (64)],
     level lev 1 = 4-bit (i6 >> 2), 2 = 6-bit (16 + i6). NPL = 2 (CB4): lr = l4 (the 16 fine levels), index
-    i4 = c << 2 | p2 (level 1, the only refined read; p3_ptr is not read)."""
+    i4 = c << 2 | p2 (level 1, the only refined read; p3_ptr is not read).
+    RIX (strided stores, HgRT): the refinement planes hold only the rows of the listed tokens (kv.rix maps a token to its
+    row xr); the same bytes at another address."""
     dd = tl.arange(0, W)
     m2 = okt[:, None]
     if SD:                              # plane 1 at index x (_codes), refinement planes by token at sd[sdo + 6 : + 9]
         cb = ((x // 128) * tl.load(sd_ptr + sdo) + (x % 128) * tl.load(sd_ptr + sdo + 1)
               + ch * tl.load(sd_ptr + sdo + 2))[:, None] + (dd // 4)[None, :]
-        base = ((tok // 128) * tl.load(sd_ptr + sdo + 6) + (tok % 128) * tl.load(sd_ptr + sdo + 7)
+        tr = xr if RIX else tok
+        base = ((tr // 128) * tl.load(sd_ptr + sdo + 6) + (tr % 128) * tl.load(sd_ptr + sdo + 7)
                 + ch * tl.load(sd_ptr + sdo + 8))[:, None] + (dd // 4)[None, :]
     else:
         base = (ch * T + tok[:, None]) * (W // 4) + (dd // 4)[None, :]
@@ -1156,11 +1160,12 @@ def band_dkv_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, x
 # ------------------------------------------------------------------------------------------------ refinement
 @triton.jit
 def _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, ch, K0, K1, K2, K3, V0, V1, V2, V3,
-             NPL: tl.constexpr, CM: tl.constexpr = CD, SD: tl.constexpr = False, sd_ptr=None, x=None):
+             NPL: tl.constexpr, CM: tl.constexpr = CD, SD: tl.constexpr = False, sd_ptr=None, x=None,
+             RIX: tl.constexpr = False, xr=None):
     """Coarse and refined reads of latent chunk ch of the gathered tokens: key (k_c, k_r) and value (v_c, v_r) from
     one decode of the code fields (unused reads are dead code)."""
     mu, gn, cd = _codes(lc, lg, lglut, lmu, tok, okt, T, npg, ch, 128, CM, SD, sd_ptr, 0, x)
-    ix = _ref_idx(lc, lp2, lp3, tok, okt, lev, T, ch, 128, NPL, CM, SD, sd_ptr, 0, x)
+    ix = _ref_idx(lc, lp2, lp3, tok, okt, lev, T, ch, 128, NPL, CM, SD, sd_ptr, 0, x, RIX, xr)
     m2 = okt[:, None]
     k_c = (mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)
     k_r = (mu + gn * tl.load(lrk + ix, mask=m2, other=0.0, cache_modifier=CM)).to(tl.float16)
@@ -1171,10 +1176,10 @@ def _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, ch, 
 
 @triton.jit
 def _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR: tl.constexpr,
-              NPL: tl.constexpr, SD: tl.constexpr = False, sd_ptr=None, x=None):
+              NPL: tl.constexpr, SD: tl.constexpr = False, sd_ptr=None, x=None, RIX: tl.constexpr = False, xr=None):
     """Coarse and refined reads of the RoPE key of the gathered tokens."""
     rmu_, rgn, rcd = _codes(rc, rg, rglut, rmu, tok, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, x)
-    rix = _ref_idx(rc, rp2, rp3, tok, okt, lev, T, 0, DR, NPL, CD, SD, sd_ptr, 9, x)
+    rix = _ref_idx(rc, rp2, rp3, tok, okt, lev, T, 0, DR, NPL, CD, SD, sd_ptr, 9, x, RIX, xr)
     r_c = (rmu_ + rgn * _lv(rcd, R0, R1, R2, R3)).to(tl.float16)
     r_r = (rmu_ + rgn * tl.load(rlr + rix, mask=okt[:, None], other=0.0)).to(tl.float16)
     return r_c, r_r
@@ -1187,7 +1192,7 @@ def ref_fwd_k(ql_ptr, qr_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3, rg, rg
               H: tl.constexpr, HP: tl.constexpr, RS: tl.constexpr, NG: tl.constexpr, DL: tl.constexpr,
               DR: tl.constexpr, BN: tl.constexpr, NPL: tl.constexpr, MASS: tl.constexpr = False,
               uix_ptr=None, UIX: tl.constexpr = False, HOLDV: tl.constexpr = False, sd_ptr=None, cix_ptr=None,
-              SD: tl.constexpr = False, CIX: tl.constexpr = False):
+              SD: tl.constexpr = False, CIX: tl.constexpr = False, rix_ptr=None, RIX: tl.constexpr = False):
     """One program per refinement unit u (UIX: u = uix[program], the units of the rows a guard redo reads again) (RS heads: all H of row u, or head u // n of row u % n), over its listed
     tokens at their refined reads only (the page / band passes skip them, kernels._listed): the softmax part of the
     refined tokens with its own running max, mr = max s_r, lr = sum exp(s_r - mr), racc = sum exp(s_r - mr) v_r
@@ -1228,15 +1233,19 @@ def ref_fwd_k(ql_ptr, qr_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3, rg, rg
             xt = tl.load(cix_ptr + tok, mask=okt, other=0)
         else:
             xt = tok
+        if RIX:                                                     # refinement row of the token (kv.rix)
+            xr = tl.load(rix_ptr + tok, mask=okt, other=0)
+        else:
+            xr = tok
         r_c, r_r = _ref_rope(rc, rp2, rp3, rg, rglut, rmu, rlr, tok, okt, lev, T, npg, R0, R1, R2, R3, DR, NPL,
-                             SD, sd_ptr, xt)
+                             SD, sd_ptr, xt, RIX, xr)
         raw_c = tl.zeros([HP, BN], tl.float32)
         raw_r = tl.zeros([HP, BN], tl.float32)
         vh = ()
         for c in tl.static_range(NC):
             q = _ldr(ql_ptr, mrow, okg, c * 128, DL, 128)
             k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                          K0, K1, K2, K3, V0, V1, V2, V3, NPL, CD, SD, sd_ptr, xt)
+                                          K0, K1, K2, K3, V0, V1, V2, V3, NPL, CD, SD, sd_ptr, xt, RIX, xr)
             if HOLDV and not MASS:
                 vh = vh + (v_r,)
             if not MASS:
@@ -1266,7 +1275,7 @@ def ref_fwd_k(ql_ptr, qr_ptr, lc, lp2, lp3, lg, lglut, lmu, rc, rp2, rp3, rg, rg
                     v_r = vh[c]
                 else:
                     k_c, k_r, v_c, v_r = _ref_lat(lc, lp2, lp3, lg, lglut, lmu, lrk, lrv, tok, okt, lev, T, npg, c,
-                                                  K0, K1, K2, K3, V0, V1, V2, V3, NPL, CA, SD, sd_ptr, xt)
+                                                  K0, K1, K2, K3, V0, V1, V2, V3, NPL, CA, SD, sd_ptr, xt, RIX, xr)
                 new = new + (acc[c] * alpha[:, None] + _mm(pr16, v_r, USE_DOT),)
             acc = new
     if not MASS:
@@ -1456,6 +1465,13 @@ def _sd_kw(kv):
     (codec.MLAKV, chunk-major) launches the kernels as before."""
     sd, cix = getattr(kv, "sd", None), getattr(kv, "cix", None)
     return dict(sd_ptr=sd, cix_ptr=cix, SD=sd is not None, CIX=cix is not None)
+
+
+def _rix_kw(kv):
+    """ref_fwd_k's refinement-row map (kv.rix: int32 (T,) row of a listed token in the refinement planes, which then
+    hold the listed tokens' rows only; HgRT's host planes gathered per call, kv.ref_gather) or none."""
+    rix = getattr(kv, "rix", None)
+    return dict(rix_ptr=rix, RIX=rix is not None)
 
 
 def _no_sd(kv, what):
@@ -1735,6 +1751,8 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
         st = dict(need=[need[:, k].long().sum() for k in range(len(levels))],
                   per_level={lv: (llev == lv).sum() for lv in (1, 2)}, listed=(ltok >= 0).sum())
     lst = (lptr, ltok, llev, dict(st, list_slots=int(ltok.numel()), units=UR))
+    if getattr(kv, "ref_gather", None) is not None:     # HgRT: refinement rows of the listed tokens only (kv.rix)
+        kv.ref_gather(kv, ltok)
     if pair_mass:
         lst[3]["mass"] = torch.zeros(ltok.numel(), device=dev)
     return _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_REF, pu, UR, warps)
@@ -1806,7 +1824,7 @@ def _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_
     racc = o                                # the refined accumulator is written into o itself (no extra n x H x DL)
     rargs = (ql, qr_, *kv.args_ref(), ir, lptr, ltok, llev)
     rkw = dict(H=H, HP=cfg["HP"], RS=cfg["RS"], NG=kw["NG"], DL=DL, DR=kw["DR"], BN=BN_REF, NPL=kv.npl,
-               num_warps=warps, num_stages=1, HOLDV=REF_HOLDV, **_sd_kw(kv))
+               num_warps=warps, num_stages=1, HOLDV=REF_HOLDV, **_sd_kw(kv), **_rix_kw(kv))
     with _Span("ref"):
         ref_fwd_k[(UR,)](*rargs, lse_c, mr, lr, mlc, racc, n, kv.T, kv.K.X.mu.shape[1], scale, *kv.luts(), mr,
                          **rkw)
