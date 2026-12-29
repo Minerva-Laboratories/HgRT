@@ -290,6 +290,9 @@ def _glance_tk_cfg():
     HGRT_GLANCE_TK_HOLDV / _SKIP2 1 (default since 2026-12-29) | 0: refined values held over P V, pass-2 entry skip
         (the same values: bit-identical on 16 real 64K / 128K layer calls, mla_fwd 7-12 % faster together)
     HGRT_GLANCE_TK_SKIPC 0 (default) | 1: band tile-part skip (does not compile on Triton 3.x here)
+    HGRT_GLANCE_TK_BAND_SPLIT 1 (default since 2026-12-29) | 0: band_k reads page 0 through the coded part only and the
+        window through the exact part only, where the rule makes every included element of those tiles that kind
+        (kernels._band_split); modes 1 / 2 skip the window (the same values)
     HGRT_GLANCE_SEL_PREC x3 (default since 2026-12-25: the Pipeline's training default since perf/train 14372aa, the
         selection passes at fp32-level logits from fp16 lo parts, so the compressed prefill selects what training
         selects; user decision 2026-12-25: inference and training agree) | fp16 (option: HgRT's read before, fp16
@@ -302,6 +305,7 @@ def _glance_tk_cfg():
     GK.LIST_STATS = on("HGRT_GLANCE_TK_STATS")
     GK.GUARD_REDO = os.environ.get("HGRT_GLANCE_TK_GUARD", "rows")
     GK.BAND_SKIPC = on("HGRT_GLANCE_TK_SKIPC")
+    GK.BAND_SPLIT = on("HGRT_GLANCE_TK_BAND_SPLIT", "1")
     GK.REF_HOLDV = on("HGRT_GLANCE_TK_HOLDV", "1")
     PB.SKIP2 = on("HGRT_GLANCE_TK_SKIP2", "1")
     GK.SEL_PREC = os.environ.get("HGRT_GLANCE_SEL_PREC", "x3")
@@ -1185,7 +1189,45 @@ class PackedMercuriusEngine:
                 ("hn", (C, self.H), BF16), ("y1", (C * n1,), BF16), ("g", (C * max(d["gates"].N for d in gdn),), BF16),
                 ("z", (C * max(d["z"].N for d in gdn),), BF16), ("o", (C * no,), BF16), ("gu", (C * 2 * F2,), BF16),
                 ("act", (C * F2,), BF16), ("qr", (C, 16, 64), f32), ("ql", (C * 16 * rmax,), f32),
-                ("olat", (C * 16 * rmax,), f32)]
+                ("olat", (C * 16 * rmax,), f32)] + self._pf_hrec_shape() + self._pf_tkws_shape(C)
+
+    def _pf_tkws_shape(self, C):
+        """the block prefill read's per-call workspace (glance_tk.kernels.WS, _Ws), sized from the settings alone: the
+        decoded segment scratch (+ the keys' lo parts), the listed bitmap, the refinement lists (bound: every row's
+        need at the largest budget of its largest kept set + page 0, ties included) + 1/8 of that for boundary
+        candidates, the listed-token refinement rows and their maps (every token of Tmax), the plane-1 slot map
+        (memory mode). Fixed bytes per prefill instead of per-call allocations whose sizes grow with T."""
+        g = getattr(self, "glance", None)
+        if not g or getattr(self, "g_NP", None) is None or GLANCE_PF_READ != "block":
+            return []
+        from .glance_tk import pages_block as PB
+        mla = [d for d in self.layers if d["kind"] == "mla"]
+        rmax, NG = max(d["r"] for d in mla), max(d["G"] for d in mla)
+        NP, Tm = self.g_NP, self.g_NP * 128
+        al = lambda b: -(-b // 256) * 256
+        R = min(PB.SEG_TOKENS, Tm)
+        scr = al(R * (rmax + 64) * 2) * 2 + al(R * rmax * 2) + al(R * NG * 4)
+        UR = C                                             # refinement units: refsel "mean" (one per row, all heads)
+        xm = al(UR * -(-Tm // 32) * 4)
+        mk = min(NP, max(1, math.ceil(g["keep"] * NP))) + 1
+        fmax = max([f for f in self.g_f if f > 0] or [0.0])
+        NL = UR * math.ceil(fmax * ((mk + 4) * 128 + 128))
+        lists = al(NL * 4) + al(NL) + 3 * al(max(1, NL // 8) * 4)
+        ref = al(Tm) + al(Tm * 4) + al(Tm * (rmax // 4)) + al(Tm * 16)
+        cix = al(Tm * 4) if g.get("mode") == "memory" else 0
+        return [("tkws", (scr + xm + lists + ref + cix + 64 * 256,), torch.uint8)]
+
+    def _pf_hrec_shape(self):
+        """memory mode, pf_store "prefetch": the prefill's VRAM copy of one MLA layer's page records (every page of
+        Tmax at the largest latent rank's record size): a fixed buffer sized from the settings, reused by every layer
+        call (_glance_rec_prefetch)"""
+        g = getattr(self, "glance", None)
+        if not g or g.get("mode") != "memory" or g.get("pf_store", "prefetch") != "prefetch" or \
+                getattr(self, "g_NP", None) is None:
+            return []
+        from . import glance_mla as gm
+        rb = max(gm.rec_bytes(d["r"]) for d in self.layers if d["kind"] == "mla")
+        return [("hrec", (self.g_NP * rb,), torch.uint8)]
 
     @staticmethod
     def _floats(n, dt):
@@ -1257,6 +1299,8 @@ class PackedMercuriusEngine:
         ovb = sum(4 * self._floats(math.prod(sh), dt) for k, sh, dt in shapes if k in self.PF_OVERLAY)
         reg = z(max(wsb, ovb), torch.uint8, zero=False)
         self.pf["ws"] = _Ws(reg[:wsb])
+        if "tkws" in self.pf:
+            self.pf["tkws"] = _Ws(self.pf["tkws"])
         o = 0
         for key, sh, dt in shapes:
             if key in self.PF_OVERLAY:
@@ -2015,6 +2059,22 @@ class PackedMercuriusEngine:
             pk._WS, self._ws_arena = None, False
         if getattr(self, "_arena_own", False):              # GDN_COMMIT=recompute: release the prefill arena
             self.pf, self.slot_arena, self._arena_own = None, None, False
+            # the block read's per-call objects (store, lists, index) can sit in reference cycles; views of the arena
+            # they hold (workspace takes) would keep the whole arena alive until the next cyclic gc (seen: +0.5 GiB
+            # decode VRAM at 128K, run-dependent). Collect them once here, at decode start.
+            import gc
+            if os.environ.get("HGRT_ARENA_DEBUG"):
+                a0 = torch.cuda.memory_allocated()
+                gc.set_debug(gc.DEBUG_SAVEALL)
+                n = gc.collect()
+                from collections import Counter
+                top = Counter(type(o).__name__ for o in gc.garbage).most_common(12)
+                gc.garbage.clear()
+                gc.set_debug(0)
+                print(f"[arena] gc collected {n}; alloc {a0 / 2**30:.3f} -> "
+                      f"{torch.cuda.memory_allocated() / 2**30:.3f} GiB; {top}", flush=True)
+            else:
+                gc.collect()
             torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------------------------------------ exact_offload
@@ -2869,7 +2929,36 @@ class PackedMercuriusEngine:
             del e_, quad
         torch.backends.cuda.matmul.allow_tf32 = tf32_was
 
-    def _glance_tk_store(self, d, T, psel=None):
+    def _glance_rec_prefetch(self, d, T):
+        """memory mode, pf_store "prefetch" (default): the host page records of every summarised page < T copied
+        (cudaMemcpyAsync, one contiguous range) into the prefill's fixed record buffer on a side stream, issued before
+        the base lse and the selection so the copy runs under them -> (buffer (npg, RB), event, npg) or None. The block
+        read of a chunk touches the union of its rows' selected pages, measured at 92-99 % of the pages (64K and 128K,
+        every MLA layer but the first, 73 %): the union gather was a per-call copy of about every record that nothing
+        overlapped. The bytes copied per call stay O(T) (the records live on the host in memory mode); their time is
+        hidden. The kernels read the same bytes through kv.cix."""
+        if self.glance.get("mode") != "memory" or self.glance.get("pf_store", "prefetch") != "prefetch":
+            return None
+        npg = min(T // 128, max(0, int(d["g_nsum"])))
+        if not npg:
+            return None
+        RB = d["g_hrec"].shape[1]
+        pf = getattr(self, "pf", None)
+        a = pf.get("hrec") if pf is not None else None
+        if a is None or a.numel() < npg * RB:
+            raise RuntimeError(f"SparsePage prefill record buffer missing or too small ({npg} pages x {RB} B)")
+        buf = a[:npg * RB].view(npg, RB)
+        cs = getattr(self, "_g_cstream", None)
+        if cs is None:
+            cs = self._g_cstream = torch.cuda.Stream()
+        cs.wait_stream(torch.cuda.current_stream())          # the records written by this chunk's retire
+        with torch.cuda.stream(cs):
+            buf.copy_(d["g_hrec"][:npg], non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record(cs)
+        return buf, ev, npg
+
+    def _glance_tk_store(self, d, T, psel=None, pre=None, tw=None):
         """the layer's codes as a strided store of the training kernels (glance_tk.kernels.code_strides, MLAKV's interface:
         K / V / KR fields, the LUTs with their shrinkage, per-chunk gain tables, rotated block means (nch, T / 128, W))
         for tokens < T, read IN PLACE: compute mode the token-major planes (no copy); memory mode the host page records
@@ -2889,8 +2978,14 @@ class PackedMercuriusEngine:
         if self.glance["mode"] == "memory":
             npg = min(T // 128, max(0, int(d["g_nsum"])))
             RB = d["g_hrec"].shape[1]
-            cix = torch.zeros(T, device=DEV, dtype=torch.int32)
-            if npg and psel is not None and self.glance.get("pf_store", "union") == "union":
+            cix = (tw.take(T, dtype=torch.int32) if tw is not None else torch.empty(T, device=DEV, dtype=torch.int32)).zero_()
+            if pre is not None:                                 # pf_store "prefetch": every record, copied ahead
+                buf, ev, npp = pre
+                assert npp == npg, (npp, npg)
+                torch.cuda.current_stream().wait_event(ev)
+                rec = buf.view(-1)
+                cix[d["g_tmap"][:npg * 128].long()] = torch.arange(npg * 128, device=DEV, dtype=torch.int32)
+            elif npg and psel is not None and self.glance.get("pf_store", "prefetch") == "union":
                 # only the records some row of this block reads (page 0 and the selected pages), gathered zero-copy from
                 # pinned host; a token's record is found through cix, so the kernels read the same bytes
                 use = torch.zeros(npg, dtype=torch.bool, device=DEV)
@@ -2913,7 +3008,7 @@ class PackedMercuriusEngine:
                     cix[d["g_tmap"][:npg * 128].long()] = torch.arange(npg * 128, device=DEV, dtype=torch.int32)
             g16 = rec[128 * (L + 16):].view(torch.int16)
             h = lambda key: d[key][:T].to(DEV, non_blocking=True)
-            c2, r2, c3, r3, gat = self._glance_tk_ref(d, T, cb6, h)
+            c2, r2, c3, r3, gat = self._glance_tk_ref(d, T, cb6, h, tw)
             lat = ((RB, L, 32), (RB // 2, nch, 1))
             rop = ((RB, 16, 0), (RB // 2, 1, 0))
             cc = _RecView(rec, cix, lat[0], 32, nch)
@@ -2932,7 +3027,8 @@ class PackedMercuriusEngine:
                 c3, r3 = (d["g_c3"], d["g_r3"]) if cb6 else (None, None)
                 gat = None
             else:
-                c2, r2, c3, r3, gat = self._glance_tk_ref(d, T, cb6, lambda key: d[key][:T].to(DEV, non_blocking=True))
+                c2, r2, c3, r3, gat = self._glance_tk_ref(d, T, cb6, lambda key: d[key][:T].to(DEV, non_blocking=True),
+                                                          tw)
             lat = ((128 * L, L, 32), (128 * nch, nch, 1))
             rop = ((128 * 16, 16, 0), (128, 1, 0))
         key = "g_tk_sd"                                                     # constant per layer and mode
@@ -2952,7 +3048,7 @@ class PackedMercuriusEngine:
             kv.ref_gather = gat              # called as ref_gather(kv, ltok): no kv -> closure -> kv cycle
         return kv
 
-    def _glance_tk_ref(self, d, T, cb6, h):
+    def _glance_tk_ref(self, d, T, cb6, h, tw=None):
         """the block read's refinement planes when they sit in pinned host memory -> (c2, r2, c3, r3, gather).
         PF_REF "copy" (or CB6): the rows of every token < T copied for this layer call (gather None). "listed": nothing
         copied here; mla_fwd calls gather(kv, ltok) once its lists are built, which reads the rows of the listed tokens
@@ -2970,14 +3066,15 @@ class PackedMercuriusEngine:
         hc2, hr2 = d["g_c2"], d["g_r2"]
 
         def gather(kv, ltok):
-            cnt = torch.zeros(kv.T, device=DEV, dtype=torch.int8)
+            new = lambda *sh, dt: tw.take(*sh, dtype=dt) if tw is not None else torch.empty(*sh, device=DEV, dtype=dt)
+            cnt = new(kv.T, dt=torch.int8).zero_()
             _mark_tokens(ltok, cnt)                       # in place: no index copies of the lists (12 B / entry before)
             tok = cnt.nonzero().squeeze(1)                                         # sorted (one host sync)
             U = tok.numel()
-            rix = torch.zeros(kv.T, device=DEV, dtype=torch.int32)
+            rix = new(kv.T, dt=torch.int32).zero_()
             rix[tok] = torch.arange(U, device=DEV, dtype=torch.int32)
-            c2g = torch.empty(max(U, 1), L, device=DEV, dtype=torch.uint8)
-            r2g = torch.empty(max(U, 1), 16, device=DEV, dtype=torch.uint8)
+            c2g = new(max(U, 1), L, dt=torch.uint8)
+            r2g = new(max(U, 1), 16, dt=torch.uint8)
             gx = gm.gext()
             gx.gather_rows(hc2, tok, c2g)
             gx.gather_rows(hr2, tok, r2g)
@@ -3078,11 +3175,14 @@ class PackedMercuriusEngine:
         else:                                                     # chunk-start rule
             npg = max(0, (c0 - 128) // 128)
             lo = npg * 128
+        T = -(-(c0 + M) // 128) * 128
+        pre = self._glance_rec_prefetch(d, T)          # memory mode: the records' copy overlaps blse + the selection
         blse = self._glance_pf_blse(d, qr, ql, M, c0, row)
         psel = self._glance_pf_select(d, qr, ql, M, c0, blse, row)
         del blse
-        T = -(-(c0 + M) // 128) * 128
-        kv = self._glance_tk_store(d, T, psel)
+        tw = self.pf.get("tkws") if getattr(self, "pf", None) is not None else None
+        t0 = tw.mark() if tw is not None else 0
+        kv = self._glance_tk_store(d, T, psel, pre, tw)
         ws = self._pf_ws()
         w0 = ws.mark()
         # queries rotated as the decode path does (q_rope @ R64^T, q_lat per 128 @ R^T), into the workspace
@@ -3120,15 +3220,23 @@ class PackedMercuriusEngine:
             cfg0 = dict(PB.CFG)
             for md in range(4):
                 PB.CFG[md] = (rb, PB.BN, PB.WARPS, PB.STAGES)
+        # the read's large buffers from the fixed workspace tkws, its output into ql's buffer (ql is not read again
+        # in this layer: its rotated and fp16 copies are the read's queries), then rotated straight into olat
+        GK.WS, GK.OUT = tw, ql
         try:
             o, _, _ = GK.mla_fwd(qlh, qrh, kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
                                  tmap=d["g_tmap"][:npg * 128].contiguous(), q_lo=q_lo)
+            del kv
+            torch.matmul(o.view(M, 16, r // 128, 128), self.f_R, out=olat.view(M, 16, r // 128, 128))
         finally:
+            GK.WS = GK.OUT = None
             if rb:
                 PB.CFG.clear()
                 PB.CFG.update(cfg0)
             ws.reset(w0)
-        olat.copy_((o.view(M, 16, r // 128, 128) @ self.f_R).view(M, 16, r))
+            if tw is not None:
+                tw.reset(t0)
+                self._tkws_stats = (tw.nbytes, tw.over)   # fixed bytes, takes past its end (allocated instead)
 
     def _glance_pf_attn(self, d, qr, ql, M, c0, olat):
         """the chunk's M prompt rows (positions c0 ..) through the Glance decode kernels in row blocks (compute mode: the

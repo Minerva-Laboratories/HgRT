@@ -21,7 +21,7 @@ PAGE = 128
 RANK = 8
 GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0,
               mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False,   # page selection only
-              cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="union",       # placement only
+              cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="prefetch",    # placement only
               s0="host")
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
@@ -51,8 +51,10 @@ CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 #   s0: "host" (default since 2026-12-28) | "vram": the summaries' subspace-iteration start (G x 128 x Da x 8 fp32 per
 #     latent rank: 27 MiB for Mercurius-0.5's three ranks), built on the GPU and kept in pinned host memory; the summary
 #     kernel copies a page's 8 x Da start into shared memory once per page (zero-copy, ~18 KB per page and group).
-#   pf_store (memory mode, "block" prefill read): "union" = a chunk copies only the records of the pages some row
-#     selected, into the page cache's buffer when they fit | "all" = every summarised page's record, a new buffer.
+#   pf_store (memory mode, "block" prefill read): "prefetch" (default since 2026-12-29) = every summarised page's
+#     record copied into a fixed prefill buffer on a side stream, issued before the selection (the copy is hidden; a
+#     chunk's union of selected pages is 92-99 % of them) | "union" = a chunk copies only the records of the pages some
+#     row selected, after the selection, into the page cache's buffer when they fit | "all" = every record, a new buffer.
 # summary_bits: 32 = fp32 summaries (today's training), 4 = "s4" (symmetric per vector, fp16 absmax scale).
 FILL = 3                                                            # memory mode: fill ring of 3 pages (384 tokens)
 KMEANS = dict(iters=8, rounds=4, seed=0, chunk=8192, m=16)        # selector.KMEANS
@@ -144,8 +146,8 @@ def glance_config(over=None):
     if g["mode"] not in ("compute", "memory") or g["summary_bits"] not in (32, 4) or not g["cache"] >= 1:
         raise ValueError(f"glance read: mode compute | memory, summary_bits 32 | 4, cache >= 1, got {g}")
     if int(g["cache_pages"]) < 0 or g["summaries"] not in ("vram", "host") or g["refine"] not in ("vram", "host") or \
-            g["qstats"] not in ("vram", "host") or g["pf_store"] not in ("union", "all") or g["s0"] not in ("vram", "host"):
-        raise ValueError(f"glance read: cache_pages >= 0, summaries / refine / qstats vram | host, pf_store union | all, got {g}")
+            g["qstats"] not in ("vram", "host") or g["pf_store"] not in ("prefetch", "union", "all") or g["s0"] not in ("vram", "host"):
+        raise ValueError(f"glance read: cache_pages >= 0, summaries / refine / qstats vram | host, pf_store prefetch | union | all, got {g}")
     if g["summaries"] == "host" and g["summary_bits"] != 4:
         raise ValueError("glance read: summaries='host' stores 4-bit summaries (summary_bits=4)")
     R, rb = int(g["share_rows"]), int(g["share_rb"])
