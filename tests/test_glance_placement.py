@@ -34,7 +34,7 @@ def test_maxm_does_not_override_the_budget():
 def test_placement_option_checks():
     g = gm.glance_config()
     assert (g["cache_pages"], g["summaries"], g["refine"], g["qstats"], g["pf_store"]) == \
-        (0, "vram", "vram", "host", "union")
+        (0, "vram", "host", "host", "union")
     assert g["s0"] == "host"
     for bad in ({"cache_pages": -1}, {"summaries": "nvme"}, {"refine": "x"}, {"qstats": "x"}, {"pf_store": "x"}, {"s0": "x"},
                 {"summaries": "host"}):                          # host summaries need summary_bits = 4
@@ -44,7 +44,7 @@ def test_placement_option_checks():
 
 
 ARMS = {
-    "reference": {"mode": "compute", "qstats": "vram", "s0": "vram"},
+    "reference": {"mode": "compute", "qstats": "vram", "s0": "vram", "refine": "vram"},
     "compute_host": {"mode": "compute", "refine": "host", "summaries": "host"},
     "memory_all": {"mode": "memory", "cache": 100, "pf_store": "all"},
     "memory_min": {"mode": "memory", "cache": 1, "summaries": "host"},

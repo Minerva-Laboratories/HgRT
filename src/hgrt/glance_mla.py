@@ -21,7 +21,7 @@ PAGE = 128
 RANK = 8
 GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0,
               mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False,   # page selection only
-              cache_pages=0, summaries="vram", refine="vram", qstats="host", pf_store="union",       # placement only
+              cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="union",       # placement only
               s0="host")
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
@@ -45,7 +45,8 @@ CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 #     "rows" prefill read are served in groups of (budget // kept set) rows when the budget is below NP. compute <- NP ..
 #     kept set -> least VRAM.
 #   summaries: "vram" | "host" (4-bit summaries in pinned host memory, read by the score kernel over PCIe each row).
-#   refine (compute mode): "vram" | "host" (the refinement planes in pinned host memory, as memory mode's).
+#   refine (compute mode): "host" (default since 2026-12-28: the refinement planes in pinned host memory, as memory
+#     mode's; measured -159 MiB decode VRAM at 128K, decode 26.02 vs 26.16 tok/s, bit-identical) | "vram".
 #   qstats: "host" (the clustering query statistics move to host memory once the layout is built) | "vram".
 #   s0: "host" (default since 2026-12-28) | "vram": the summaries' subspace-iteration start (G x 128 x Da x 8 fp32 per
 #     latent rank: 27 MiB for Mercurius-0.5's three ranks), built on the GPU and kept in pinned host memory; the summary

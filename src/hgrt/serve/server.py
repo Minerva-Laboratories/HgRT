@@ -445,8 +445,8 @@ def main(argv=None):
                          "below the kept set)")
     ap.add_argument("--glance-summaries", choices=["vram", "host"], default="vram",
                     help="page summaries on the GPU (default) or in pinned host memory (4-bit summaries only)")
-    ap.add_argument("--glance-refine", choices=["vram", "host"], default="vram",
-                    help="compute mode: refinement planes on the GPU (default) or in pinned host memory (memory mode: "
+    ap.add_argument("--glance-refine", choices=["vram", "host"], default="host",
+                    help="compute mode: refinement planes in pinned host memory (default) or on the GPU (memory mode: "
                          "always host)")
     ap.add_argument("--fovea-ir", choices=["fp32", "fp16"], default="fp32",
                     help="kv foveakv: storage of the per-token 1 / rms: fp32 (as trained; default) or fp16 (HgRT 0.3.1)")
