@@ -285,8 +285,9 @@ def _glance_tk_cfg():
     """HgRT's settings of the vendored training read (glance_tk), once per process:
     HGRT_GLANCE_TK_STATS 0 (default) | 1: mla_fwd's list counts stay 0-d GPU tensors (HgRT reads none: no host syncs)
     HGRT_GLANCE_TK_GUARD rows (default) | all: a tripped combine guard reads again only the bad units' rows
-    HGRT_GLANCE_TK_SKIPC / _HOLDV / _SKIP2 0 (default) | 1: band tile-part skip, refined values held over P V, pass-2
-        entry skip (each the same values; speed A/B, glance_opt jobs)
+    HGRT_GLANCE_TK_HOLDV / _SKIP2 1 (default since 2026-12-29) | 0: refined values held over P V, pass-2 entry skip
+        (the same values: bit-identical on 16 real 64K / 128K layer calls, mla_fwd 7-12 % faster together)
+    HGRT_GLANCE_TK_SKIPC 0 (default) | 1: band tile-part skip (does not compile on Triton 3.x here)
     HGRT_GLANCE_SEL_PREC x3 (default since 2026-12-25: the Pipeline's training default since perf/train 14372aa, the
         selection passes at fp32-level logits from fp16 lo parts, so the compressed prefill selects what training
         selects; user decision 2026-12-25: inference and training agree) | fp16 (option: HgRT's read before, fp16
@@ -299,8 +300,8 @@ def _glance_tk_cfg():
     GK.LIST_STATS = on("HGRT_GLANCE_TK_STATS")
     GK.GUARD_REDO = os.environ.get("HGRT_GLANCE_TK_GUARD", "rows")
     GK.BAND_SKIPC = on("HGRT_GLANCE_TK_SKIPC")
-    GK.REF_HOLDV = on("HGRT_GLANCE_TK_HOLDV")
-    PB.SKIP2 = on("HGRT_GLANCE_TK_SKIP2")
+    GK.REF_HOLDV = on("HGRT_GLANCE_TK_HOLDV", "1")
+    PB.SKIP2 = on("HGRT_GLANCE_TK_SKIP2", "1")
     GK.SEL_PREC = os.environ.get("HGRT_GLANCE_SEL_PREC", "x3")
     assert GK.GUARD_REDO in ("rows", "all") and GK.SEL_PREC in ("fp16", "x3")
     _TK_SET = True
