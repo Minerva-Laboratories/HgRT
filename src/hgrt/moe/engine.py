@@ -78,7 +78,10 @@ class MoeConfig:
     host_prealloc: bool = True       # the fixed pool's buffers are allocated (and faulted in) at startup, so its memory is
                                      # taken once and does not grow while decoding (off with the adaptive pool)
     host_policy: str = "lfuh"        # default since the 2026-12-27 decode gate (32 host slots, 4 prompts, same tokens):
-    prefetch: int = 4                # plain 9.09 / k=2 spec 9.95 tok/s vs heat + prefetch 8: 7.19 / 7.07
+    prefetch: int = 16               # candidates per later layer (with prefetch_min_precision, the gate picks among them);
+                                     # 12-29 laptop GPU, h24: gated 16 98.0 / 96.8 ms vs ungated 4 101.7 / 101.1, same
+                                     # greedy tokens and logits.  (12-27: plain 9.09 / k=2 spec 9.95 tok/s vs heat +
+                                     # prefetch 8: 7.19 / 7.07)
                                      # (next layer's predicted experts read ahead; 0 = off)
     host_decay: float = 0.99         # host_policy "lfuh" (LFU with history): decay per token
     cancel_prefetch: bool = True     # prefetches no token used are cancelled while still queued (never read)
@@ -89,9 +92,9 @@ class MoeConfig:
     prefetch_sched: str = ""         # experts read ahead per distance, e.g. "8,4" (next layer 8, the one after 4);
                                      # "" = `prefetch` at each of `prefetch_depth` distances
     prefetch_revise: bool = False    # a nearer prediction of a layer drops its queued reads that it no longer names
-    prefetch_min_precision: float = 0.0  # > 0: of each distance's predictions read only those whose running hit
+    prefetch_min_precision: float = 0.45  # > 0: of each distance's predictions read only those whose running hit
                                      # precision (predictor rank x the expert's use history) is at least this
-    io_inflight: int = 8             # expert records being read at once (the loader's threads); the drive is saturated
+    io_inflight: int = 2             # expert records being read at once (the loader's threads); the drive is saturated
                                      # by about one, and a demand read waits behind those already started
     cpu_threads: int = 4             # expert tasks ("ggml") or kernel threads ("vnni")
     direct: bool = True              # O_DIRECT reads (False: through the page cache)

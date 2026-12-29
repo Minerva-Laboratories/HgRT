@@ -322,3 +322,11 @@ def test_reader_reserve_and_uniform_spans(table):
         r.release(rec)
     assert {k: len(v) for k, v in r.free.items()} == before
     r.close()
+
+
+def test_read_ahead_defaults():
+    """the 12-29 laptop gate: gated read-ahead (16 candidates, precision >= 0.45, 2 reads in flight), 2.5 GB pool"""
+    from hgrt.moe.engine import MoeConfig
+    mc = MoeConfig()
+    assert (mc.prefetch, mc.prefetch_min_precision, mc.io_inflight, mc.host_pool_gb, mc.host_slots) == (16, 0.45, 2, 2.5, -1)
+    assert mc.prefetch_counts() == [16]

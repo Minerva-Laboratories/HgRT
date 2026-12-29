@@ -438,15 +438,15 @@ def main(argv=None):
     ap.add_argument("--vram-slots", type=int, default=-1)
     ap.add_argument("--cpu-kernel", choices=["ggml", "vnni"], default="ggml")
     ap.add_argument("--cpu-threads", type=int, default=4)
-    ap.add_argument("--prefetch", type=int, default=4, help="experts of the next layer read ahead (its router on this "
+    ap.add_argument("--prefetch", type=int, default=16, help="experts of the next layer read ahead (its router on this "
                     "layer's MoE input); 0: off")
     ap.add_argument("--prefetch-sched", default="", help="experts read ahead per distance, e.g. 8,4 (default: --prefetch "
                     "at distance 1)")
-    ap.add_argument("--prefetch-min-precision", type=float, default=0.0,
+    ap.add_argument("--prefetch-min-precision", type=float, default=0.45,
                     help="> 0: read only predictions whose running hit rate (rank x use history x distance) is at least "
                          "this (0: the first --prefetch)")
     ap.add_argument("--prefetch-revise", action="store_true", help="nearer predictions drop queued reads they no longer name")
-    ap.add_argument("--io-inflight", type=int, default=8, help="expert records read at once")
+    ap.add_argument("--io-inflight", type=int, default=2, help="expert records read at once")
     ap.add_argument("--no-sparsepage", action="store_true", help="read every page (default: the top --keep of them)")
     ap.add_argument("--no-foveakv", action="store_true", help="16-bit K/V reads (needs --no-sparsepage for GQA group 8)")
     ap.add_argument("--keep", type=float, default=0.2, help="SparsePage: fraction of the 128-token pages read")

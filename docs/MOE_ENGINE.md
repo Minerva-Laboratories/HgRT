@@ -52,7 +52,8 @@ The aim is about 6 GB of host memory in all, so other programs keep their share.
 |---|---|---|
 | `--ctx` | 16384 | context length |
 | `--vram-slots` | -1 | experts per layer in VRAM (-1: from the free VRAM) |
-| `--host-slots` | 72 | experts per layer in host memory |
+| `--host-pool-gb` | 2.5 | host expert pool in GB, allocated at startup (76.4 MB per expert slot across the 40 layers: 2.5 GB = 32 per layer). Measured on the 6 GB / 14 GB laptop: NVMe misses halve about every 2.9 GB of pool (fit over 1.8-9.8 GB). Advice: 2.5 GB next to normal use on a 14 GB machine; 3.5 GB or more when about 8 GB of RAM is free; 4.6-7 GB on 32 GB machines |
+| `--host-slots` | - | experts per layer in host memory, overriding `--host-pool-gb` |
 | `--host-floor-gb` | 0 | > 0: adaptive host pool keeping this much memory available |
 | `--cpu-kernel`, `--cpu-threads` | `ggml`, 4 | CPU experts: ggml's kernels or the VNNI kernel (falls back to ggml on CPUs without AVX-512 VNNI or for other quant types) |
 | `--keep`, `--exact-read` | 0.2, 1024 | fraction of KV pages read per step; exact attention up to this context |
@@ -60,9 +61,9 @@ The aim is about 6 GB of host memory in all, so other programs keep their share.
 | `--kv-mem`, `--mem-cache` | off, 1.5 | KV code planes in pinned host memory, VRAM page cache size |
 | `--kv-tier`, `--tier-dir`, `--tier-host`, `--tier-margin` | off, -, 6.0, 0.5 | KV storage tier under memory mode |
 | `--prefill-chunk` | 512 | tokens per expert pass in the prefill |
-| `--prefetch`, `--prefetch-sched` | 4, - | experts read ahead from the next layer's router (per distance with `--prefetch-sched`, e.g. `16,16`) |
-| `--prefetch-min-precision` | 0 | > 0: read only predictions whose running hit rate (rank x use history x distance) is at least this |
-| `--prefetch-revise`, `--io-inflight` | off, 8 | nearer predictions drop queued reads they no longer name; expert records read at once |
+| `--prefetch`, `--prefetch-sched` | 16, - | experts read ahead from the next layer's router (per distance with `--prefetch-sched`, e.g. `16,16`) |
+| `--prefetch-min-precision` | 0.45 | > 0: read only predictions whose running hit rate (rank x use history x distance) is at least this |
+| `--prefetch-revise`, `--io-inflight` | off, 2 | nearer predictions drop queued reads they no longer name; expert records read at once |
 | `--mtp DIR`, `--mtp-k` | off, `auto` | drafted decoding with the MTP head |
 | `--yarn` | 0 | static YaRN factor for contexts past 262,144 |
 | `--preset lowmem` | - | see above |
@@ -75,6 +76,7 @@ Qwen3.6-35B-A3B Q4_K_M. Other machines give other absolute numbers.
 | measurement | setup | result |
 |---|---|---|
 | expert reads | 953 missed records (1.82 GB) from 32 tokens' routes, same order | mmap page faults 0.88 GB/s; `O_DIRECT`, one layer's misses in flight 1.9-2.0 GB/s; 16 layers in flight 2.3 GB/s |
+| decode, read-ahead and host pool (2026-12-29, GPU) | 4096-token prefill (pg19), 80 greedy steps after 16, VRAM 28 slots, 2 CPU threads under a 150 % CPU quota, SparsePage 0.2 + FoveaKV | 1.8 GB pool, prefetch 4: 101.7 / 101.1 ms (9.8 tok/s), 127 MB NVMe; gated read-ahead: 98.0 / 96.8 ms; 2.5 GB pool: 95.1 ms, gated 90.4 ms (11.1 tok/s), 112 MB; RSS 4.3 / 4.9 GB; VRAM peak 1.82 GiB; greedy tokens and logits identical in every arm |
 | read-ahead and host pool (2026-12-28, CPU replay of the Tiers code with real reads, GPU as measured sleeps) | routing trace, VRAM 28, prefetch 4 | host 24 / 32 / 48 / 64 slots: 90-93 / 83 / 74 / 67 ms per token, NVMe 122 / 103 / 75 / 56 MB; gated read-ahead (16 candidates, precision >= 0.45, 2 in flight) -5 ms at host 24, none at 48; depth 2 and earlier (attention-input) prediction no gain; perfect prediction bound 66 ms at host 24. Drive: 2.2 GB/s for three-slice expert reads, 2.95 GB/s for contiguous 1.8 MB records. |
 | CPU expert kernel, batch 1 | one call per ms, 6 random experts, layers 0 / 20 / 39 | ggml `vec_dot` 1 thread 112-118 µs per expert; VNNI 1 thread 57-66 µs, 2 threads 48-52 µs; outputs within 2e-6 of `vec_dot` |
 | decode | 32 host slots, 4 prompts, same tokens in both modes | plain 9.09 tok/s; drafted k = 2: 9.95 tok/s |
