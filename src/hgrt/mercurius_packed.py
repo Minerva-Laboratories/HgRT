@@ -186,10 +186,12 @@ PF_WS_MB = int(os.environ.get("HGRT_PF_WORKSPACE_MB", "128"))
                                # numbers on every machine, engine and call (before 2026-12-28: a quarter / third of free
                                # VRAM, which changed between the first and later prefills). Its large temporaries (coded
                                # logits, dense4 keys / values, page-score scratch) are carved from it.
-MTP_WINDOW = int(os.environ.get("HGRT_MTP_WINDOW", "0"))   # MTP FoveaKV cache window (tokens, multiple of 128; 0 = the
-                               # whole context): drafts read the first block + the last MTP_WINDOW tokens. Output unchanged
-                               # (drafts are verified); acceptance may change. VRAM: 592 B / token of the MTP cache bounded
-                               # by the window (engine mtp_fovea={"window": W})
+MTP_WINDOW = int(os.environ.get("HGRT_MTP_WINDOW", "16384"))   # MTP FoveaKV cache window (tokens, multiple of 128;
+                               # 0 = the whole context, the behaviour before 2026-12-29): drafts read the first block + the
+                               # last MTP_WINDOW tokens. Output unchanged (drafts are verified). Measured (PG-19, greedy k 3,
+                               # 256 tokens): acceptance 157 / 294 (whole) vs 158 / 291 (16384) at 32K, 173 / 249 both at
+                               # 64K; MTP GPU memory 43.9 -> 12.3 MiB at 64K (592 B / token bounded by the window; engine
+                               # mtp_fovea={"window": W})
 MTP_WIN_SLACK = 4096           # rows past the window before the oldest blocks are dropped (one shift per 4,096 tokens)
 PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
@@ -572,8 +574,8 @@ class PackedMercuriusEngine:
         256K) or "foveakv" (zero-shot: FoveaKV's GQA cache, third_party/foveakv gpu.FoveaKV: 2-bit coarse plane of every
         token on the GPU, 2-bit refinement plane in pinned host memory, the hot_frac tokens refined, exact bf16 tail of
         128..255 tokens; gains on the fixed 10-bit log grid of foveakv_mla (nothing fitted). Drafts only: the verification is unchanged, so only the acceptance can move.
-        mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True), window (HGRT_MTP_WINDOW, default 0 =
-            the whole context; W > 0: the first block + the last W tokens, 592 B / token of GPU memory bounded by W).
+        mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True), window (HGRT_MTP_WINDOW, default 16384;
+            0 = the whole context; W > 0: the first block + the last W tokens, 592 B / token of GPU memory bounded by W).
         exact_offload (kv="exact" only; default False): the exact latent cache ([k_rope | c] bf16 per token and MLA layer)
         in pinned host memory, for contexts whose exact cache does not fit in VRAM (256K: 2.25 GiB). The prompt is
         prefilled segment-major (each run of layers up to an MLA layer over every chunk, with that layer's cache on the

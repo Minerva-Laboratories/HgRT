@@ -463,7 +463,7 @@ def main(argv=None):
                     help="the MTP head's KV cache: foveakv (default; zero-shot, ~0.15 GiB on the GPU at 256K) or bf16 (1 GiB)")
     ap.add_argument("--mtp-window", type=int, default=None,
                     help="mtp-kv foveakv: the MTP cache holds the first block + the last N tokens (multiple of 128; 0 = the "
-                         "whole context; default HGRT_MTP_WINDOW). Drafts only: the output is unchanged")
+                         "whole context; default HGRT_MTP_WINDOW, else 16384). Drafts only: the output is unchanged")
     ap.add_argument("--log", default=None, help="append every raw reply (JSON lines) to this file")
     ap.add_argument("--slots", type=int, default=2, help="slots reported by /props (requests share one cache)")
     a = ap.parse_args(argv)
