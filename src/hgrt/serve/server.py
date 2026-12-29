@@ -66,7 +66,7 @@ class Backend:
 
     def __init__(self, model, tmax, name, slots=2, kv="foveakv", glance=True, mtp=3, log=None, prefill=None, mtp_kv="foveakv",
                  depth="fixed", glance_opts=(("mode", "memory"), ("summary_bits", 4)), fovea_ir="fp32",
-                 fovea_code=None):
+                 fovea_code=None, mtp_window=None):
         self.log = log
         self.slots = slots
         from transformers import AutoTokenizer
@@ -81,6 +81,8 @@ class Backend:
                                             glance=dict(glance_opts or {}) if glance else False,
                                             fovea_code=fovea_code if kv == "foveakv" else None,
                                             fovea_prefill=prefill if kv == "foveakv" else None, mtp_kv=mtp_kv,
+                                            mtp_fovea=({"window": mtp_window} if mtp_window is not None and
+                                                       mtp_kv == "foveakv" else None),
                                             **({"fovea_ir": fovea_ir} if kv == "foveakv" else {}))
         from .session import PLD
         self.engine.capture(ks=tuple(range(mtp + 1)), extra=PLD if mtp > 0 else 0)   # + prompt-lookup blocks (HGRT_PLD)
@@ -459,6 +461,9 @@ def main(argv=None):
                          "at 4 bits)")
     ap.add_argument("--mtp-kv", choices=["foveakv", "bf16"], default="foveakv",
                     help="the MTP head's KV cache: foveakv (default; zero-shot, ~0.15 GiB on the GPU at 256K) or bf16 (1 GiB)")
+    ap.add_argument("--mtp-window", type=int, default=None,
+                    help="mtp-kv foveakv: the MTP cache holds the first block + the last N tokens (multiple of 128; 0 = the "
+                         "whole context; default HGRT_MTP_WINDOW). Drafts only: the output is unchanged")
     ap.add_argument("--log", default=None, help="append every raw reply (JSON lines) to this file")
     ap.add_argument("--slots", type=int, default=2, help="slots reported by /props (requests share one cache)")
     a = ap.parse_args(argv)
@@ -467,7 +472,7 @@ def main(argv=None):
     gopt = {"mode": a.glance_mode, "summary_bits": a.glance_summary_bits, "cache": a.glance_cache,
             "cache_pages": a.glance_cache_pages, "summaries": a.glance_summaries, "refine": a.glance_refine}
     be = Backend(a.model, a.tmax, a.name, a.slots, a.kv, a.glance, a.mtp, a.log, a.prefill, a.mtp_kv, a.depth, gopt,
-                 a.fovea_ir, a.kv_depth)
+                 a.fovea_ir, a.kv_depth, mtp_window=a.mtp_window)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
     print(f"hgrt serve: {a.name} on http://{a.host}:{a.port} (kv {a.kv}{'+glance' if be.engine.glance is not None else ''}, prefill {be.engine.fovea_prefill}, Tmax {be.engine.Tmax}, MTP k {a.mtp} {a.depth})", file=sys.stderr, flush=True)
     srv.serve_forever()

@@ -114,7 +114,7 @@ def _flags(e):
     f["x_read_B"] = getattr(e, "x_read_B", 0)
     c = e.mtp.get("fkv") if getattr(e, "mtp", None) is not None else None
     if c is not None:
-        f["mtp_fkv_n"] = [int(c.n), int(c.n_comp), int(getattr(c, "raw0", c.n_comp))]
+        f["mtp_fkv_n"] = [int(c.n), int(c.n_comp), int(getattr(c, "raw0", c.n_comp)), int(getattr(c, "off", 0))]
     return f
 
 
@@ -244,6 +244,8 @@ def load_state(e, path):
         f.n, f.n_comp = fl["mtp_fkv_n"][:2]
         if hasattr(f, "raw0"):
             f.raw0 = fl["mtp_fkv_n"][2]
+        if len(fl["mtp_fkv_n"]) > 3 and hasattr(f, "off"):
+            f.off = fl["mtp_fkv_n"][3]
     e.graphs = {}                                         # recaptured on the next decode step
     torch.cuda.synchronize()
     return {"bytes": man["bytes"], "tokens": n, "seconds": round(time.time() - t0, 3)}

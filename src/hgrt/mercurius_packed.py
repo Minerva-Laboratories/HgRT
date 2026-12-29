@@ -186,6 +186,11 @@ PF_WS_MB = int(os.environ.get("HGRT_PF_WORKSPACE_MB", "128"))
                                # numbers on every machine, engine and call (before 2026-12-28: a quarter / third of free
                                # VRAM, which changed between the first and later prefills). Its large temporaries (coded
                                # logits, dense4 keys / values, page-score scratch) are carved from it.
+MTP_WINDOW = int(os.environ.get("HGRT_MTP_WINDOW", "0"))   # MTP FoveaKV cache window (tokens, multiple of 128; 0 = the
+                               # whole context): drafts read the first block + the last MTP_WINDOW tokens. Output unchanged
+                               # (drafts are verified); acceptance may change. VRAM: 592 B / token of the MTP cache bounded
+                               # by the window (engine mtp_fovea={"window": W})
+MTP_WIN_SLACK = 4096           # rows past the window before the oldest blocks are dropped (one shift per 4,096 tokens)
 PF_TILE = 4096                 # compressed prefill: coded tokens expanded per tile (a multiple of the 128-token block)
 FOVEA_READS = ("designed", "0.3.1")
 FOVEA_PREFILLS = ("compressed", "exact", "dense4")
@@ -352,7 +357,7 @@ def _mtp_fovea(G, D, Tmax, over):
     fg = foveakv_gpu()
     if fg.D != D:
         raise ValueError(f"mtp_kv foveakv: head dim {D} vs the library's {fg.D}")
-    o = dict(k_frac=0.1, offload=True)
+    o = dict(k_frac=0.1, offload=True, window=MTP_WINDOW)
     unknown = set(over) - set(o)
     if unknown:
         raise ValueError(f"mtp_fovea: unknown keys {sorted(unknown)}")
@@ -360,9 +365,20 @@ def _mtp_fovea(G, D, Tmax, over):
     _, lo, spn = FIXED_GAIN
     nlev = 1 << FIXED_GAIN[0]
 
+    win = int(o["window"] or 0)
+    if win and (win % fg.BLK or win < 4 * fg.BLK):
+        raise ValueError(f"mtp_fovea window: a multiple of {fg.BLK}, at least {4 * fg.BLK} (0 = whole context), got {win}")
+    cap = min(Tmax, fg.BLK + win + MTP_WIN_SLACK) if win else Tmax
+
     class MtpFovea(fg.FoveaKV):
         def __init__(self):
-            super().__init__(G, Tmax, DEV, k_frac=o["k_frac"], offload=o["offload"])
+            super().__init__(G, cap, DEV, k_frac=o["k_frac"], offload=o["offload"])
+            # window (OPTION mtp_fovea window, HGRT_MTP_WINDOW): the cache holds the first block (sinks, as the library's
+            # layout) and the last `win` tokens; library row = position - off for positions >= off + BLK. When a write
+            # would pass the capacity, whole blocks behind the window are dropped by shifting the rows (_compact); a
+            # state saved before a shift is restored shifted (mtp_fovea_restore), or as an empty window when its encoded
+            # rows were dropped (drafts only: the output stays the verified tokens; acceptance may change)
+            self.win, self.off = win, 0
             self.kg8 = self.vg8 = None
             self.kg16 = torch.zeros(G, self.cap, dtype=torch.float16, device=DEV)
             self.vg16 = torch.zeros_like(self.kg16)
@@ -404,11 +420,53 @@ def _mtp_fovea(G, D, Tmax, over):
                                fg.BLK, self.k4, klev_f, self.v4, vlev_f)
             return pl.view(nbd, -1).sum(0), pacc.view(nbd, -1, D).sum(0)
 
+        def _compact(self, m):
+            """room for m more rows: keep the sinks (rows < BLK) and the last win tokens, whole blocks, encoded rows only"""
+            B = fg.BLK
+            if self.n + m <= self.cap:
+                return
+            s_ = max(B, (self.n + m - B - self.win) // B * B)          # first row kept after the sinks
+            s_ = min(s_, self.n_comp // B * B, self.raw0 // B * B)
+            if s_ <= B:
+                raise RuntimeError(f"MTP FoveaKV window: no room for {m} rows (n {self.n}, cap {self.cap})")
+            d_, n_ = s_ - B, self.n - s_
+            if not self.klo.is_cuda:                     # host planes: kernels queued before may still read them
+                torch.cuda.current_stream().synchronize()
+            for t in (self.khi, self.vhi, self.klo, self.vlo, self.kg16, self.vg16):
+                t[:, B:B + n_] = t[:, s_:s_ + n_].clone()
+            k_ = min(n_ // B + 1, self.kmu.shape[1] - s_ // B)        # block means (the partial block included)
+            for t in (self.kmu, self.vmu):
+                t[:, 1:1 + k_] = t[:, s_ // B:s_ // B + k_].clone()
+            self.n -= d_
+            self.n_comp -= d_
+            self.raw0 -= d_
+            self.off += d_
+
+        def reset_at(self, p):
+            """an empty window at position p (the sinks kept): rows [0, BLK) = the first block, raw tail = its rows"""
+            B = fg.BLK
+            if p < B or self.n_comp < B:
+                raise ValueError(f"MTP FoveaKV window reset at {p} (n_comp {self.n_comp})")
+            self.kraw[:B].copy_(self.kfirst)
+            self.vraw[:B].copy_(self.vfirst)
+            self.n, self.n_comp, self.raw0 = B, B, 0
+            self.off = p - B
+
     return MtpFovea()
 
 
 def _fkv_truncate(c, p):
     """drop cache positions >= p (only the unencoded tail can be dropped)."""
+    if getattr(c, "win", 0) and c.off:
+        if p - c.off < 128:                      # behind the window: an empty window there (sinks kept), or, below
+            if p >= 128:                         # the first block, the first rows as a fresh cache holds them
+                c.reset_at(p)
+                return
+            c.kraw[:p].copy_(c.kfirst[:p])
+            c.vraw[:p].copy_(c.vfirst[:p])
+            c.n, c.n_comp, c.raw0, c.off = p, 0, 0, 0
+            return
+        p -= c.off
     if p > c.n:
         raise ValueError(f"MTP FoveaKV cache: write at {p} past its length {c.n}")
     if p < c.n_comp:
@@ -430,6 +488,8 @@ def _fkv_append(c, k, v):
     i, M = 0, k.shape[0]
     while i < M:
         t = min(M - i, cap - (c.n - _fkv_raw0(c)))
+        if getattr(c, "win", 0):
+            c._compact(t)
         c.append(k[i:i + t], v[i:i + t])
         i += t
 
@@ -438,10 +498,21 @@ def mtp_fovea_state(c):
     """the MTP FoveaKV cache's mutable state (lengths and the raw tail; the codes below n_comp are positional)."""
     a = _fkv_raw0(c)
     return dict(n=c.n, n_comp=c.n_comp, raw0=a, kraw=c.kraw[:c.n - a].to("cpu", copy=True),
-                vraw=c.vraw[:c.n - a].to("cpu", copy=True))
+                vraw=c.vraw[:c.n - a].to("cpu", copy=True), off=getattr(c, "off", 0))
 
 
 def mtp_fovea_restore(c, s):
+    if getattr(c, "win", 0):
+        # rows below the state's n_comp are never re-encoded after it (writes only go forward of its position); a shift
+        # since the state moved them by d rows: the state's lengths less d, unless its encoded rows were dropped
+        d = c.off - s.get("off", 0)
+        if s.get("off", 0) == 0 and s["n_comp"] <= 128:     # only block 0 encoded: rows [0, BLK) never shift
+            c.off = 0
+        elif d < 0 or s["n_comp"] - d < 128 or s["raw0"] - d < 0:
+            c.reset_at(s["n"] + s.get("off", 0))
+            return
+        else:
+            s = dict(s, n=s["n"] - d, n_comp=s["n_comp"] - d, raw0=s["raw0"] - d)
     c.n, c.n_comp = s["n"], s["n_comp"]
     if hasattr(c, "raw0"):
         c.raw0 = s["raw0"]
@@ -500,7 +571,8 @@ class PackedMercuriusEngine:
         256K) or "foveakv" (zero-shot: FoveaKV's GQA cache, third_party/foveakv gpu.FoveaKV: 2-bit coarse plane of every
         token on the GPU, 2-bit refinement plane in pinned host memory, the hot_frac tokens refined, exact bf16 tail of
         128..255 tokens; gains on the fixed 10-bit log grid of foveakv_mla (nothing fitted). Drafts only: the verification is unchanged, so only the acceptance can move.
-        mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True).
+        mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True), window (HGRT_MTP_WINDOW, default 0 =
+            the whole context; W > 0: the first block + the last W tokens, 592 B / token of GPU memory bounded by W).
         exact_offload (kv="exact" only; default False): the exact latent cache ([k_rope | c] bf16 per token and MLA layer)
         in pinned host memory, for contexts whose exact cache does not fit in VRAM (256K: 2.25 GiB). The prompt is
         prefilled segment-major (each run of layers up to an MLA layer over every chunk, with that layer's cache on the

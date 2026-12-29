@@ -203,7 +203,9 @@ class Session:
                     out.append((t, 0, 128))
         if self.mtp:
             c = e.mtp.get("fkv")
-            if c is not None:
+            if c is not None and getattr(c, "win", 0):
+                pass                      # windowed MTP cache: rows move (off / gen); a restore checks them instead
+            elif c is not None:
                 for k in ("khi", "vhi", "klo", "vlo", "kg16", "vg16", "kg8", "vg8"):
                     t = getattr(c, k, None)
                     if isinstance(t, torch.Tensor) and t.dim() >= 2 and t.shape[1] >= c.cap:
@@ -220,7 +222,7 @@ class Session:
         """the first cache row a rollback to state p may rewrite (block-aligned): its encoder positions"""
         s = self.states[p]
         lo = min(p, s.get("f_enc", p))
-        if "mtp_fkv" in s:
+        if "mtp_fkv" in s and not s["mtp_fkv"].get("off", 0) and not getattr(self.e.mtp["fkv"], "win", 0):
             lo = min(lo, s["mtp_fkv"]["n_comp"])
         return lo // 128 * 128
 
