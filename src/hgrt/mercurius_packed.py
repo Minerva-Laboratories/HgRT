@@ -3218,14 +3218,15 @@ class PackedMercuriusEngine:
         if rb:                                                      # OPTION share_rb: rows per block-pass program
             from .glance_tk import pages_block as PB
             cfg0 = dict(PB.CFG)
-            for md in range(4):
+            for md in ((1, 2) if self.glance["rank_tiles_only"] else range(4)):
                 PB.CFG[md] = (rb, PB.BN, PB.WARPS, PB.STAGES)
         # the read's large buffers from the fixed workspace tkws, its output into ql's buffer (ql is not read again
         # in this layer: its rotated and fp16 copies are the read's queries), then rotated straight into olat
         GK.WS, GK.OUT = tw, ql
         try:
             o, _, _ = GK.mla_fwd(qlh, qrh, kv, ex, ir, psel, c0, d["D"] ** -0.5, budgets, levels, "mean",
-                                 tmap=d["g_tmap"][:npg * 128].contiguous(), q_lo=q_lo)
+                                 tmap=d["g_tmap"][:npg * 128].contiguous(), q_lo=q_lo,
+                                 band_rows=self.glance["band_rows"], rank_tiles_only=self.glance["rank_tiles_only"])
             del kv
             torch.matmul(o.view(M, 16, r // 128, 128), self.f_R, out=olat.view(M, 16, r // 128, 128))
         finally:

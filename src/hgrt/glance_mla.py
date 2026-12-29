@@ -20,11 +20,15 @@ from .foveakv_mla import _Phi, _cond_mean, _phi, gaussian_lloyd_max
 PAGE = 128
 RANK = 8
 GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_sigma=1.0,
-              mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, est_tf32=False,   # page selection only
+              mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, band_rows=0,
+              rank_tiles_only=False, est_tf32=False,
               cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="prefetch",    # placement only
               s0="host")
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
+# Optional share_rb=1 and band_rows=4 tiles for the 16-head MLA read change fp32
+# reduction order. rank_tiles_only=True confines the overrides to the histogram and list passes,
+# preserving the reference tiles for the normalizer and weighted sum. Zero tiles use the defaults.
 # READ-CHANGING OPTIONS (default off; the model was not trained with them -- A/B only):
 #   share_rows R > 1: the compressed prefill's rows share one page set per block of R consecutive rows (Mercurius-
 #     Pipeline selector.select_pages_shared, qat.kv.glance.share_rows: per-row sum-rule masses summed over the block's
@@ -151,8 +155,12 @@ def glance_config(over=None):
     if g["summaries"] == "host" and g["summary_bits"] != 4:
         raise ValueError("glance read: summaries='host' stores 4-bit summaries (summary_bits=4)")
     R, rb = int(g["share_rows"]), int(g["share_rb"])
-    if R < 0 or R == 1 or (R and 1024 % R) or rb < 0 or (rb and (not R or R % rb)):
-        raise ValueError(f"glance read: share_rows 0 or a divisor of 1024 > 1, share_rb 0 or a divisor of it, got {g}")
+    if R < 0 or R == 1 or (R and 1024 % R) or rb < 0 or (rb > 1 and (not R or R % rb)):
+        raise ValueError(f"glance read: share_rows 0 or a divisor of 1024 > 1, share_rb 0, 1 or a divisor of it, got {g}")
+    if not isinstance(g["rank_tiles_only"], bool):
+        raise ValueError("glance read: rank_tiles_only must be boolean")
+    if type(g["band_rows"]) is not int or g["band_rows"] not in (0, 2, 4):
+        raise ValueError("glance read: band_rows must be 0, 2 or 4")
     return g
 
 

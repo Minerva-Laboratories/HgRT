@@ -31,10 +31,25 @@ def test_maxm_does_not_override_the_budget():
     assert (mk, C, g) == (219, 223, 1)
 
 
+def test_prefill_tiles_are_opt_in():
+    default = gm.glance_config()
+    assert (default["share_rb"], default["band_rows"]) == (0, 0)
+    assert default["rank_tiles_only"] is False
+    cfg = gm.glance_config(dict(share_rb=1, band_rows=4, rank_tiles_only=True))
+    assert cfg["rank_tiles_only"] and cfg["share_rows"] == 0
+    for key, value in (("share_rb", 1), ("band_rows", 2), ("band_rows", 4)):
+        cfg = gm.glance_config({key: value})
+        assert cfg[key] == value and cfg["share_rows"] == 0
+    for bad in ({"share_rb": -1}, {"share_rb": 2}, {"share_rows": 4, "share_rb": 3},
+                {"rank_tiles_only": "False"}, {"band_rows": 4.0}, {"band_rows": 1}, {"band_rows": 3}, {"band_rows": -1}):
+        with pytest.raises(ValueError):
+            gm.glance_config(bad)
+
+
 def test_placement_option_checks():
     g = gm.glance_config()
     assert (g["cache_pages"], g["summaries"], g["refine"], g["qstats"], g["pf_store"]) == \
-        (0, "vram", "host", "host", "union")
+        (0, "vram", "host", "host", "prefetch")
     assert g["s0"] == "host"
     for bad in ({"cache_pages": -1}, {"summaries": "nvme"}, {"refine": "x"}, {"qstats": "x"}, {"pf_store": "x"}, {"s0": "x"},
                 {"summaries": "host"}):                          # host summaries need summary_bits = 4

@@ -1,5 +1,5 @@
 """[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/kernels.py
-at perf/glance-kernels 50afcc1, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
+at perf/glance-kernels 9102971, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
 Never fork kernel changes here.]
 
 Glance + FoveaKV nested-code training read for Mercurius MLA attention (CB4 2+2, the default, or CB6 2+2+2):
@@ -1651,8 +1651,17 @@ def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, rows=None, **ptr
                 raise
 
 
+def _band_config(mode, cfg):
+    """Only the histogram and list passes can use a rank-only tile.
+    The statistics and final value sums retain the original fp32 reduction order."""
+    if mode in (1, 2) and "rank_BRb" in cfg:
+        return dict(cfg, BRb=cfg["rank_BRb"])
+    return cfg
+
+
 def _bd(mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, rows=None, **ptrs):
     a = _named(ql.device, **ptrs)
+    cfg = _band_config(mode, cfg)
     nb = triton.cdiv(n, cfg["BRb"])
     rsel = None
     if rows is not None:                                                # guard redo: the row blocks of those rows
@@ -1754,7 +1763,7 @@ def check_levels(budgets, levels, codebook=C.DEFAULT_CODEBOOK):
 
 
 def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tmap=None, BN=32, BN_REF=16, warps=4,
-            pair_mass=False, q_lo=None):
+            pair_mass=False, q_lo=None, band_rows=0, rank_tiles_only=False):
     """Full Glance + FoveaKV read of a block of query rows for one MLA layer.
     ql (n, H, DL) / qr_ (n, H, DR) fp16 ROTATED absorbed queries at positions qpos0 .. qpos0 + n - 1; ir (T, NG) fp32
     inv_r; psel bool causal Glance page selection over LAYOUT pages, shared (n, P) or per query head (H, n, P) (page 0
@@ -1785,6 +1794,10 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     if tmap is None:
         tmap = _identity_map(P, dev)
     cfg = _cfg(H, per_head, refsel, levels, tmap)
+    if band_rows:
+        if band_rows not in (2, 4) or band_rows * H < 16:
+            raise ValueError("band_rows must be 0 or a supported tile (2 or 4 rows, at least 16 row-head pairs)")
+        cfg["rank_BRb" if rank_tiles_only else "BRb"] = band_rows
     if sel_x3() and levels:             # selection passes at fp32-level logits (q_lo None: the queries are fp16-exact);
                                         # without levels nothing is selected (lse_c is the read's own lse): unchanged
         cfg["X3"] = True
