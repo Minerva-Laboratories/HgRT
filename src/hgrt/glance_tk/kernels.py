@@ -141,6 +141,15 @@ SEL_PREC = os.environ.get("GLANCE_SEL_PREC", "x3")
 # with no exact element the exact loads and dots (the band's window tiles are all exact, page 0's tiles all one kind):
 # the same values. False = both parts of every tile (before 2026-12-25).
 BAND_SKIPC = os.environ.get("GLANCE_BAND_SKIPC", "0") != "0"
+# BAND_SPLIT (HgRT, default on): band_k reads page 0's tiles through the coded part only and the window's tiles through
+# the exact part only when every included element of those tiles is of that kind (no sinks, the runtime tail rule,
+# every row past page 0); modes 1 / 2 skip the window (no coded candidate there). The same values; 0 = both parts on
+# every tile (before).
+BAND_SPLIT = os.environ.get("GLANCE_BAND_SPLIT", "1") != "0"
+# software-pipelining stages of the forward's refinement and band kernels (HgRT; the schedule of the loads only, not the
+# arithmetic: 1 = before)
+REF_STAGES = int(os.environ.get("GLANCE_REF_STAGES", "1"))
+BAND_STAGES = int(os.environ.get("GLANCE_BAND_STAGES", "1"))
 # The refinement read (ref_fwd_k HOLDV): the refined values of a tile's NC latent chunks are kept from the score loop
 # instead of decoded again for P V (the same values; more registers). False = decoded twice (before 2026-12-25).
 REF_HOLDV = os.environ.get("GLANCE_REF_HOLDV", "0") != "0"
@@ -153,6 +162,22 @@ GUARD_REDO = os.environ.get("GLANCE_GUARD_REDO", "rows")
 # before 2026-12-25 always). False: the same counts as 0-d device tensors (int() / += of them syncs only where a caller
 # reads them; inference callers that never read them keep the GPU queue full).
 LIST_STATS = os.environ.get("GLANCE_LIST_STATS", "1") != "0"
+# HgRT: a caller-owned fixed workspace for the forward's large per-call buffers (decoded segment scratch, listed
+# bitmap, refinement lists) and a caller buffer for the output. WS: an object with take(*shape, dtype=) -> a tensor
+# view (HgRT's _Ws bump workspace, reset by the caller after the call; past its end it allocates). OUT: a (n, H, DL)
+# fp32 buffer the output is written to (zeroed here). None = torch allocations (before). The same values.
+WS = None
+OUT = None
+
+
+def _new(shape, dtype, dev, fill=None):
+    """a buffer of the forward: from WS when set, else a torch allocation; filled with `fill` (None: uninitialised)"""
+    if WS is not None:
+        t = WS.take(*shape, dtype=dtype)
+        return t if fill is None else t.fill_(fill)
+    if fill is None:
+        return torch.empty(shape, dtype=dtype, device=dev)
+    return torch.full(shape, fill, dtype=dtype, device=dev)
 LO_SC = 2048.0                             # lo parts are scaled by 2^11 (kept in fp16's normal range)
 # Chunk-start retirement rule (OPTION, ex["cs"] >= 0; absent or -1 = every row its own position, the training read):
 # every row of the call reads the pages and the exact region of position cs (npg = max(0, (cs - 128) // 128) complete
@@ -853,7 +878,7 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
            SINKS: tl.constexpr = 0, z0=0, lv1=1, lv2=2, TAIL: tl.constexpr = 1, EXCL: tl.constexpr = False,
            X3: tl.constexpr = False, bix_ptr=None, rmask_ptr=None, BIX: tl.constexpr = False,
            SKIPC: tl.constexpr = False, sd_ptr=None, cix_ptr=None, SD: tl.constexpr = False,
-           CIX: tl.constexpr = False, cs=-1):
+           CIX: tl.constexpr = False, cs=-1, RSPLIT: tl.constexpr = 0):
     """Row blocks (BR rows x all H heads); refinement units = runs of RS heads of a row (RS = H shared, 1 per head).
     BIX: the program's row block is bix[program] and only rows with rmask[row] != 0 are read / written (a guard redo).
     SKIPC: a token tile none of whose (row, token) elements is a coded one (all exact or excluded) skips the code
@@ -911,157 +936,223 @@ def band_k(ql_ptr, qr_ptr, do_ptr, lc, lg, lglut, lmu, rc, rg, rglut, rmu, xs_l,
         w_lo = tl.maximum(tl.maximum((cs - 128) // 128, 0) * 128, 128)
     n_p0 = PAGE_C // BN
     n_w = tl.maximum((i_hi + 1 - w_lo + BN - 1) // BN, 0)
-    for jj in range(0, n_p0 + n_w):
-        p0role = jj < n_p0
-        t0 = tl.where(p0role, jj * BN, w_lo + (jj - n_p0) * BN)
-        t = t0 + offs_n
-        okt = t < T
-        tl_ = tl.where(okt, t, 0)
-        mj = mrow + z0 * jj                       # = mrow; loop-variant, so the NC query chunks are not all held
-        if CIX:                                   # plane-1 index of the token (code_strides)
-            xt = tl.load(cix_ptr + tl_, mask=okt, other=0)
+    # RSPLIT (BAND_SPLIT, when the rule allows it: no sinks, the runtime tail, every row past page 0): page 0's tiles
+    # hold coded tokens only and the window's tiles exact tokens only, so phase 0 reads page 0 with the coded part alone
+    # and phase 1 the window with the exact part alone (the dots, decodes and loads the other part would multiply by a
+    # zero weight or never pick); modes 1 / 2 (coded candidates only) skip the window. The same values.
+    for ph in tl.static_range(1 + RSPLIT):
+        if RSPLIT == 0:
+            j_lo = 0
+            j_hi = n_p0 + n_w
+        elif ph == 0:
+            j_lo = 0
+            j_hi = n_p0
         else:
-            xt = tl_
-        if SK:                                    # SKIPC: only the parts a tile holds (the same arithmetic)
-            inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
-            inc = inc & ok[:, None]
-            irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
-            anyc = tl.sum((inc & ~ex).to(tl.int32)) > 0
-            anyx = tl.sum((inc & ex).to(tl.int32)) > 0
-            rawc = tl.zeros([BM, BN], tl.float32)
-            rawx = tl.zeros([BM, BN], tl.float32)
-            if anyc:
-                mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
-                krc = (mur + gnr * _lv(cdr, R0, R1, R2, R3)).to(tl.float16)
-                for c in tl.static_range(NC):
-                    q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
-                    mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
-                    kh = (mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)
-                    rawc += tl.dot(q, tl.trans(kh))
-                    if XS:
-                        rawc += tl.dot(_ldr(qlo_ptr, mj, ok, c * 128, DL, 128), tl.trans(kh)) * (1.0 / 2048.0)
-                rawc += tl.dot(qq, tl.trans(krc))
-                if XS:
-                    rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
-            if anyx:
-                krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
-                for c in tl.static_range(NC):
-                    q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
-                    kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)
-                    rawx += tl.dot(q, tl.trans(kx))
-                    if XS:
-                        rawx += _dot3c(q, _ldr(qlo_ptr, mj, ok, c * 128, DL, 128), kx,
-                                       _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
-                rawx += tl.dot(qq, tl.trans(krx))
-                if XS:
-                    rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
-        else:
-            mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
-            krcf = mur + gnr * _lv(cdr, R0, R1, R2, R3)
-            krc = krcf.to(tl.float16)                                       # = _dec(rc, ..., R0 .. R3, DR)
-            krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
-            inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
-            inc = inc & ok[:, None]
-            irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
-            rawc = tl.zeros([BM, BN], tl.float32)
-            rawx = tl.zeros([BM, BN], tl.float32)
-            dpc = tl.zeros([BM, BN], tl.float32)
-            dpx = tl.zeros([BM, BN], tl.float32)
-            for c in tl.static_range(NC):
-                q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
-                mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
-                kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)   # exact latent (key = value)
-                kf = mu + gn * _lv(cd, K0, K1, K2, K3)
-                kh = kf.to(tl.float16)
-                rawc += tl.dot(q, tl.trans(kh))
-                rawx += tl.dot(q, tl.trans(kx))
-                if XS:
-                    qlo = _ldr(qlo_ptr, mj, ok, c * 128, DL, 128)
-                    rawc += tl.dot(qlo, tl.trans(kh)) * (1.0 / 2048.0)
-                    rawx += _dot3c(q, qlo, kx, _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
-                if MODE == 4:
-                    do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
-                    dpc += tl.dot(do, tl.trans((mu + gn * _lv(cd, V0, V1, V2, V3)).to(tl.float16)))
-                    dpx += tl.dot(do, tl.trans(kx))
-            rawc += tl.dot(qq, tl.trans(krc))
-            rawx += tl.dot(qq, tl.trans(krx))
-            if XS:
-                rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
-                rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
-        raw = tl.where(ex, rawx, rawc)
-        s = tl.where(inc, raw * irt * scale, -float("inf"))
-        if MODE == 0:
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
-            l_i = l_i * tl.exp(m_i - m_safe) + tl.sum(tl.exp(s - m_safe[:, None]), 1)
-            m_i = m_new
-        if MODE == 1 or MODE == 2:
-            rank = _unit_rank(s - lse[:, None], lnrs, RS, AGG, BM, BN)
-            incr, exr = _elem(iposr, t, p0role, T, SINKS, TAIL, cs)
-            cand = incr & ~exr & okr[:, None]
-            b = tl.minimum(tl.maximum((-rank * inv_w).to(tl.int32), 0), NBC - 1)
-            if MODE == 1:
-                tl.atomic_add(hist_ptr + rr0[:, None] * NBC + b, 1, mask=cand)
-            else:
-                m2 = cand & (b < Bb)
-                lev = tl.where(b < B2, lv2, lv1)
-                pos = tl.atomic_add(lfill_ptr + rr0[:, None] + 0 * b, 1, mask=m2)
-                tl.store(ltok_ptr + lp + pos, t[None, :] + 0 * b, mask=m2)
-                tl.store(llev_ptr + lp + pos, lev.to(tl.int8), mask=m2)
-                cm = cand & ((b == Bb) | ((b == B2) & (b < Bb)))
-                cpos = tl.atomic_add(cfill_ptr + rr0[:, None] + 0 * b, 1, mask=cm)
-                tl.store(ctok_ptr + cp + cpos, t[None, :] + 0 * b, mask=cm)
-                tl.store(cval_ptr + cp + cpos, rank, mask=cm)
-                tl.store(cpos_ptr + cp + cpos, tl.where(b < Bb, pos, -1), mask=cm)
-        if MODE == 3 or MODE == 4:
-            pr = tl.where(inc, tl.exp(s - lse[:, None]), 0.0)
-            if EXCL:                                                    # listed (coded) tokens: the refinement's
-                lsd = _listed(xm_ptr, (hd // RS) * n + tl.where(ok, row, 0), tl_, okt, XW) & ~ex & inc
-                pr = tl.where(lsd, 0.0, pr)
-                if MODE == 3:
-                    l_i += tl.sum(pr, 1)
-            if MODE == 3:
-                px = tl.where(ex, pr, 0.0)
-                wc = (pr - px).to(tl.float16)
-                wx = px.to(tl.float16)
-                LA0 = V0                                                     # pass 2 reads the value
-                LA1 = V1
-                LA2 = V2
-                LA3 = V3
-            else:
-                dp = tl.where(ex, dpx, dpc)
-                ds = pr * (dp - dd[:, None]) * scale * irt
-                dsx = tl.where(ex, ds, 0.0)
-                wc = (ds - dsx).to(tl.float16)
-                wx = dsx.to(tl.float16)
-                LA0 = K0                                                     # pass 2 reads the key
-                LA1 = K1
-                LA2 = K2
-                LA3 = K3
-                acc2 += tl.dot(wc, krc) + tl.dot(wx, krx)
-            new = ()
-            for c in tl.static_range(NC):
-                if SK:                            # a part the tile does not hold has zero weights: its dot is 0
-                    if anyc & anyx:
-                        xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr,
-                                  0, xt)
-                        kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
-                        d_ = tl.dot(wc, xc) + tl.dot(wx, kx)
-                    elif anyc:
-                        d_ = tl.dot(wc, _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA,
-                                             SD, sd_ptr, 0, xt))
-                    elif anyx:
-                        d_ = tl.dot(wx, _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS,
-                                                 CA).to(tl.float16))
-                    else:
-                        d_ = tl.zeros([BM, 128], tl.float32)
-                    new = new + (acc[c] + d_,)
+            j_lo = n_p0
+            j_hi = n_p0 + n_w
+            if MODE == 1:                       # coded candidates only: none in the window
+                j_hi = n_p0 + 0 * n_w
+            if MODE == 2:
+                j_hi = n_p0 + 0 * n_w
+        if True:
+            for jj in range(j_lo, j_hi):
+                p0role = jj < n_p0
+                t0 = tl.where(p0role, jj * BN, w_lo + (jj - n_p0) * BN)
+                t = t0 + offs_n
+                okt = t < T
+                tl_ = tl.where(okt, t, 0)
+                mj = mrow + z0 * jj                       # = mrow; loop-variant, so the NC query chunks are not all held
+                if CIX:                                   # plane-1 index of the token (code_strides)
+                    xt = tl.load(cix_ptr + tl_, mask=okt, other=0)
                 else:
-                    xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr, 0,
-                              xt)
-                    kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
-                    new = new + (acc[c] + (tl.dot(wc, xc) + tl.dot(wx, kx)),)
-            acc = new
+                    xt = tl_
+                if SK:                                    # SKIPC: only the parts a tile holds (the same arithmetic)
+                    inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
+                    inc = inc & ok[:, None]
+                    irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
+                    anyc = tl.sum((inc & ~ex).to(tl.int32)) > 0
+                    anyx = tl.sum((inc & ex).to(tl.int32)) > 0
+                    rawc = tl.zeros([BM, BN], tl.float32)
+                    rawx = tl.zeros([BM, BN], tl.float32)
+                    if anyc:
+                        mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
+                        krc = (mur + gnr * _lv(cdr, R0, R1, R2, R3)).to(tl.float16)
+                        for c in tl.static_range(NC):
+                            q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                            mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
+                            kh = (mu + gn * _lv(cd, K0, K1, K2, K3)).to(tl.float16)
+                            rawc += tl.dot(q, tl.trans(kh))
+                            if XS:
+                                rawc += tl.dot(_ldr(qlo_ptr, mj, ok, c * 128, DL, 128), tl.trans(kh)) * (1.0 / 2048.0)
+                        rawc += tl.dot(qq, tl.trans(krc))
+                        if XS:
+                            rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
+                    if anyx:
+                        krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
+                        for c in tl.static_range(NC):
+                            q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                            kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)
+                            rawx += tl.dot(q, tl.trans(kx))
+                            if XS:
+                                rawx += _dot3c(q, _ldr(qlo_ptr, mj, ok, c * 128, DL, 128), kx,
+                                               _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
+                        rawx += tl.dot(qq, tl.trans(krx))
+                        if XS:
+                            rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
+                    raw = tl.where(ex, rawx, rawc)
+                elif RSPLIT == 0:
+                    mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
+                    krcf = mur + gnr * _lv(cdr, R0, R1, R2, R3)
+                    krc = krcf.to(tl.float16)                                       # = _dec(rc, ..., R0 .. R3, DR)
+                    krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
+                    inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
+                    inc = inc & ok[:, None]
+                    irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
+                    rawc = tl.zeros([BM, BN], tl.float32)
+                    rawx = tl.zeros([BM, BN], tl.float32)
+                    dpc = tl.zeros([BM, BN], tl.float32)
+                    dpx = tl.zeros([BM, BN], tl.float32)
+                    for c in tl.static_range(NC):
+                        q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                        mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
+                        kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)   # exact latent (key = value)
+                        kf = mu + gn * _lv(cd, K0, K1, K2, K3)
+                        kh = kf.to(tl.float16)
+                        rawc += tl.dot(q, tl.trans(kh))
+                        rawx += tl.dot(q, tl.trans(kx))
+                        if XS:
+                            qlo = _ldr(qlo_ptr, mj, ok, c * 128, DL, 128)
+                            rawc += tl.dot(qlo, tl.trans(kh)) * (1.0 / 2048.0)
+                            rawx += _dot3c(q, qlo, kx, _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
+                        if MODE == 4:
+                            do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
+                            dpc += tl.dot(do, tl.trans((mu + gn * _lv(cd, V0, V1, V2, V3)).to(tl.float16)))
+                            dpx += tl.dot(do, tl.trans(kx))
+                    rawc += tl.dot(qq, tl.trans(krc))
+                    rawx += tl.dot(qq, tl.trans(krx))
+                    if XS:
+                        rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
+                        rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
+                    raw = tl.where(ex, rawx, rawc)
+                elif ph == 0:                     # RSPLIT page-0 tiles: the coded part only (no exact element)
+                    mur, gnr, cdr = _codes(rc, rg, rglut, rmu, tl_, okt, T, npg, 0, DR, CD, SD, sd_ptr, 9, xt)
+                    krcf = mur + gnr * _lv(cdr, R0, R1, R2, R3)
+                    krc = krcf.to(tl.float16)
+                    inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
+                    inc = inc & ok[:, None]
+                    irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
+                    rawc = tl.zeros([BM, BN], tl.float32)
+                    for c in tl.static_range(NC):
+                        q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                        mu, gn, cd = _codes(lc, lg, lglut, lmu, tl_, okt, T, npg, c, 128, CD, SD, sd_ptr, 0, xt)
+                        kf = mu + gn * _lv(cd, K0, K1, K2, K3)
+                        kh = kf.to(tl.float16)
+                        rawc += tl.dot(q, tl.trans(kh))
+                        if XS:
+                            qlo = _ldr(qlo_ptr, mj, ok, c * 128, DL, 128)
+                            rawc += tl.dot(qlo, tl.trans(kh)) * (1.0 / 2048.0)
+                    rawc += tl.dot(qq, tl.trans(krc))
+                    if XS:
+                        rawc += tl.dot(qqlo, tl.trans(krc)) * (1.0 / 2048.0)
+                    raw = rawc
+                else:                             # RSPLIT window tiles: the exact part only (every included element)
+                    krx = _exact_c(xs_r, xx_r, tl_, okt, x0, LX, 0, DR, DR, SINKS).to(tl.float16)
+                    inc, ex = _elem(ipos, t, p0role, T, SINKS, TAIL, cs)
+                    inc = inc & ok[:, None]
+                    irt = tl.load(ir_ptr + tl_[None, :] * NG + grp[:, None])
+                    rawx = tl.zeros([BM, BN], tl.float32)
+                    for c in tl.static_range(NC):
+                        q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                        kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS).to(tl.float16)
+                        rawx += tl.dot(q, tl.trans(kx))
+                        if XS:
+                            qlo = _ldr(qlo_ptr, mj, ok, c * 128, DL, 128)
+                            rawx += _dot3c(q, qlo, kx, _exact_c(xsl_lo, xxl_lo, tl_, okt, x0, LX, c * 128, DL, 128, SINKS))
+                    rawx += tl.dot(qq, tl.trans(krx))
+                    if XS:
+                        rawx += _dot3c(qq, qqlo, krx, _exact_c(xsr_lo, xxr_lo, tl_, okt, x0, LX, 0, DR, DR, SINKS))
+                    raw = rawx
+                s = tl.where(inc, raw * irt * scale, -float("inf"))
+                if MODE == 0:
+                    m_new = tl.maximum(m_i, tl.max(s, 1))
+                    m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+                    l_i = l_i * tl.exp(m_i - m_safe) + tl.sum(tl.exp(s - m_safe[:, None]), 1)
+                    m_i = m_new
+                if MODE == 1 or MODE == 2:
+                    rank = _unit_rank(s - lse[:, None], lnrs, RS, AGG, BM, BN)
+                    incr, exr = _elem(iposr, t, p0role, T, SINKS, TAIL, cs)
+                    cand = incr & ~exr & okr[:, None]
+                    b = tl.minimum(tl.maximum((-rank * inv_w).to(tl.int32), 0), NBC - 1)
+                    if MODE == 1:
+                        tl.atomic_add(hist_ptr + rr0[:, None] * NBC + b, 1, mask=cand)
+                    else:
+                        m2 = cand & (b < Bb)
+                        lev = tl.where(b < B2, lv2, lv1)
+                        pos = tl.atomic_add(lfill_ptr + rr0[:, None] + 0 * b, 1, mask=m2)
+                        tl.store(ltok_ptr + lp + pos, t[None, :] + 0 * b, mask=m2)
+                        tl.store(llev_ptr + lp + pos, lev.to(tl.int8), mask=m2)
+                        cm = cand & ((b == Bb) | ((b == B2) & (b < Bb)))
+                        cpos = tl.atomic_add(cfill_ptr + rr0[:, None] + 0 * b, 1, mask=cm)
+                        tl.store(ctok_ptr + cp + cpos, t[None, :] + 0 * b, mask=cm)
+                        tl.store(cval_ptr + cp + cpos, rank, mask=cm)
+                        tl.store(cpos_ptr + cp + cpos, tl.where(b < Bb, pos, -1), mask=cm)
+                if MODE == 3 or MODE == 4:
+                    pr = tl.where(inc, tl.exp(s - lse[:, None]), 0.0)
+                    if EXCL:                                                    # listed (coded) tokens: the refinement's
+                        lsd = _listed(xm_ptr, (hd // RS) * n + tl.where(ok, row, 0), tl_, okt, XW) & ~ex & inc
+                        pr = tl.where(lsd, 0.0, pr)
+                        if MODE == 3:
+                            l_i += tl.sum(pr, 1)
+                    if MODE == 3:
+                        px = tl.where(ex, pr, 0.0)
+                        wc = (pr - px).to(tl.float16)
+                        wx = px.to(tl.float16)
+                        LA0 = V0                                                     # pass 2 reads the value
+                        LA1 = V1
+                        LA2 = V2
+                        LA3 = V3
+                    else:
+                        dp = tl.where(ex, dpx, dpc)
+                        ds = pr * (dp - dd[:, None]) * scale * irt
+                        dsx = tl.where(ex, ds, 0.0)
+                        wc = (ds - dsx).to(tl.float16)
+                        wx = dsx.to(tl.float16)
+                        LA0 = K0                                                     # pass 2 reads the key
+                        LA1 = K1
+                        LA2 = K2
+                        LA3 = K3
+                        acc2 += tl.dot(wc, krc) + tl.dot(wx, krx)
+                    new = ()
+                    for c in tl.static_range(NC):
+                        if SK:                            # a part the tile does not hold has zero weights: its dot is 0
+                            if anyc & anyx:
+                                xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr,
+                                          0, xt)
+                                kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
+                                d_ = tl.dot(wc, xc) + tl.dot(wx, kx)
+                            elif anyc:
+                                d_ = tl.dot(wc, _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA,
+                                                     SD, sd_ptr, 0, xt))
+                            elif anyx:
+                                d_ = tl.dot(wx, _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS,
+                                                         CA).to(tl.float16))
+                            else:
+                                d_ = tl.zeros([BM, 128], tl.float32)
+                            new = new + (acc[c] + d_,)
+                        elif RSPLIT == 0:
+                            xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr, 0,
+                                      xt)
+                            kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
+                            new = new + (acc[c] + (tl.dot(wc, xc) + tl.dot(wx, kx)),)
+                        elif ph == 0:                             # RSPLIT page-0 tiles: wx = 0 (its dot is +0)
+                            xc = _dec(lc, lg, lglut, lmu, tl_, okt, T, npg, c, LA0, LA1, LA2, LA3, 128, CA, SD, sd_ptr, 0,
+                                      xt)
+                            new = new + (acc[c] + (tl.dot(wc, xc) + tl.dot(wx, xc)),)   # wx = 0: + 0, the
+                                                                    # reference's expression (no fused accumulate)
+                        else:                             # RSPLIT window tiles: wc = 0
+                            kx = _exact_c(xs_l, xx_l, tl_, okt, x0, LX, c * 128, DL, 128, SINKS, CA).to(tl.float16)
+                            new = new + (acc[c] + (tl.dot(wc, kx) + tl.dot(wx, kx)),)   # wc = 0, as above
+                    acc = new
     if MODE == 0:
         o_ = mrow * MAXS + (MAXS - 1)
         tl.store(pm_ptr + o_, m_i, mask=ok)
@@ -1599,6 +1690,8 @@ _X3_BD = {}                                # band_k x3: (DL, DR, BR, warps, mode
 
 
 def _bd_launch(nb, mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, a, x3, qlo, qrlo, lo):
+    if mode <= 3 and BAND_STAGES != kw.get("num_stages", 1):
+        kw = dict(kw, num_stages=BAND_STAGES)
     band_k[(nb,)](ql, qr_, a["do"], *kv.args_c(), ex["xs_l"], ex["xx_l"], ex["xs_r"], ex["xx_r"], ir, a["lse"],
                   a["dd"], a["pm"], a["pl"], a["hist"], a["bnd"], a["lptr"], a["lfill"], a["ltok"], a["llev"],
                   a["cptr"], a["cfill"], a["ctok"], a["cval"], a["cpos"], a["out"], a["out2"], a["xm"], a["lu"], n,
@@ -1607,7 +1700,16 @@ def _bd_launch(nb, mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, a,
                   AGG=cfg["AGG"], SINKS=ex["sinks"], TAIL=_tail(ex, qpos0), lv1=cfg["lv"][0], lv2=cfg["lv"][1],
                   EXCL=a["EXCL"], X3=x3, bix_ptr=None if a["rsel"] is None else a["rsel"][0],
                   rmask_ptr=None if a["rsel"] is None else a["rsel"][1], BIX=a["rsel"] is not None,
-                  SKIPC=BAND_SKIPC, **_sd_kw(kv), cs=ex.get("cs", -1), **kw)
+                  SKIPC=BAND_SKIPC, **_sd_kw(kv), cs=ex.get("cs", -1), RSPLIT=int(_band_split(mode, ex, qpos0)), **kw)
+
+
+def _band_split(mode, ex, qpos0):
+    """BAND_SPLIT applies: forward modes, no sinks, the runtime tail rule, and npg >= 1 for every row (page 0's tokens
+    below the exact region of each row: coded; band window tokens at or above it: exact)."""
+    if not BAND_SPLIT or BAND_SKIPC or mode > 3 or ex["sinks"] != 0 or _tail(ex, qpos0) != 1:
+        return False
+    cs = ex.get("cs", -1)
+    return cs >= 256 if cs >= 0 else qpos0 >= 255
 
 
 def _tail(ex, qpos0):
@@ -1730,12 +1832,12 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     cptr[1:] = torch.cumsum(ncand, 0, dtype=torch.int32)
     NL, NCd = torch.stack([lptr[-1], cptr[-1]]).tolist()               # one host sync (list sizes)
     L = dict(bnd=bo[:, :2].contiguous(), lptr=lptr[:-1].contiguous(), lfill=torch.zeros(UR, dtype=torch.int32, device=dev),
-             ltok=torch.full((max(NL, 1),), -1, dtype=torch.int32, device=dev),
-             llev=torch.zeros(max(NL, 1), dtype=torch.int8, device=dev), cptr=cptr[:-1].contiguous(),
+             ltok=_new((max(NL, 1),), torch.int32, dev, -1),
+             llev=_new((max(NL, 1),), torch.int8, dev, 0), cptr=cptr[:-1].contiguous(),
              cfill=torch.zeros(UR, dtype=torch.int32, device=dev),
-             ctok=torch.zeros(max(NCd, 1), dtype=torch.int32, device=dev),
-             cval=torch.full((max(NCd, 1),), -float("inf"), device=dev),
-             cpos=torch.zeros(max(NCd, 1), dtype=torch.int32, device=dev))
+             ctok=_new((max(NCd, 1),), torch.int32, dev, 0),
+             cval=_new((max(NCd, 1),), torch.float32, dev, -float("inf")),
+             cpos=_new((max(NCd, 1),), torch.int32, dev, 0))
     sp.__exit__()
     _pg(2, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, **L)
     _bd(2, ql, qr_, kv, ex, ir, n, qpos0, S1, scale, cfg, kw, lse=lse_c, **L)
@@ -1797,7 +1899,7 @@ def listed_bitmap(lptr, ltok, UR, T):
     them (kernels._listed). Built in place by bitmap_k (no per-pair temporaries: 4 B per 32 tokens per unit is the
     only allocation); not kept for the backward, which rebuilds it (mla_bwd)."""
     XW = max(1, -(-T // 32))
-    xm = torch.zeros(UR, XW, dtype=torch.int32, device=ltok.device)
+    xm = _new((UR, XW), torch.int32, ltok.device, 0)
     if UR:
         bitmap_k[(UR,)](lptr, ltok, xm, XW, BN=256, num_warps=4)
     return xm
@@ -1811,7 +1913,10 @@ def _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_
     o = (o_u + racc exp(mr - L)) / den. No coarse read is subtracted anywhere."""
     n, H, DL = ql.shape
     dev = ql.device
-    o = torch.zeros(n, H, DL, device=dev)
+    if OUT is not None and tuple(OUT.shape) == (n, H, DL) and OUT.dtype == torch.float32:
+        o = OUT.zero_()
+    else:
+        o = _new((n, H, DL), torch.float32, dev, 0.0)
     if lst is None:
         _pg(3, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, out=o)
         _bd(3, ql, qr_, kv, ex, ir, n, ex["qpos0"], S1, scale, cfg, kw, lse=lse_c, out=o)
@@ -1824,7 +1929,7 @@ def _fwd_out(ql, qr_, kv, ex, ir, idx, n, P, S1, scale, cfg, kw, lse_c, lst, BN_
     racc = o                                # the refined accumulator is written into o itself (no extra n x H x DL)
     rargs = (ql, qr_, *kv.args_ref(), ir, lptr, ltok, llev)
     rkw = dict(H=H, HP=cfg["HP"], RS=cfg["RS"], NG=kw["NG"], DL=DL, DR=kw["DR"], BN=BN_REF, NPL=kv.npl,
-               num_warps=warps, num_stages=1, HOLDV=REF_HOLDV, **_sd_kw(kv), **_rix_kw(kv))
+               num_warps=warps, num_stages=REF_STAGES, HOLDV=REF_HOLDV, **_sd_kw(kv), **_rix_kw(kv))
     with _Span("ref"):
         ref_fwd_k[(UR,)](*rargs, lse_c, mr, lr, mlc, racc, n, kv.T, kv.K.X.mu.shape[1], scale, *kv.luts(), mr,
                          **rkw)

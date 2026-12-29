@@ -401,12 +401,12 @@ class BlockIndex:
         if self._buf is None:
             R = min(self.SP, self.P) * K.PAGE
             dev = self.tmap.device
-            self._buf = (torch.empty(R, DL + DR, dtype=torch.float16, device=dev),
-                         torch.empty(R, DL, dtype=torch.float16, device=dev),
-                         torch.empty(R, NG, dtype=torch.float32, device=dev))
+            self._buf = (K._new((R, DL + DR), torch.float16, dev),
+                         K._new((R, DL), torch.float16, dev),
+                         K._new((R, NG), torch.float32, dev))
         kd, vd, ird = self._buf
         if lo and self._lo is None:
-            self._lo = torch.empty_like(kd)
+            self._lo = K._new(tuple(kd.shape), kd.dtype, kd.device)
         BT = 32
         with K._Span("dec"):
             self._dec(s, rows, S, BT, lo, kd, vd, ird)
