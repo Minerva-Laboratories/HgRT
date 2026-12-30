@@ -220,7 +220,7 @@ def stage_slots(keep, NP, cache_pages, M):
 
 
 def glance_exact_config(over=None):
-    """Glance alone (kv "exact" + glance, exact_offload): the selection keys of GLANCE (keep, pages, summary_bits,
+    """Native SparsePage (kv "exact" + glance, either placement): the selection keys of GLANCE (keep, pages, summary_bits,
     summary_sigma; heads "sum", rank 8) and cluster: "first_chunk" (default; the clustered layout covers the first
     PF_CHUNK tokens' pages, as the chunked prefills of the FoveaKV read) or "prompt" (every prompt page). The codec keys
     (nesting, budgets, depth, mode, cache) do not apply: kept tokens are read exactly."""

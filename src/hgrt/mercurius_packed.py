@@ -553,7 +553,13 @@ class PackedMercuriusEngine:
     rope_scaling, rope_mscale2 = None, 1.0   # rope_scaling (set in __init__)
     f_stg = []                       # fovea_stage buffers (set in __init__)
     f_off = False                    # fovea_offload (set in __init__; engines built without __init__ in tests keep False)
-    x_off = False                    # exact_offload (set in __init__)
+    x_off = False                    # exact_offload (placement of native KV)
+    x_resident = False               # SparsePage on the native GPU cache
+
+    @property
+    def _x_layout(self):
+        """Both native SparsePage placements use the same segmented prefill, ring and ordered read."""
+        return self.x_off or self.x_resident
 
     @torch.no_grad()
     def __init__(self, path, Tmax=32768, maxM=8, draft_vocab=32768, kv=None, fovea_gain="fixed", fovea_read="designed",
@@ -602,15 +608,13 @@ class PackedMercuriusEngine:
         128..255 tokens; gains on the fixed 10-bit log grid of foveakv_mla (nothing fitted). Drafts only: the verification is unchanged, so only the acceptance can move.
         mtp_fovea: overrides for mtp_kv "foveakv": k_frac (0.1), offload (True), window (HGRT_MTP_WINDOW, default 16384;
             0 = the whole context; W > 0: the first block + the last W tokens, 592 B / token of GPU memory bounded by W).
-        exact_offload (kv="exact" only; default False): the exact latent cache ([k_rope | c] bf16 per token and MLA layer)
-        in pinned host memory, for contexts whose exact cache does not fit in VRAM (256K: 2.25 GiB). The prompt is
-        prefilled segment-major (each run of layers up to an MLA layer over every chunk, with that layer's cache on the
-        GPU while it is filled, then copied to the host; the residual stream of the whole prompt stays on the GPU:
-        2 x P x hidden bytes), with causal attention over the cache in key slices merged by log-sum-exp (bf16 operands,
-        fp32 softmax and merge, as the exact prefill). Decode rows run eagerly (no CUDA graph: _rows without capture)
-        and read the cache from the host in slices (exact attention), or, with glance, read the Glance-kept pages
-        exactly ("Glance alone": the training student's page selection over the exact cache, no FoveaKV codes; the
-        kept tokens are gathered zero-copy from the host). glance with kv="exact": keys keep, pages, summary_bits,
+        With kv="exact" and glance enabled, the native bf16 cache stores [k_rope | c] per token and MLA layer.
+        The default exact_offload=False keeps the archive on the GPU. With exact_offload=True, that archive
+        lives in pinned host memory. Both placements use the same segment-major prompt prefill and eager decode.
+        The prompt's residual stream follows HGRT_X_HIDDEN independently. Each decode query selects pages once
+        and reads their rows in token order, with no FoveaKV coding. The exact ring and summaries stay on device.
+        Without glance, exact_offload=True reads every row from the host. Plain resident exact attention keeps
+        its original chunk-major path. Native selection accepts keep, pages, summary_bits, summary_sigma and
         cluster ("first_chunk" (default): the clustered layout covers the first PF_CHUNK tokens' pages, metric = the
         first chunk's queries, as the compressed / dense4 prefills of the FoveaKV read; "prompt": every prompt page,
         metric = every prompt query, the training student's exact-prefill rule; slow at long prompts).
@@ -646,8 +650,7 @@ class PackedMercuriusEngine:
             raise ValueError("fovea_code / fovea_depth / fovea_budgets need kv='foveakv'")
         if use_glance and self.kv == "exact":
             from .glance_mla import glance_exact_config
-            if not self.x_off:
-                raise ValueError("glance over the exact cache is implemented with exact_offload=True only")
+            self.x_resident = not self.x_off
             self.glance = glance_exact_config(glance if isinstance(glance, dict) else None)
         elif use_glance:
             from .glance_mla import fovea_config, glance_config, split_glance
@@ -709,12 +712,13 @@ class PackedMercuriusEngine:
                 d["Ures"] = up_k[:d["nres"]].contiguous()                     # (nres, r): shared by every group
                 d["Unope"] = up_k[d["nres"]:].view(G, D - rd, r).contiguous()  # per group (G, D-rd, r)
                 d["WvT"] = lin(sa + "up_v").dequant().view(G, D, r).transpose(1, 2).contiguous()   # (G, r, D)
-                Te = Tmax if self.kv == "exact" and not self.x_off else 0   # FoveaKV: the exact cache holds the prompt
+                Te = Tmax if self.kv == "exact" and not self._x_layout else 0   # FoveaKV: the exact cache holds the prompt
                 d["kr"] = torch.zeros(Te, nr * rd, device=DEV, dtype=BF16)                  # cache: k_rope after RoPE
                 d["c"] = torch.zeros(Te, r, device=DEV, dtype=BF16)                         #        latent
                 d["ir"] = torch.zeros(Te, G, device=DEV)                                    #        1 / rms per group
-                if self.x_off:              # exact_offload: [k_rope | c] pinned host, 1 / rms and a decode ring on the GPU
-                    d["xh"] = pinned_exact(Tmax, nr * rd + r, dtype=BF16)
+                if self._x_layout:          # chronological [k_rope | c] with one device ring for newly appended rows
+                    d["xh"] = (pinned_exact(Tmax, nr * rd + r, dtype=BF16) if self.x_off else
+                               torch.empty(Tmax, nr * rd + r, dtype=BF16, device=DEV))
                     d["ir"] = torch.zeros(Tmax, G, device=DEV)
                     d["x_ring_r"] = torch.zeros(X_RING, nr * rd, device=DEV, dtype=BF16)
                     d["x_ring_c"] = torch.zeros(X_RING, r, device=DEV, dtype=BF16)
@@ -779,7 +783,7 @@ class PackedMercuriusEngine:
             m["head"].__dict__.update(self.head.__dict__)
             m["head"].codes, m["head"].scales, m["head"].N = self.head.codes[:dv], self.head.scales[:dv], dv
             self.mtp = m
-        if self.x_off and self.glance is not None:
+        if self._x_layout and self.glance is not None:
             self._xglance_alloc()
         self.pf_ws_mb = int(PF_WS_MB if pf_workspace_mb is None else pf_workspace_mb)
         if self.pf_ws_mb < 16:
@@ -939,8 +943,8 @@ class PackedMercuriusEngine:
     def config(self):
         """the engine's cache configuration (reported with measurements)."""
         c = {"kv": self.kv, "Tmax": self.Tmax, "maxM": self.maxM, "rope_scaling": self.rope_scaling}
-        if self.x_off:
-            c.update(exact_offload=True, x_slice=X_SLICE, x_ring=X_RING, x_hidden=X_HIDDEN, x_decode_fp32=X_DECODE_FP32,
+        if self._x_layout:
+            c.update(exact_offload=self.x_off, x_slice=X_SLICE, x_ring=X_RING, x_hidden=X_HIDDEN, x_decode_fp32=X_DECODE_FP32,
                      prefill_order="segment-major", x_attn=X_ATTN)
         if self.glance is not None:                   # (also kv foveakv: the code, mode, summaries -> state_io identity)
             c["glance"] = {k: (sorted(v.items()) if isinstance(v, dict) else list(v) if isinstance(v, tuple) else v)
@@ -990,7 +994,10 @@ class PackedMercuriusEngine:
         self.f_enc = 0                                    # compressed prefill: tokens encoded so far
         self.g_t1 = None                                  # HGRT_GLANCE_EXACT_UNTIL: (row, f_enc) of a layout built in decode
         self.f_pfmode = None                              # how the current prompt was filled ("compressed" / "exact")
-        self.x_read_B = 0                                 # exact_offload: cache bytes read by decode rows (host -> GPU)
+        self.x_read_B = 0                                # logical host KV bytes read during decode
+        self.x_write_B = 0                               # logical KV bytes sent to the host during decode
+        self.x_prompt_B = 0                              # logical KV bytes sent to the host during prefill
+        self.x_selected_B = 0                            # native payload bytes selected in either placement
         for d in self.layers:
             if d["kind"] == "gdn2":
                 d["conv"].zero_()
@@ -1041,12 +1048,12 @@ class PackedMercuriusEngine:
         olat = self.b_olat[:M * Hh * r].view(M, Hh, r)
         E = self._E
         cache = ((d["f_ring_r"], d["f_ring_c"], d["f_ir"]) if fv else
-                 (d["x_ring_r"], d["x_ring_c"], d["ir"]) if self.x_off else (d["kr"], d["c"], d["ir"]))
+                 (d["x_ring_r"], d["x_ring_c"], d["ir"]) if self._x_layout else (d["kr"], d["c"], d["ir"]))
         ext().mla_prep(y, y.stride(0), M,
                        [self.posM, self.inv_freq, d["qn"], E if d["q_map"] is None else d["q_map"], d["U"], d["Ures"],
                         d["Unope"], self.b_qr, ql, self.b_qrr if fv else E, qlr if fv else E,
                         self.f_R if fv else E, self.f_R64 if fv else E, *cache],
-                       [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(fv or self.x_off),
+                       [Hh, d["G"], d["D"], d["rd"], d["nr"], r, int(d["gated"]), int(d["qn_zc"]), int(fv or self._x_layout),
                         self.f_halve], d["k_eps"])
         if self.rope_mscale2 != 1.0:                   # YaRN attention factor, on q_rope (and its rotation) only
             self.b_qr[:M].mul_(self.rope_mscale2)
@@ -1059,7 +1066,7 @@ class PackedMercuriusEngine:
             ext().fovea_encode([d["f_ring_c"], self.f_R, d["cod_c"].lo, d["cod_c"].span, d["f_cc"], d["f_gc"], d["f_Mc"]] + self._f_rp(d, "f_ccr"),
                                [d["f_ring_r"], self.f_R64, d["cod_r"].lo, d["cod_r"].span, d["f_cr"], d["f_gr"], d["f_Mr"]] + self._f_rp(d, "f_crr"),
                                self.posM, M, [k["window"], k["block"], self.f_gbits])
-        if self.x_off:                                 # exact cache on the host (eager: host syncs)
+        if self._x_layout:                             # native SparsePage and exact host decoding are eager
             self._x_decode(d, M, ql, olat)
         elif fv and self.glance is not None:
             pass
@@ -1358,7 +1365,7 @@ class PackedMercuriusEngine:
             elif comp:                                            # blocks retired at this chunk's start
                 self._pf_fovea_retire(d, pf["enc"])
             cache = ((d["f_ring_r"], d["f_ring_c"], d["f_ir"]) if comp else
-                     (self.xs_kr, self.xs_c[:self.xs_kr.shape[0] * r].view(-1, r), d["ir"]) if self.x_off else
+                     (self.xs_kr, self.xs_c[:self.xs_kr.shape[0] * r].view(-1, r), d["ir"]) if self._x_layout else
                      (d["kr"], d["c"], d["ir"]))
             ext().mla_prep(y, y.stride(0), M,
                            [pf["pos"], self.inv_freq, d["qn"], E if d["q_map"] is None else d["q_map"], d["U"], d["Ures"],
@@ -1369,7 +1376,7 @@ class PackedMercuriusEngine:
                 pf["qr"][:M].mul_(self.rope_mscale2)
             if self.glance is not None and (not comp or pf["c0"] == 0 or
                                             (self._g_split() and pf["c0"] < GLANCE_EXACT_UNTIL)) and \
-                    (not self.x_off or pf["c0"] == 0 or self.glance["cluster"] == "prompt"):
+                    (not self._x_layout or pf["c0"] == 0 or self.glance["cluster"] == "prompt"):
                 # clustering metric: the prefill split's queries (compressed / dense4: the first chunk; exact cache with
                 # glance: glance["cluster"])
                 self._glance_moments(d, pf["qr"][:M], ql, pf["pos"][:M])
@@ -1381,7 +1388,7 @@ class PackedMercuriusEngine:
                 self._glance_pf_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
             elif comp:
                 self._pf_fovea_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
-            elif self.x_off:
+            elif self._x_layout:
                 self._x_pf_attn(d, pf["qr"][:M], ql, M, pf["c0"], olat)
             else:
                 self._pf_attn(d, pf["qr"][:M], ql, M, int(pf["pos"][0]), olat)
@@ -1932,8 +1939,8 @@ class PackedMercuriusEngine:
         the MTP cache entries (h_i, x_{i+1})); -> logits / pick / hn of the last token, self.pos = P. FoveaKV with
         fovea_prefill "compressed": chunks of PF_CHUNK tokens whatever `chunk` (the chunk is the read's unit).
         on_chunk(c0, M, hn): called after each chunk with its normed final hidden rows (M, H) bf16 (evaluation).
-        exact_offload: segment-major (_x_prefill; no MTP entries)."""
-        if self.x_off:
+        The segmented native cache calls _x_prefill and builds no MTP entries."""
+        if self._x_layout:
             return self._x_prefill(prompt, chunk, on_chunk)
         P = len(prompt)
         comp = self.kv == "foveakv" and self.fovea_prefill in PF_CHUNKED
@@ -2089,10 +2096,10 @@ class PackedMercuriusEngine:
         """segment-major exact prefill: the layers in runs that end at an MLA layer; each run goes over every chunk
         before the next run starts (the GDN-2 states advance chunk by chunk as in the chunk-major prefill, so every
         chunk sees the same inputs), with the run's MLA cache on the GPU (written by mla_prep, read by _x_pf_attn),
-        copied to the host after the run."""
+        committed to the configured native archive after the run."""
         P = len(prompt)
-        if P + 0 > self.Tmax:
-            raise ValueError(f"prompt of {P} tokens > Tmax {self.Tmax}")
+        if not 0 < P <= self.Tmax or chunk < 1:
+            raise ValueError(f"expected a positive chunk and 1..{self.Tmax} prompt tokens, got {chunk} and {P}")
         self.f_pfmode = "exact"
         C = min(chunk, P)
         self._pf_alloc(C)
@@ -2152,13 +2159,15 @@ class PackedMercuriusEngine:
         self.pos.fill_(P)
 
     def _x_store(self, d, P):
-        """after a run: the MLA layer's prompt cache (GPU) -> pinned host [k_rope | c], the decode ring (the last
+        """after a run: the MLA prompt cache -> native [k_rope | c] archive, the decode ring (the last
         X_RING tokens), and with glance the clustered layout and the page summaries of the prompt (exact keys)."""
         r = d["r"]
         kr, c = self.xs_kr, self.xs_c[:self.xs_kr.shape[0] * r].view(-1, r)
         for s0 in range(0, P, 65536):
             s1 = min(P, s0 + 65536)
             d["xh"][s0:s1].copy_(torch.cat([kr[s0:s1], c[s0:s1]], -1))
+        if self.x_off:
+            self.x_prompt_B += P * d["xh"].shape[1] * d["xh"].element_size()
         lo = max(0, P - X_RING)
         idx = torch.arange(lo, P, device=DEV)
         d["x_ring_r"][idx % X_RING] = kr[lo:P]
@@ -2264,16 +2273,23 @@ class PackedMercuriusEngine:
         self._x_attn(d, qr, ql, M, c0, lambda s0, s1: torch.cat([kr[s0:s1], c[s0:s1]], -1), c0 + M, olat)
 
     def _x_decode(self, d, M, ql, olat):
-        """decode rows (eager): their [k_rope | c] (written to the ring by mla_prep) to the host cache, then exact
-        attention over the host cache in slices, or (glance) the Glance-kept pages read exactly."""
-        p0 = int(self.posM[0])
-        n_keys = p0 + M
-        i_ = self.posM[:M] % X_RING
-        d["xh"][p0:p0 + M].copy_(torch.cat([d["x_ring_r"][i_], d["x_ring_c"][i_]], -1))
+        """Commit the ring rows to the native archive, then attend in chronological order."""
+        xh = d["xh"]
+        pos = self.posM[:M]
+        i_ = pos % X_RING
+        new = torch.cat([d["x_ring_r"][i_], d["x_ring_c"][i_]], -1)
+        if self.x_off:
+            p0 = int(pos[0])
+            xh[p0:p0 + M].copy_(new)
+            self.x_write_B += new.numel() * new.element_size()
+        else:
+            xh.index_copy_(0, pos.long(), new)
         if self.glance is not None:
             return self._xglance_decode(d, M, ql, olat)
-        xh = d["xh"]
-        self.x_read_B += n_keys * xh.shape[1] * xh.element_size()
+        n_keys = (p0 if self.x_off else int(pos[0])) + M
+        self.x_selected_B += n_keys * xh.shape[1] * xh.element_size()
+        if self.x_off:
+            self.x_read_B += n_keys * xh.shape[1] * xh.element_size()
         self._x_attn(d, self.b_qr[:M], ql, M, p0, lambda s0, s1: xh[s0:s1].to(DEV, non_blocking=True), n_keys, olat,
                      f32=X_DECODE_FP32)
 
@@ -2311,6 +2327,13 @@ class PackedMercuriusEngine:
             if d["kind"] == "mla" and 64 + d["r"] not in self.g_S0:
                 self.g_S0[64 + d["r"]] = gm.summary_start(d["G"], 64 + d["r"], DEV)
         self.x_nsplit = _fovea_splits()
+        # Scratch holds a single slice, even when the selected pages span the whole prefix.
+        layers = [d for d in self.layers if d["kind"] == "mla"]
+        if X_SLICE < 1:
+            raise ValueError("HGRT_X_SLICE must be positive")
+        rows = min(X_SLICE, self.Tmax)
+        self.x_stage = torch.empty(rows * max(d["xh"].shape[1] for d in layers), device=DEV, dtype=BF16)
+        self.x_stage_ir = torch.empty(rows * max(d["G"] for d in layers), device=DEV, dtype=torch.float32)
 
     def _xglance_sum_args(self, d, rows_c, rows_r):
         return [rows_c, rows_r, d["ir"], d["g_tmap"], self.g_S0[64 + d["r"]], d["g_mu"], d["g_U"], d["g_lr"],
@@ -2333,25 +2356,37 @@ class PackedMercuriusEngine:
             pages = self.g_plist[m * self.g_NP:m * self.g_NP + n].long()
             tok = torch.cat([tm[pages].reshape(-1).long(), torch.arange(npg * 128, t + 1, device=DEV)]).sort().values
             # (position order: the exact read's key order, so keep = 1 reproduces it bit for bit)
-            X = torch.empty(tok.numel(), d["xh"].shape[1], device=DEV, dtype=BF16)
-            gx.gather_rows(d["xh"], tok, X)
-            self.x_read_B += X.numel() * X.element_size()
-            self._x_attn_rows(d, self.b_qr[m:m + 1], ql[m:m + 1], X, d["ir"][tok], olat[m:m + 1])
-            self.x_kept = tok.numel()                          # diagnostics: tokens read by the last row
+            self._x_attn_rows(d, self.b_qr[m:m + 1], ql[m:m + 1], tok, gx, olat[m:m + 1])
+            self.x_kept = tok.numel()
 
-    def _x_attn_rows(self, d, qr, ql, X, ir, olat):
-        """one row over a gathered key set (every key visible): exact attention, same numerics as _x_attn."""
+    def _x_selected_tiles(self, d, tok, gx):
+        """Gather only the selected GPU or pinned rows without changing the fp32 reduction boundaries."""
+        xh = d["xh"]
+        width, groups = xh.shape[1], d["G"]
+        for ids in tok.split(X_SLICE):
+            count = ids.numel()
+            rows = self.x_stage[:count * width].view(count, width)
+            ir = self.x_stage_ir[:count * groups].view(count, groups)
+            gx.gather_rows(xh, ids, rows)
+            torch.index_select(d["ir"], 0, ids, out=ir)
+            size = rows.numel() * rows.element_size()
+            self.x_selected_B += size
+            if self.x_off:
+                self.x_read_B += size
+            yield rows, ir
+
+    def _x_attn_rows(self, d, qr, ql, tok, gx, olat):
+        """A single query sees every row of its selected set, in the exact reader's order."""
         Hh, G, r = d["Hh"], d["G"], d["r"]
         hg, E = Hh // G, 64 + r
         q = torch.cat([qr, ql], -1).view(1, G, hg, E).permute(1, 2, 0, 3).reshape(G, 1, hg, E)
         q = q[:, 0].float() if X_DECODE_FP32 else q.to(BF16)
         acc = L = None
-        for s0 in range(0, X.shape[0], X_SLICE):
-            s1 = min(X.shape[0], s0 + X_SLICE)
+        for X, ir in self._x_selected_tiles(d, tok, gx):
             if X_DECODE_FP32:
-                o, l = self._x_attn_part32(q, X[s0:s1], ir[s0:s1], d["D"] ** -0.5, G)
+                o, l = self._x_attn_part32(q, X, ir, d["D"] ** -0.5, G)
             else:
-                o, l = self._x_attn_part(q, X[s0:s1], ir[s0:s1], d["D"] ** -0.5, G, hg, 1, r)
+                o, l = self._x_attn_part(q, X, ir, d["D"] ** -0.5, G, hg, 1, r)
             if acc is None:
                 acc, L = o.float(), l.float().contiguous()
             else:
@@ -2359,8 +2394,8 @@ class PackedMercuriusEngine:
         olat.copy_(acc.view(G, hg, 1, r).permute(2, 0, 1, 3).reshape(1, Hh, r))
 
     def x_snapshot(self):
-        """exact_offload: the decode state after a prefill (GDN-2 states, rings, position, Glance page counts), to run
-        several reads from one prefill (restore with x_restore; the host cache rows past the prompt are rewritten by
+        """Native segmented cache, the decode state after a prefill (GDN-2 states, rings, position, Glance page counts), to run
+        several reads from one prefill (restore with x_restore, the archive rows past the prompt are rewritten by
         the next decode before they are read)."""
         mla = [d for d in self.layers if d["kind"] == "mla"]
         return dict(gdn=self._snapshot(), pos=self.pos.clone(), pick=self.pick.clone(), logits=self.logits[:1].clone(),
@@ -2377,11 +2412,11 @@ class PackedMercuriusEngine:
             d["g_nsum"].copy_(n)
 
     def set_glance_exact(self, on):
-        """exact_offload engines built with glance: switch the decode read between Glance alone (on, the default) and
+        """native engines built with glance: switch the decode read between Glance alone (on, the default) and
         exact attention (off) after a prefill; the prefill builds the summaries and the layout either way (it must run
         with glance on)."""
-        if not self.x_off:
-            raise ValueError("set_glance_exact: exact_offload engines only")
+        if not self._x_layout:
+            raise ValueError("set_glance_exact requires the segmented exact cache")
         if getattr(self, "_glance_x", None) is None:
             if self.glance is None:
                 raise ValueError("set_glance_exact: the engine was built without glance")
@@ -2502,7 +2537,7 @@ class PackedMercuriusEngine:
         """a decode row's kept pages must fit the score scratch (glance_slot_stride: the kept set + 4 spare pages), and
         in memory mode a row group's kept pages the page cache: only page scores tied at the threshold past the 4 spare
         pages can break either; the kernels count it. Raises instead of returning wrong numbers."""
-        if self.glance is None or self.x_off:
+        if self.glance is None or self._x_layout:
             return
         failed = self.g_cnt[-1]
         if self.glance.get("mode") == "memory":
@@ -3329,8 +3364,8 @@ class PackedMercuriusEngine:
                            [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]] + ([self.g_SS] if mem else []))
 
     def _graph(self, M, slots):
-        if self.x_off:
-            raise RuntimeError("exact_offload decodes eagerly (host reads): call _rows(M, False) without a graph")
+        if self._x_layout:
+            raise RuntimeError("the segmented exact cache decodes eagerly, use step() without graph capture")
         self._drop_arena_prefill()
         key = (M, slots, self.fovea_on)
         if key not in self.graphs:
@@ -3364,6 +3399,8 @@ class PackedMercuriusEngine:
         exact attention and, with FoveaKV, the tiered decode). Default: every k from 0 to maxM - 1 (what k="auto" uses).
         extra: also capture and calibrate blocks up to `extra` drafts (prompt-lookup drafts, Session pld) without
         changing the MTP depth policy's range (max(ks))."""
+        if self._x_layout:
+            raise RuntimeError("the segmented exact cache decodes eagerly, use step() without graph capture")
         if ks is None:
             ks = tuple(range(self.maxM)) if self.mtp is not None else (0,)
         kmtp = max(ks)
@@ -3388,6 +3425,10 @@ class PackedMercuriusEngine:
     @torch.no_grad()
     def _run(self, toks, use_graph=True, slots=False):
         M = len(toks)
+        if self._x_layout:
+            pos = int(self.pos)
+            if not 1 <= M <= self.maxM or pos < 0 or pos + M > self.Tmax:
+                raise ValueError("native MLA decode rows exceed the configured batch or token capacity")
         if slots or getattr(self, "_arena_own", False):           # decoding starts: drop the prefill's arena buffers
             self._drop_arena_prefill()
         self.toks[:M].copy_(torch.tensor(toks, device=DEV))
