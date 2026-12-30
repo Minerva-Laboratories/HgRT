@@ -27,4 +27,3 @@ def test_rank_layout(monkeypatch):
     assert pb.rank_scratch(index(3), 16, 16, 8192) is None
     assert pb.rank_scratch(index(3), 16, 16, 0) is None
     assert pb.rank_scratch(None, 16, 16, 8192) is None
-

@@ -1,5 +1,5 @@
 """[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/kernels.py
-at fix/isolated-glance-tiles 53d90e2, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
+at perf/prefill-reuse-ranks30 095c5ac, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
 Never fork kernel changes here.]
 
 Glance + FoveaKV nested-code training read for Mercurius MLA attention (CB4 2+2, the default, or CB6 2+2+2):

@@ -1,5 +1,5 @@
 """[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/pages_block.py
-at fix/isolated-glance-tiles 53d90e2, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
+at perf/prefill-reuse-ranks30 095c5ac, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
 Never fork kernel changes here.]
 
 Block page kernels of the Glance + FoveaKV MLA read (kernels.PG_IMPL = "block"; shared pages only).
