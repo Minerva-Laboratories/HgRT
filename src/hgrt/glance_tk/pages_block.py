@@ -105,7 +105,7 @@ def blk_k(ql_ptr, qr_ptr, do_ptr, kd_ptr, vd_ptr, ird_ptr, sel_ptr, boff_ptr, bp
           BN: tl.constexpr, MODE: tl.constexpr, RS: tl.constexpr, AGG: tl.constexpr = 0, NBC: tl.constexpr = 1024,
           z0=0, lv1=1, lv2=2, HOLDQ: tl.constexpr = False, SEM: tl.constexpr = SEM_DEF, EXCL: tl.constexpr = False,
           X3: tl.constexpr = False, bix_ptr=None, rmask_ptr=None, BIX: tl.constexpr = False, pmin_ptr=None,
-          SKIP2: tl.constexpr = False):
+          SKIP2: tl.constexpr = False, rank_ptr=None, CACHE_RANK: tl.constexpr = False):
     """One program per block of RB rows (all H heads); its pages of segment sidx (layout pages p0 ..) are
     bpage[boff[b * nseg + sidx] : boff[b * nseg + sidx + 1]] (ascending); sel (n, P) uint8 = the rows' selection.
     X3 (kernels.SEL_PREC "x3"): modes 0-2 take the logits at fp32 level from the lo parts of the queries (qlo / qrlo)
@@ -171,27 +171,28 @@ def blk_k(ql_ptr, qr_ptr, do_ptr, kd_ptr, vd_ptr, ird_ptr, sel_ptr, boff_ptr, bp
             jend = PAGE_C
         for j in range(0, jend, BN):
             sl = sb + j + offs_n
-            kr = tl.load(kd_ptr + sl[:, None] * KW + DL + offs_r[None, :])
-            if HOLDQ:
-                mj = mrow
-            else:
-                mj = mrow + z0 * j                # = mrow; loop-variant, so the NC query chunks are not all held
-            raw = tl.dot(qq, tl.trans(kr))
-            if XS:                                # coded keys are fp16 by definition: query lo only
-                raw += tl.dot(qqlo, tl.trans(kr)) * (1.0 / 2048.0)
-            dp = tl.zeros([BM, BN], tl.float32)
-            for c in tl.static_range(NC):
-                q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
-                k = tl.load(kd_ptr + sl[:, None] * KW + c * 128 + offs_d[None, :])
-                raw += tl.dot(q, tl.trans(k))
-                if XS:
-                    raw += tl.dot(_ldr(qlo_ptr, mj, ok, c * 128, DL, 128), tl.trans(k)) * (1.0 / 2048.0)
-                if MODE == 4:
-                    do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
-                    v = tl.load(vd_ptr + sl[:, None] * DL + c * 128 + offs_d[None, :])
-                    dp += tl.dot(do, tl.trans(v))
-            irt = tl.load(ird_ptr + sl[None, :] * NG + grp[:, None])
-            s = raw * irt * scale
+            if not (CACHE_RANK and MODE == 2):
+                kr = tl.load(kd_ptr + sl[:, None] * KW + DL + offs_r[None, :])
+                if HOLDQ:
+                    mj = mrow
+                else:
+                    mj = mrow + z0 * j                # = mrow; loop-variant, so the NC query chunks are not all held
+                raw = tl.dot(qq, tl.trans(kr))
+                if XS:                                # coded keys are fp16 by definition: query lo only
+                    raw += tl.dot(qqlo, tl.trans(kr)) * (1.0 / 2048.0)
+                dp = tl.zeros([BM, BN], tl.float32)
+                for c in tl.static_range(NC):
+                    q = _ldr(ql_ptr, mj, ok, c * 128, DL, 128)
+                    k = tl.load(kd_ptr + sl[:, None] * KW + c * 128 + offs_d[None, :])
+                    raw += tl.dot(q, tl.trans(k))
+                    if XS:
+                        raw += tl.dot(_ldr(qlo_ptr, mj, ok, c * 128, DL, 128), tl.trans(k)) * (1.0 / 2048.0)
+                    if MODE == 4:
+                        do = _ldr(do_ptr, mj, ok, c * 128, DL, 128)
+                        v = tl.load(vd_ptr + sl[:, None] * DL + c * 128 + offs_d[None, :])
+                        dp += tl.dot(do, tl.trans(v))
+                irt = tl.load(ird_ptr + sl[None, :] * NG + grp[:, None])
+                s = raw * irt * scale
             if MODE == 0:
                 s = tl.where(sel[:, None], s, -float("inf"))
                 m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -201,7 +202,17 @@ def blk_k(ql_ptr, qr_ptr, do_ptr, kd_ptr, vd_ptr, ird_ptr, sel_ptr, boff_ptr, bp
             if MODE == 1 or MODE == 2:
                 tok = tl.load(tmap_ptr + p * PAGE_C + j + offs_n)
                 selu = (_unit_vec(sel.to(tl.int32), RS, BM) > 0) & okr
-                rank = _unit_rank(s - lse[:, None], lnrs, RS, AGG, BM, BN)
+                if CACHE_RANK:
+                    # Same union entry and refinement unit in both passes. The
+                    # final partial row is masked by selu when constructing lists.
+                    unit = e * (BM // RS) + tl.arange(0, BM // RS)
+                    slot = unit[:, None] * PAGE_C + j + offs_n[None, :]
+                if CACHE_RANK and MODE == 2:
+                    rank = tl.load(rank_ptr + slot)
+                else:
+                    rank = _unit_rank(s - lse[:, None], lnrs, RS, AGG, BM, BN)
+                    if CACHE_RANK:
+                        tl.store(rank_ptr + slot, rank)
                 bb = tl.minimum(tl.maximum((-rank * inv_w).to(tl.int32), 0), NBC - 1)
                 if MODE == 1:
                     tl.atomic_add(hist_ptr + uid[:, None] * NBC + bb, 1, mask=selu[:, None], sem=SEM)
@@ -489,7 +500,20 @@ def row_blocks(rows, n, rb):
     return torch.unique(rows.long() // rb).to(torch.int32), rmask
 
 
-def blk_pass(mode, ql, qr_, bi, n, MAXS, scale, cfg, kw, a, rows=None):
+def rank_scratch(bi, heads, rs, limit):
+    """Bounded fp32 ranks for one histogram/list pair, in union-entry order."""
+    if limit <= 0 or bi is None or heads % rs:
+        return None
+    rb = _rb(1, bi, heads)
+    if rb != _rb(2, bi, heads):
+        return None
+    count = bi.fwd_lists(rb)[3] * rb * (heads // rs) * PAGE_C.value
+    if not count or count > min(limit // 4, 2**31 - 1):
+        return None
+    return torch.empty(count, device=bi.tmap.device, dtype=torch.float32)
+
+
+def blk_pass(mode, ql, qr_, bi, n, MAXS, scale, cfg, kw, a, rows=None, rank_buffer=None):
     """One page pass (MODE 0..4) of all row blocks over every segment. a: kernels._named pointers. rows (int index):
     only those rows are read / written (their row blocks; a guard redo)."""
     _, bn, w, ns = CFG.get(mode, (bi.rb, BN, WARPS, STAGES))
@@ -513,7 +537,8 @@ def blk_pass(mode, ql, qr_, bi, n, MAXS, scale, cfg, kw, a, rows=None):
                  bi.nseg, MAXS, scale, 1 / K.BIN_W, cfg["lnrs"], bi.T, a["XW"], qlo, qrlo, kdlo),
                 dict(H=H, NG=NG, DL=DL, DR=DR, RB=rb, MODE=mode, RS=cfg["RS"], AGG=cfg["AGG"], lv1=cfg["lv"][0],
                      lv2=cfg["lv"][1], HOLDQ=HOLDQ, SEM=K.ATOM_SEM, num_stages=ns, EXCL=a["EXCL"], X3=x3,
-                     bix_ptr=bix, rmask_ptr=rmask, BIX=bix is not None, pmin_ptr=pmin, SKIP2=sk))
+                     bix_ptr=bix, rmask_ptr=rmask, BIX=bix is not None, pmin_ptr=pmin, SKIP2=sk,
+                     rank_ptr=rank_buffer, CACHE_RANK=rank_buffer is not None))
 
 
 def blk_dkv(ql, qr_, dol, bi, lse, dd, accC, accR, sbc, sbr, dir_, seg0, Lseg, n, T, scale, seed, kw, common,

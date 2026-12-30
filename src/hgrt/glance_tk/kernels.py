@@ -191,6 +191,7 @@ LO_SC = 2048.0                             # lo parts are scaled by 2^11 (kept i
 # Pass timing (profiling only): GLANCE_PASS_TIMES=1 (or PASS_TIMES = [] at run time) records CUDA events around every
 # page / band pass, the segment decodes, the refinement read and the list build of mla_fwd; pass_times() sums them per
 # name (it synchronises; nothing inside mla_fwd does). None = off (no events).
+RANK_CACHE_BYTES = int(os.environ.get("HGRT_GLANCE_RANK_BYTES", "0"))
 PASS_TIMES = [] if os.environ.get("GLANCE_PASS_TIMES", "0") != "0" else None
 
 
@@ -1610,14 +1611,14 @@ def _resource_key(query, kw):
     return query.device, query.dtype, settings
 
 
-def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, rows=None, **ptrs):
+def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, rows=None, rank_buffer=None, **ptrs):
     a = _named(ql.device, **ptrs)
     if P == 0:
         return
     if cfg.get("blk") is not None:                                      # PG_IMPL "block" (pages_block.py)
         from . import pages_block as PB
         with _Span(f"blk{mode}" + ("_redo" if rows is not None else "")):
-            return PB.blk_pass(mode, ql, qr_, cfg["blk"], n, MAXS, scale, cfg, kw, a, rows)
+            return PB.blk_pass(mode, ql, qr_, cfg["blk"], n, MAXS, scale, cfg, kw, a, rows, rank_buffer)
     if rows is not None:
         raise NotImplementedError("row-restricted page passes: PG_IMPL 'block' only")
     _no_sd(kv, "pg_k")
@@ -1848,7 +1849,12 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
     for k, f in enumerate(budgets):
         need[:, k] = torch.ceil(f * cnt.double()).to(torch.int32).flatten()
     hist = torch.zeros(UR, NB, dtype=torch.int32, device=dev)
-    _pg(1, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, hist=hist)
+    # The buffer is local to these two launches. Redo and backward use their
+    # own row masks and always recompute. Zero keeps the normal path unchanged.
+    rank_buffer = None
+    if P and cfg.get("blk") is not None and RANK_CACHE_BYTES:
+        rank_buffer = PB.rank_scratch(idx, H, cfg["RS"], RANK_CACHE_BYTES)
+    _pg(1, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, hist=hist, rank_buffer=rank_buffer)
     _bd(1, ql, qr_, kv, ex, ir, n, qpos0, S1, scale, cfg, kw, lse=lse_c, hist=hist)
     sp = _Span("lists").__enter__()
     bo = torch.empty(UR, 6, dtype=torch.int32, device=dev)
@@ -1868,7 +1874,8 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
              cval=_new((max(NCd, 1),), torch.float32, dev, -float("inf")),
              cpos=_new((max(NCd, 1),), torch.int32, dev, 0))
     sp.__exit__()
-    _pg(2, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, **L)
+    _pg(2, ql, qr_, kv, ir, idx, n, P, S1, scale, cfg, kw, lse=lse_c, rank_buffer=rank_buffer, **L)
+    del rank_buffer
     _bd(2, ql, qr_, kv, ex, ir, n, qpos0, S1, scale, cfg, kw, lse=lse_c, **L)
     _sel_done(cfg)
     with _Span("resolve"):
