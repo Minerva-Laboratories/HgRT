@@ -24,6 +24,24 @@ from . import kvstore
 DEV = "cuda"
 
 
+def _verify_room(runner, pos):
+    """Number of rows before a block encode or a change to the exact tail.
+
+    The graph path calls pre_step for the whole batch before writing any keys.
+    A shift on row j > 0 would also apply to earlier queries and could survive
+    rejection of row j. A shift on the first row is safe because it is kept.
+    """
+    block = kvstore.BLK
+    room = block - pos % block
+    if runner.ga:
+        from ..stack import fg
+        # pre_step retires one page when (pos + 1 - window) reaches a block multiple.
+        retired = max(0, (pos + 1 - fg.W) // block)
+        next_shift = (retired + 1) * block + fg.W - 1
+        room = min(room, next_shift - pos)
+    return room
+
+
 def gdn_rows(m, y, conv, rec, conv_out, rec_out):
     """Gated DeltaNet over B rows from (conv, rec) without changing them; y (1, B, H) -> (1, B, H); conv_out[j], rec_out[j]
     <- the states after row j.  Same arithmetic as the module's one-token path, row after row."""
@@ -284,7 +302,10 @@ class Verifier:
         """rows toks (B ints) at positions pos .. -> logits (B, V) fp32 numpy; hidden before the final norm in
         self.np["hraw"].  Caches hold all B rows afterwards: rollback() keeps the accepted ones."""
         R, b, tiers, B = self.R, self.b, self.R.tiers, self.B
-        assert len(toks) == B
+        if len(toks) != B:
+            raise ValueError("token count must match the verifier row count")
+        if R.ga and (B > _verify_room(R, pos) or any(c.n != pos for c in R.comp.values())):
+            raise ValueError("graph verification would cross a KV boundary or start at the wrong position")
         R.emb(np.asarray(toks, np.int64), b["emb"].numpy())
         b["pos"].copy_(torch.arange(pos, pos + B))
         ga = R.ga
@@ -333,6 +354,8 @@ class Verifier:
     def keep(self, m):
         """keep rows 0 .. m (m + 1 rows) of the last run: caches and recurrent states as after those rows only"""
         R, B = self.R, self.B
+        if not 0 <= m < B:
+            raise ValueError("accepted row is outside the current verification batch")
         self.commit(m)
         n = self.pos0 + m + 1
         if R.ga:
@@ -525,11 +548,8 @@ class Speculator:
         return drafts
 
     def verify(self, x, drafts, pos):
-        """one main pass over [x] + drafts -> (logits (B, V), the drafts verified); the verification time feeds V(M).
-        A pass never crosses a 128-token block boundary: the compressed caches encode a block in pre_step(), which runs
-        for all B rows before any row's K/V is written, so a block completed inside a pass would be encoded from an
-        unwritten (or a rejected row's) tail.  At most 128 - pos % 128 rows: blocks are encoded at a pass's start only."""
-        room = 128 - pos % 128
+        """Verify a prefix whose rows all see the same compressed-cache boundary."""
+        room = _verify_room(self.R, pos)
         if len(drafts) + 1 > room:
             drafts = drafts[:room - 1]
             self._probs = self._probs[:len(drafts)]
