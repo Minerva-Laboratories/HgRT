@@ -251,6 +251,8 @@ GLANCE_PF_READ = os.environ.get("HGRT_GLANCE_PF_READ", "block")  # compressed Gl
                                 # glance_tk.kernels.DETERMINISTIC (2026-12-18; before, the refinement lists' slot order
                                 # moved a chunk's output by up to 4.6e-3 rel and memory vs compute logits differed); default again since then
 assert GLANCE_PF_READ in ("rows", "block")
+# Optional single-row host reader. Fetch into the first pass, then reuse the staged records for refinement.
+GLANCE_STAGE_IN_SCORE = os.environ.get("HGRT_GLANCE_STAGE_IN_SCORE", "0") == "1"
 GLANCE_PF_RULE = os.environ.get("HGRT_GLANCE_PF_RULE", "chunk")   # compressed Glance prefill, which pages and exact
                                 # region a prompt row reads (chunks from PF_CHUNK on; the first chunk reads exactly):
                                 # "chunk" (default) every row of a chunk those of the chunk start cs (llama.cpp profile
@@ -2752,6 +2754,8 @@ class PackedMercuriusEngine:
              d["g_tmap"], self.g_plist, self.g_npsel, self.g_nslot, self.g_qmb, self.f_lp, self.g_thr]
         self._glance_storage(d, sel, t)
         g = self.glance
+        if GLANCE_STAGE_IN_SCORE and mem and M == 1 and g["decode_store"] == "stage" and not extra:
+            extra = [-1, 0, 1]  # decode, base mass from this row, fetch the selected records while scoring
         gx.glance_attn([self.b_qr[a:a + M], ql, self.b_qrr[a:a + M], qlr, self.g_lev], posM, M, self.nsf, sel, t,
                        [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)] + extra, self.g_shr,
                        [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1], self.g_SS])

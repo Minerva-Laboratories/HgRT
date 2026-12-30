@@ -742,6 +742,7 @@ struct GlRead {
   // refine, write] logical byte counters. Refinement placement is independent of coarse storage.
   int cmod, mem, RB, ir32, cs;                                  // cs >= 0: prompt rows of the chunk at cs
   const uint8_t* cache; const int* page_slot; unsigned long long* pcie;
+  const uint8_t* hrec; int stage_c;
 };
 // page record (host pool and VRAM cache slots), one per layout page, 128-B multiple for r = 384 / 512 / 640:
 //   [latent plane 1: 128 x r/4][RoPE plane 1: 128 x 16][latent gain codes: 128 x r/128 int16][RoPE gain codes: 128 int16]
@@ -752,6 +753,42 @@ __device__ __forceinline__ long slot_tok(const GlRead& F, int m, int s, int nps,
   return s < nps * PG ? (long)F.tmap[(size_t)F.plist[(size_t)m * F.NP + (s >> 7)] * PG + (s & (PG - 1))]
                       : (long)npg * PG + (s - nps * PG);
 }
+
+// A unit of CH consecutive slots lies in exactly one page. Each participating
+// lane moves one aligned vector from that page. Preserve the four regions of
+// the archive so pass two can use the same records as the unfused path.
+template <int AR> struct PendingCoarse {
+  uint4 word;
+  uint4* dest;
+  __device__ __forceinline__ void issue(const GlRead& F, int unit, int nps) {
+    static_assert(PG % CH == 0 && CH == 16, "unit must divide the record");
+    constexpr int bytes = CH * (AR / 4 + 16 + 2 * (AR / 128 + 1));
+    constexpr int lat = CH * AR / 4, rot = CH * 16, gc = CH * (AR / 128) * 2;
+    static_assert(bytes % 16 == 0 && bytes / 16 <= 512, "unit vector count");
+    const int slot = unit * CH / PG, k = threadIdx.x * 16;
+    dest = nullptr;
+    if (slot >= nps || k >= bytes) return;
+    const int p = F.plist[slot], j = unit * CH % PG;
+    if (k == 0 && j == 0) {
+      const_cast<int*>(F.page_slot)[p] = slot < F.stage_c ? slot : -1;
+      if (slot == 0) {
+        atomicAdd(F.pcie, (unsigned long long)min(F.stage_c, nps) * F.RB);
+        if (nps > F.stage_c) atomicAdd(F.pcie + 3, (unsigned long long)(nps - F.stage_c));
+      }
+    }
+    if (slot >= F.stage_c) return;
+    const int off = k < lat ? j * (AR / 4) + k
+                  : k < lat + rot ? PG * (AR / 4) + j * 16 + k - lat
+                  : k < lat + rot + gc ? PG * (AR / 4 + 16) + j * (AR / 128) * 2 + k - lat - rot
+                  : PG * (AR / 4 + 16 + 2 * (AR / 128)) + j * 2 + k - lat - rot - gc;
+    const auto* src = reinterpret_cast<const uint4*>(F.hrec + (size_t)p * F.RB + off);
+    dest = reinterpret_cast<uint4*>(const_cast<uint8_t*>(F.cache) + (size_t)slot * F.RB + off);
+    word = *src;
+  }
+  __device__ __forceinline__ void publish() {
+    if (dest) *dest = word;
+  }
+};
 
 // PASS 1: coarse scores of every slot -> sc. PASS 2: every slot at its level -> split partials (m, l, ax, ar).
 // TC (HGRT_GLANCE_READ_TC, default 1): the products of the coded tokens on the bf16 tensor cores as fovea_codes_k does
@@ -767,7 +804,7 @@ constexpr int GR_RHS = 24;
 __host__ __device__ constexpr int gread_smem(int AR, bool TC) {
   return (CH * (AR + (TC ? 8 : 4)) + CH * (ARD + (TC ? 8 : 4)) + (TC ? (8 * 16 * GR_RHS + 16 * GR_RHS + 16) : 0)) * 4;
 }
-template <int AR, int PASS, bool TC>
+template <int AR, int PASS, bool TC, bool Stage = false>
 __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict__ qr, const float* __restrict__ ql,
     const float* __restrict__ qrr, const float* __restrict__ qlr, const long* __restrict__ npos, float scale, GlRead F,
     float* __restrict__ sc, int ns, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pax,
@@ -851,7 +888,9 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
       else { const float rk = F.rank[(size_t)m * F.SS + sl];
              const bool in6 = rk > th6 || (rk == th6 && sl <= tie6), in4 = rk > th4 || (rk == th4 && sl <= tie4);
              q_tr = in6 ? 3 : (in4 ? 2 : 1); }
-      if (F.mem && sl < nps * PG) q_cs = F.page_slot[F.plist[(size_t)m * F.NP + (sl >> 7)]];
+      if (Stage) {
+        if (sl < nps * PG && sl / PG < F.stage_c) q_cs = sl / PG;
+      } else if (F.mem && sl < nps * PG) q_cs = F.page_slot[F.plist[(size_t)m * F.NP + (sl >> 7)]];
       if (q_tr != 0) {
         const short* gr_ = q_cs >= 0
             ? reinterpret_cast<const short*>(F.cache + (size_t)q_cs * F.RB + (size_t)PG * (AR / 4 + 16) + PG * NH * 2) + (sl & (PG - 1))
@@ -860,12 +899,18 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
       }
     }
   };
-  if (pf && tid < CH && (int)blockIdx.x < nun) fetch(blockIdx.x);
+  PendingCoarse<AR> pending;
+  if (Stage) pending.issue(F, blockIdx.x, nps);
+  if (!Stage && pf && tid < CH && (int)blockIdx.x < nun) fetch(blockIdx.x);
   for (int u = blockIdx.x; u < nun; u += ns) {
     const int s0 = u * CH, tn = min(CH, nsl - s0);
+    if (Stage) {
+      pending.publish();
+      if (u + ns < nun) pending.issue(F, u + ns, nps);
+    }
     __syncthreads();
     if (tid < CH) {
-      if (!pf) fetch(u);
+      if (Stage || !pf) fetch(u);
       const int tr = q_tr;
       const long tok = q_tok;
       if (tid < tn) {
@@ -889,7 +934,7 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
         if (tr != 0) sgr[tid] = F.glut64[q_gr];
       }
       stok[tid] = tok; tier[tid] = tr; sblk[tid] = (int)(tok / PG);
-      if (pf && u + ns < nun) fetch(u + ns);            // the next unit's setup, in flight during this unit
+      if (!Stage && pf && u + ns < nun) fetch(u + ns);            // the next unit's setup, in flight during this unit
     }
     __syncthreads();
     if (tid < tn * NH) { const int tt = tid / NH, c = tid % NH; if (tier[tt] != 0) sg[tt][c] = F.glut128[pgl[tt][c]]; }
@@ -1185,6 +1230,7 @@ template <int AR, bool TC> static void gread_attr() {   // dynamic shared memory
   static bool done = false;
   if (done) return;
   cudaFuncSetAttribute(glance_read_k<AR, 1, TC>, cudaFuncAttributeMaxDynamicSharedMemorySize, gread_smem(AR, TC));
+  if (TC) cudaFuncSetAttribute(glance_read_k<AR, 1, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, gread_smem(AR, true));
   cudaFuncSetAttribute(glance_read_k<AR, 2, TC>, cudaFuncAttributeMaxDynamicSharedMemorySize, gread_smem(AR, TC));
   done = true;
 }
@@ -1427,8 +1473,8 @@ template <typename T> T* ptr(const torch::Tensor& t) { return reinterpret_cast<T
 GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::vector<double>& f) {
   // t: [cc, c2, c3, rc, r2, r3, gc, gr, glut128, glut64, Mc, Mr, sink_c, sink_r, ring_c, ring_r, ir, tmap, plist, npsel,
   //     nslot, qmb, rank, thr]; i: [sinks, rule, NP, NB]; f: [sk2, sk4, sk6, sv2, sv4, sv6]
-  TORCH_CHECK((t.size() == 24 || t.size() == 28) && i.size() >= 4 && i.size() <= 8 && f.size() == 6, "glance: argument lists");
-  GlRead F;
+  TORCH_CHECK((t.size() == 24 || t.size() == 28) && i.size() >= 4 && i.size() <= 9 && f.size() == 6, "glance: argument lists");
+  GlRead F; F.hrec = nullptr; F.stage_c = 0;
   F.levels = nullptr;
   F.cc = ptr<uint8_t>(t[0]); F.c2 = ptr<uint8_t>(t[1]); F.c3 = ptr<uint8_t>(t[2]);
   F.rc = ptr<uint8_t>(t[3]); F.r2 = ptr<uint8_t>(t[4]); F.r3 = ptr<uint8_t>(t[5]);
@@ -1576,6 +1622,23 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
   if (g.size() > 5) F.SS = (int)g[5];                   // g[5]: slot stride of sc / rank (a bound on a row's slots)
   TORCH_CHECK(sel[10].numel() >= M * AH * F.SS && sel[13].numel() >= M * ns * AH * r && sel[3].numel() >= M * AH * F.NP,
               "glance_attn: scratch");
+  // The row's compact page order is also the stage order. When rows share a
+  // stage they need the original union. Cache hits also need the original map.
+  const bool pipe = i.size() > 8 && i[8] && F.mem && M == 1 && F.cs < 0 && read_tc()
+                    && sel.size() == 27 && !sel[19].numel();
+  if (pipe) {
+    TORCH_CHECK(t.size() == 28 && t[24].scalar_type() == torch::kUInt8 && t[25].scalar_type() == torch::kInt
+                && (r == 384 || r == 512 || r == 640), "glance_attn: invalid staged record types");
+    TORCH_CHECK(F.NP > 0 && ns > 0 && F.page_slot && F.cache && F.pcie && F.RB == rec_bytes(r)
+                && t[24].dim() == 2 && t[24].size(0) > 0 && t[24].is_cuda() && t[24].is_contiguous()
+                && t[25].is_cuda() && t[25].is_contiguous() && t[25].numel() >= F.NP
+                && sel[26].is_pinned() && sel[26].dim() == 2 && sel[26].size(1) == F.RB
+                && sel[26].size(0) >= F.NP && sel[26].is_contiguous() && sel[26].scalar_type() == torch::kUInt8
+                && (reinterpret_cast<uintptr_t>(F.cache) % 16) == 0 && (reinterpret_cast<uintptr_t>(sel[26].data_ptr()) % 16) == 0,
+                "glance_attn: invalid staged record storage");
+    F.hrec = ptr<uint8_t>(sel[26]);
+    F.stage_c = t[24].size(0);
+  }
   // the overflow counter of the slot bound: cnt's last element when cnt has more than M (glance_slot_stride)
   int* ovf = g.size() > 5 && sel[8].numel() > M ? cnt + sel[8].numel() - 1 : nullptr;
   // sel[17], sel[18] (optional): 4-bit summaries (nibbles, scales); sel[19..]: memory mode cache state
@@ -1593,9 +1656,9 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
                                       const_cast<int*>(F.nslot), cnt, F.cs, g.size() > 5 ? F.SS : 0, ovf);
   // memory mode: the page cache update and the misses' fetch (PCIe) on a side stream, overlapped with q . M_b on this
   // one (it reads none of what they write); joined before the read (HGRT_GLANCE_FETCH_FORK=0: all in order here)
-  const bool fork = F.mem && fetch_fork();
+  const bool fork = F.mem && !pipe && fetch_fork();
   if (fork) fork_side(st);
-  if (F.mem) {
+  if (F.mem && !pipe) {
     TORCH_CHECK(sel.size() == 27, "glance_attn: memory mode cache state");
     const cudaStream_t sm = fork ? g_side : st;
     const int C = t[24].size(0);
@@ -1613,6 +1676,10 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
 #define GL_RANK(AR)                                                                                                   \
   if (read_tc()) {                                                                                                    \
     gread_attr<AR, true>();                                                                                           \
+    if (pipe) \
+    glance_read_k<AR, 1, true, true><<<dim3(ns, M), 16 * 32, gread_smem(AR, true), st>>>(qr, ql, qrr, qlr, np_, scale, F,   \
+                                                         sc, ns, nullptr, nullptr, nullptr, nullptr, 0);      \
+    else \
     glance_read_k<AR, 1, true><<<dim3(ns, M), 16 * 32, gread_smem(AR, true), st>>>(qr, ql, qrr, qlr, np_, scale, F,   \
                                                          sc, ns, nullptr, nullptr, nullptr, nullptr, read_pf());      \
   } else {                                                                                                            \
