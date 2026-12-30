@@ -179,6 +179,8 @@ def _cmp_config(a, b):
             # The original cache backend had no staging or resident override.
             g.setdefault("decode_store", "cache")
             g.setdefault("resident", False)
+            # Prior snapshots omitted the prefill rule. Interpret them as the historical default.
+            g["prefill_rule"] = g.get("prefill_rule") or "chunk"
     return a == b
 
 

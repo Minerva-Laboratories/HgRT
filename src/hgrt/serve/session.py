@@ -557,6 +557,8 @@ class Session:
             block = [x] + drafts
             t0 = now()
             e._run(block, slots=bool(drafts))
+            if self.glance:
+                e.glance_check()  # no callback may see a token from an overflowed speculative block
             acc_v, t_res, t_bonus = self._accept(e.logits[:len(block)], drafts, seen, pres, sp, generator)
             tv = now() - t0
             a, t, stop_draft = 0, None, False                  # the sequential rule over the precomputed outcomes

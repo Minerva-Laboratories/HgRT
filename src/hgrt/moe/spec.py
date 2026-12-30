@@ -323,7 +323,7 @@ class Verifier:
                 tiers.rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"], nxt)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
-        stream.synchronize()
+        R._sync_decode(stream)
         t1 = time.perf_counter()
         lg = R.lm(self.np["hf"])
         tm["gpu_s"] += t1 - t

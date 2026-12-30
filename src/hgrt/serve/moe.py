@@ -436,7 +436,7 @@ def main(argv=None):
     ap.add_argument("--cpu-kernel", choices=["ggml", "vnni"], default="ggml")
     ap.add_argument("--cpu-threads", type=int, default=4)
     ap.add_argument("--no-sparsepage", action="store_true", help="read every page (default: the top --keep of them)")
-    ap.add_argument("--no-foveakv", action="store_true", help="16-bit K/V reads (needs --no-sparsepage for GQA group 8)")
+    ap.add_argument("--no-foveakv", action="store_true", help="resident bf16 K/V (native SparsePage needs group_size support for GQA group 8)")
     ap.add_argument("--keep", type=float, default=0.2, help="SparsePage: fraction of the 128-token pages read")
     ap.add_argument("--exact-read", type=int, default=1024, help="attention is read exactly up to this context length")
     ap.add_argument("--log", default=None)
@@ -448,7 +448,9 @@ def main(argv=None):
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
     ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
     ap.add_argument("--summary-bits", type=int, default=32, help="Glance page summaries: 32 (fp32) or 4 (s4)")
-    ap.add_argument("--page-read", default="glance", help="glance (final read) | stack (older SparsePage read)")
+    ap.add_argument("--native-policy", choices=["legacy", "shared_v1"], default="legacy",
+                    help="native final SparsePage only. shared_v1 enables shared seeds, stable ties and decimal budgets")
+    ap.add_argument("--page-read", choices=["glance", "stack"], default="glance", help="glance (final read) | stack (older SparsePage read)")
     ap.add_argument("--kv-mem", action="store_true", help="memory mode: KV code planes in pinned host memory")
     ap.add_argument("--mem-cache", type=float, default=1.5, help="memory mode: VRAM page cache = this x the kept pages")
     ap.add_argument("--kv-tier", choices=["", "nvme"], default="",
@@ -477,6 +479,7 @@ def main(argv=None):
     mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
+    mc.native_policy = a.native_policy
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
     mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
     mc.kv_tier, mc.tier_dir, mc.tier_host, mc.tier_margin = a.kv_tier, a.tier_dir, a.tier_host, a.tier_margin

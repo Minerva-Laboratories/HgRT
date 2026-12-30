@@ -23,7 +23,7 @@ GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_
               mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, band_rows=0,
               rank_tiles_only=False, est_tf32=False,
               cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="prefetch",    # placement only
-              s0="host", resident=False, decode_store="cache")
+              s0="host", resident=False, decode_store="cache", prefill_rule=None)
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # Optional share_rb=1 and band_rows=4 tiles for the 16-head MLA read change fp32
@@ -138,7 +138,22 @@ def fovea_config(over=None, kvc=None):
         raise ValueError(f"FoveaKV code {f['code']} has nesting {list(full)}, got {list(f['nesting'])}")
     if f["depth"] not in (2, 4, 6) or f["depth"] > 2 * len(full):
         raise ValueError(f"FoveaKV depth for code {f['code']}: 2 .. {2 * len(full)} in steps of 2, got {f['depth']}")
+    b = f["budgets"]
+    if set(b) - {4, 6} or any(not 0 <= v <= 1 for v in b.values()):
+        raise ValueError("FoveaKV budgets must be fractions in [0,1] for 4 and 6 bits")
+    if any(i not in b for i in (4, 6) if i <= f["depth"]):
+        raise ValueError("FoveaKV needs a budget for every active refinement level")
+    if f["depth"] == 6 and b[6] > b[4]:
+        raise ValueError("FoveaKV 6-bit budget must fit within the 4-bit budget")
     return f
+
+
+def _validate_page_score(g):
+    for k in ("keep", "summary_sigma"):
+        if type(g[k]) not in (float, int) or not math.isfinite(g[k]):
+            raise ValueError(f"glance read: {k} must be finite")
+    if not 0 < g["keep"] <= 1:
+        raise ValueError("glance read: keep must be in (0, 1]")
 
 
 def glance_config(over=None):
@@ -149,6 +164,13 @@ def glance_config(over=None):
         raise ValueError(f"glance read: keys {sorted(GLANCE)} only, got {sorted(over)}")
     g = dict(GLANCE)
     g.update(over or {})
+    _validate_page_score(g)
+    if type(g["cache"]) not in (float, int) or not math.isfinite(g["cache"]):
+        raise ValueError("glance read: cache must be finite")
+    if any(type(g[k]) is not int for k in ("cache_pages", "share_rows", "share_rb")):
+        raise ValueError("glance read: page counts and row group sizes must be integers")
+    if g["prefill_rule"] not in (None, "chunk", "row"):
+        raise ValueError("glance read: prefill_rule must be chunk or row")
     if type(g["resident"]) is not bool or g["decode_store"] not in ("cache", "stage"):
         raise ValueError("glance read: resident must be boolean and decode_store must be cache or stage")
     if g["resident"]:
@@ -209,6 +231,7 @@ def glance_exact_config(over=None):
              summary_sigma=GLANCE["summary_sigma"], summary_bits=GLANCE["summary_bits"], cluster="first_chunk",
              read="exact")
     g.update(over or {})
+    _validate_page_score(g)
     if g["pages"] not in ("clustered", "contiguous") or g["summary_bits"] not in (32, 4) or \
             g["cluster"] not in ("first_chunk", "prompt") or not 0 < g["keep"] <= 1:
         raise ValueError(f"glance over the exact cache: pages clustered | contiguous, summary_bits 32 | 4, cluster "

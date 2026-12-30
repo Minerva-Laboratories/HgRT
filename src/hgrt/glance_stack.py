@@ -97,6 +97,10 @@ def summarize(k, rk=RK, iters=6):
 class GlanceStack(StackCache):
     def __init__(self, Hkv, Tmax, device="cuda", rho=KEEP, heads="sum", cluster_win=CLUSTER_WIN, offload=False,
                  sbits=SBITS, exact_read=EXACT_READ):
+        if type(cluster_win) is not int or cluster_win < 0 or cluster_win % BLK:
+            raise ValueError("cluster_win must be zero or a positive multiple of 128")
+        if type(exact_read) is not int or exact_read < 0:
+            raise ValueError("exact_read must be a nonnegative token count")
         assert heads in ("sum", "max"), heads
         assert sbits in (32, 4), sbits
         kw = dict(offload=offload) if offload else {}
@@ -440,6 +444,9 @@ class GlanceStack(StackCache):
         summaries of live pages only; outgrowing it recaptures the step's graph"""
         npg_cap = self.cap // BLK
         return min(npg_cap, max(256, 1 << math.ceil(math.log2(self._npg() + 64))))
+
+    def graph_ready(self):
+        return self._raw0() >= 2 * BLK and self.rho <= 0.5
 
     @_fp32
     def graph_setup(self, ns_win=4):

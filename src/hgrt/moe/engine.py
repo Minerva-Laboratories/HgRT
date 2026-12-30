@@ -92,6 +92,7 @@ class MoeConfig:
     page_read: str = "glance"        # page selection: "glance" = the final read (moe.glance_stack: rank 8, sigma 1,
                                      # 'sum' rule, clustered pages); "stack" = the older public SparsePage read (A/B)
     glance_heads: str = "sum"        # glance: GQA group rule, "sum" of normalised masses (GLANCE) or "max"
+    native_policy: str = "legacy"    # native bf16 only. shared_v1 uses shared seeds, stable ties and decimal budgets
     cluster_win: int = 16384         # glance: tokens per clustering window (0: contiguous pages)
     summary_bits: int = 32           # glance: page summaries fp32 (GLANCE default) or 4 ("s4", 8x smaller)
     kv_mem: bool = False             # glance memory mode: code planes in pinned host memory, LRU page cache in VRAM
@@ -120,6 +121,30 @@ class MoeConfig:
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
 
+    def validate_read(self):
+        if self.page_read not in ("glance", "stack"):
+            raise ValueError("page_read must be glance or stack")
+        if self.native_policy not in ("legacy", "shared_v1") or (self.native_policy != "legacy" and
+                (not self.sparsepage or self.foveakv or self.page_read != "glance")):
+            raise ValueError("shared_v1 requires the native final SparsePage reader")
+        if self.sparsepage and (type(self.keep) not in (int, float) or not 0 < self.keep <= 1):
+            raise ValueError("SparsePage keep must be in (0, 1]")
+        if self.glance_heads not in ("sum", "max") or self.summary_bits not in (4, 32):
+            raise ValueError("SparsePage needs heads sum or max and 4- or 32-bit summaries")
+        if type(self.cluster_win) is not int or self.cluster_win < 0 or self.cluster_win % 128:
+            raise ValueError("cluster_win must be zero or a positive multiple of 128")
+        if self.exact_read < 0 or min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
+            raise ValueError("exact_read must be nonnegative and prefill work sizes positive")
+        if self.sparsepage and not self.foveakv:
+            if self.kv_mem or self.kv_offload or self.kv_tier:
+                raise ValueError("native SparsePage stores bf16 pages on the device")
+            if self.pf_read != "dense":
+                raise ValueError("native SparsePage requires exact dense prefill")
+        if self.kv_mem and (not self.sparsepage or self.page_read != "glance"):
+            raise ValueError("kv_mem requires the final SparsePage and FoveaKV reader")
+        if self.kv_tier and (not self.kv_mem or self.kv_offload):
+            raise ValueError("NVMe pages require kv_mem and no residual offload")
+
     def kv_read(self):
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
         rho = int(round(self.keep * 100))
@@ -130,7 +155,7 @@ class MoeConfig:
                     (f"-{self.kv_tier}{self.tier_host:g}" if self.kv_tier else "")
             return f"stack{rho}" + ("-off" if self.kv_offload else "")
         if self.sparsepage:
-            return f"sparsepage{rho}"
+            return f"sparsepage{rho}" + ("-final" if self.page_read == "glance" else "")
         return "dyn5" if self.foveakv else "bf16"
 
 
@@ -206,6 +231,7 @@ class MoeRunner(Runner):
         cuda_sched.apply()
         gpu.blocking_sync()
         self.mc = mc or MoeConfig()
+        self.mc.validate_read()
         self.dir = d
         configure(d)
         path, = glob.glob(os.path.join(d, "*.gguf"))
@@ -286,10 +312,18 @@ class MoeRunner(Runner):
     def _alloc_kv(self, cap):
         """exact reads only: a 16-bit store of the whole context.  Compressed reads: the codes are the storage, and
         the 16-bit store holds the first exact_read positions."""
+        self.mc.validate_read()
         name = self.mc.kv_read()
         self.comp = None
         self._graphs_ga = None                        # its graphs read the caches being replaced
+        self._kv_pcie = self._kv_host = None
         if name != "bf16" and cap > self.mc.exact_read:
+            if name.startswith("sparsepage"):
+                # One native bf16 store per layer supports dense prefill and sparse decode.
+                self.comp = {i: kvstore.NativePages(self.Hkv, cap, self.hd, self.G, self.mc, DEV)
+                             for i in self.attn_ids}
+                self.stores = self.comp
+                return
             if name.startswith("glance"):
                 from .glance_stack import GlanceStack
                 mk = lambda: GlanceStack(self.Hkv, cap, rho=self.mc.keep, heads=self.mc.glance_heads,
@@ -301,6 +335,11 @@ class MoeRunner(Runner):
             else:
                 mk = lambda: make_cache(name, self.Hkv, cap)
             self.comp = {i: mk() for i in self.attn_ids}
+            if self.mc.kv_mem:
+                self._kv_pcie = torch.zeros(len(self.comp), 4, device=DEV, dtype=torch.int64)
+                self._kv_host = torch.empty_like(self._kv_pcie, device="cpu", pin_memory=True)
+                for j, c in enumerate(self.comp.values()):
+                    c.pcie = self._kv_pcie[j]
             cap = -(-self.mc.exact_read // 128) * 128
         self.stores = {i: Store(self.Hkv, self.hd, cap) for i in self.attn_ids}
 
@@ -376,7 +415,11 @@ class MoeRunner(Runner):
         if self.comp is not None and hasattr(self.comp[i], "observe_q"):
             with off():
                 self.comp[i].observe_q(q[0], c0)             # glance: the clustering metric's prefill queries
-        if self.comp is None or c0 + T <= self.mc.exact_read:
+        if isinstance(st, kvstore.NativePages):
+            with off():
+                st.put(k, v)
+            o = self._prefill_attn(q, st, T, None)[0]
+        elif self.comp is None or c0 + T <= self.mc.exact_read:
             st.put(k, v)
             o = self._prefill_attn(q, st, T, None)[0]
         else:                                        # query sub-blocks of attn_chunk at absolute multiples: the
@@ -388,7 +431,7 @@ class MoeRunner(Runner):
                     o.append(self._pf_read(self.comp[i], q[0, :, s:e], k[:, s:e], v[:, s:e]).to(torch.bfloat16))
                     kvstore.append_rows(self.comp[i], k[:, s:e], v[:, s:e])
             o = torch.cat(o, 1)
-        if self.comp is not None and c0 + T <= self.mc.exact_read:
+        if self.comp is not None and not isinstance(st, kvstore.NativePages) and c0 + T <= self.mc.exact_read:
             with off():
                 kvstore.append_rows(self.comp[i], k, v)
         o = o.transpose(0, 1).reshape(1, T, -1) * torch.sigmoid(gate.reshape(1, T, -1))
@@ -416,7 +459,8 @@ class MoeRunner(Runner):
         self._reserve()
         ex = self.mc.exact_read if self.comp is not None else cap
         for i, st in self.stores.items():
-            st.n = min(p0, ex)
+            if not isinstance(st, kvstore.NativePages):
+                st.n = min(p0, ex)
             if self.comp is not None:
                 if not p0:
                     kvstore.reset(self.comp[i])
@@ -661,6 +705,10 @@ class MoeRunner(Runner):
             cache.append(k, v)
             return
         c = self.comp[i]
+        if isinstance(c, kvstore.NativePages):
+            c.append(k, v)
+            cache.n = c.n  # Dense16 and the native reader share the same K/V rows
+            return
         if c.n < self.mc.exact_read:
             cache.append(k, v)
         c.append(k.float(), v.float())
@@ -722,7 +770,8 @@ class MoeRunner(Runner):
         if first:
             self._graphs = self._capture()
         self.ga = bool(self.mc.graph and self.mc.graph_attend and self.comp and snap["T"] > self.mc.exact_read
-                       and all(hasattr(c, "graph_attend") for c in self.comp.values()))
+                       and all(hasattr(c, "graph_attend") and
+                               (not hasattr(c, "graph_ready") or c.graph_ready()) for c in self.comp.values()))
         if self.ga:
             for c in self.comp.values():
                 if not hasattr(c, "npg_dev"):
@@ -762,6 +811,16 @@ class MoeRunner(Runner):
             self.host_log.append((round(time.time(), 1), n, round(avail / 1e9, 2)))
         return n
 
+    def _sync_decode(self, stream):
+        """Check all layers at the existing host hand-off, before publishing any logits."""
+        if self._kv_pcie is not None:
+            self._kv_host.copy_(self._kv_pcie, non_blocking=True)
+        stream.synchronize()
+        if self._kv_pcie is not None:
+            missing = int(self._kv_host[:, 3].sum())
+            if missing:
+                raise RuntimeError(f"SparsePage: {missing} selected pages had no GPU slot")
+
     def step(self, tok, pos):
         """token at position pos -> logits (V,) fp32 numpy"""
         self._nstep = getattr(self, "_nstep", 0) + 1
@@ -790,7 +849,7 @@ class MoeRunner(Runner):
                 tiers.step(moe, self.hx_np, self.hids_np, self.hp_np, self.yh_np, nxt)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
-        stream.synchronize()
+        self._sync_decode(stream)
         t1 = time.perf_counter()
         lg = self.lm(b["hf"].numpy())[0]
         t2 = time.perf_counter()

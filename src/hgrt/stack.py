@@ -40,6 +40,8 @@ V2 = getattr(fg, "CODEC", "v1") == "v2"
 
 class StackCache(fg.GainShape):
     def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG, offload=False):
+        if type(rho) not in (float, int) or not 0 < rho <= 1:
+            raise ValueError("SparsePage keep must be in (0, 1]")
         # offload: the residual (lo) planes in pinned host memory, read by the pass kernel over PCIe (FoveaKV's own
         # offload: about half the code bytes leave the GPU; the coarse planes, gains, means and summaries stay)
         super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True, offload=offload)
@@ -145,8 +147,15 @@ class StackCache(fg.GainShape):
         tpb = fg.tpb_for(n_tok, self.Hkv)
         nb1 = -(-n_tok // tpb)
         p1 = self._partials(nb1)
-        fg.run_pass(1, qr, self.Hkv, self.cap, 0, n_tok, None, tpb, 0, p1, pages=self._sel,
-                    **self._gs_args(1, 1, self.k16, self.v16))
+        if getattr(self, "mem", False):
+            # A short MoE prompt can cross the exact threshold before the next graph capture.
+            # Fetch the same selected pages into VRAM, including when the source is an NVMe plane.
+            self._eager_fetch(n_tok)
+            fg.run_pass(1, qr, self.Hkv, self.C * BLK, 0, n_tok, None, tpb, 0, p1,
+                        pages=self.slot_sel, **self.gs_mem)
+        else:
+            fg.run_pass(1, qr, self.Hkv, self.cap, 0, n_tok, None, tpb, 0, p1, pages=self._sel,
+                        **self._gs_args(1, 1, self.k16, self.v16))
         kw, vw = self._window()
         nw = kw.shape[1]
         nb2 = -(-nw // 64)
@@ -170,6 +179,10 @@ class StackCache(fg.GainShape):
     # Every launch has a fixed grid (sized for the capacity) and reads the live counts from the GPU: compressed pages
     # (npg_dev), compressed tokens (ncomp_dev), selected tokens (ntok_dev, written by the select kernel), window length
     # (pos + 1 - ncomp). Block encoding (every 128 tokens) runs eagerly in pre_step(), before the step's graph.
+    def graph_ready(self):
+        """The v2 graph selector must exclude the exact first page from its candidate budget."""
+        return not V2 or (self.raw0 >= 2 * BLK and self.rho <= 0.5)
+
     def graph_setup(self, ns_win=4):
         npg_cap = self.cap // BLK
         self.m_max = min(npg_cap, max(1, math.ceil(self.rho * npg_cap)))

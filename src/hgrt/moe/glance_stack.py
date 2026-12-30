@@ -75,6 +75,10 @@ class GlanceStack(StackCache):
                  mem=False, mem_cache=1.5, tier="", tier_dir=None, tier_host=6.0, tier_margin=0.5, tier_threads=4,
                  tier_direct=True, tier_budget=0):
         assert V2, "the Glance stack runs on FoveaKV codec v2"
+        if type(cluster_win) is not int or cluster_win < 0 or cluster_win % BLK:
+            raise ValueError("cluster_win must be zero or a positive multiple of 128")
+        if mem and (not math.isfinite(mem_cache) or mem_cache < 1):
+            raise ValueError("mem_cache must be finite and >= 1")
         assert heads in ("sum", "max"), heads
         super().__init__(Hkv, Tmax, device, rho=rho, cov=True, bound=False, sig=SIG, offload=offload)
         npg = self.cap // BLK
@@ -256,8 +260,14 @@ class GlanceStack(StackCache):
 
     def graph_setup(self, ns_win=4):
         super().graph_setup(ns_win)
-        if self.mem:
+        if self.mem and not hasattr(self, "slot"):
             self._mem_setup()
+
+    def _eager_fetch(self, n_tok):
+        if not hasattr(self, "slot"):
+            self._mem_setup()
+        self._eager_tokens.fill_(n_tok)
+        self._mem_fetch(self._eager_tokens, eager=True)
 
     def _mem_setup(self):
         """per KV head: C = mem_cache x the largest kept set slots of every plane, LRU tables (glance_cache_k)"""
@@ -275,7 +285,9 @@ class GlanceStack(StackCache):
         self.pused, self.stepc = i32(H, npg_cap), i32(H, 1)
         self.lru_key = torch.zeros(H, C, device=dev)
         self.miss, self.nmiss = i32(H, 2 * npg_cap), i32(H, 1)
-        self.pcie = torch.zeros(4, dtype=torch.int64, device=dev)        # [0]: fetched page bytes (all heads)
+        if not hasattr(self, "pcie"):  # a runner supplies contiguous counters shared across layers
+            self.pcie = torch.zeros(4, dtype=torch.int64, device=dev)
+        self._eager_tokens = i32(1)
         self.np_dev = i32(1)
         self.slot_sel = i32(H, m_max)
         self.rb = []
@@ -310,14 +322,14 @@ class GlanceStack(StackCache):
         if getattr(self, "page_slot", None) is not None:
             self.page_slot.fill_(-1); self.slot_page.fill_(-1); self.slot_stamp.fill_(-1); self.pused.zero_()
 
-    def _mem_fetch(self, n_dev):
+    def _mem_fetch(self, n_dev, *, eager=False):
         """selected pages (self._sel[:, :npsel]) -> resident slots (misses fetched zero-copy), slot ids in slot_sel"""
         ex = gm.gext()
         npg_cap = self.cap // BLK
         torch.floor_divide(n_dev, BLK, out=self.np_dev) if n_dev.dtype == torch.int32 else \
             self.np_dev.copy_(n_dev // BLK)
         if self.tier is not None:
-            self._tier_fetch(ex, npg_cap)
+            self._tier_fetch(ex, npg_cap, eager)
         else:
             for h in range(self.Hkv):
                 ex.page_cache(self._sel[h], self.np_dev, npg_cap, self.page_slot[h], self.slot_page[h],
@@ -328,7 +340,7 @@ class GlanceStack(StackCache):
         m = self.slot_sel.shape[1]
         self.slot_sel.copy_(self.page_slot.gather(1, self._sel[:, :m].long()).clamp_min(0).int())
 
-    def _tier_fetch(self, ex, npg_cap):
+    def _tier_fetch(self, ex, npg_cap, eager):
         """memory mode's fetch with the storage tier: the same page_cache / fetch_planes kernels; between them a host
         node maps the VRAM misses to host cache slots (records not cached are read from the file first), and the
         planes are fetched from those slots; the block means (VRAM) with the original miss list. Then the margin
@@ -347,7 +359,7 @@ class GlanceStack(StackCache):
                             self.rb[:n6], self.hmiss[h], self.hn[h], 64)
             ex.fetch_planes([getattr(self, nm)[h] for nm in self.PLANES[n6:]],
                             [self.slot[nm][h] for nm in self.PLANES[n6:]], self.rb[n6:], self.miss[h], self.nmiss[h], 64)
-        if self.m_pf:
+        if self.m_pf and not eager:  # margin prefetch uses graph-only npg_dev
             from sparsepage.ext import ext as sparsepage_ext
             sparsepage_ext(D).select(self._scores, npg_cap, self.m_pf, self._sel_pf, self.npg_dev, float(self.rho_pf),
                                      self.ntok_pf)

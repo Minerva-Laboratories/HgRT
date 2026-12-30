@@ -6,31 +6,43 @@ context is that short).  A prefill chunk past that reads the older pages decoded
 time, so its memory does not grow with the context."""
 import torch
 
+from .native import NativePages
+
 BLK = 128
 SLICE = 2048                      # coded tokens decoded and attended at a time
 
 
 def append_rows(c, k, v):
     """k, v (Hkv, M, D): any number of rows, in pieces the cache's raw tail can hold."""
+    if isinstance(c, NativePages):
+        return c.put(k, v)
     a, M = 0, k.shape[1]
     while a < M:
         t = min(M - a, 2 * BLK - (c.n - c.raw0))
+        if t <= 0:
+            raise RuntimeError("compressed KV append cannot advance its raw tail")
         c.append(k[:, a:a + t].transpose(0, 1).float(), v[:, a:a + t].transpose(0, 1).float())
         a += t
 
 
 def reset(c):
+    if isinstance(c, NativePages):
+        return c.reset()
     c.n = c.n_comp = c.raw0 = 0
     if hasattr(c, "reset_glance"):                           # glance: clustered segments / held tokens start over
         c.reset_glance()
         if getattr(c, "mem", False):
             c._mem_invalidate()
+            if hasattr(c, "pcie"):
+                c.pcie[3].zero_()
     if getattr(c, "tier", None) is not None:                 # storage tier: every stored page is dropped
         c.tier.forget_from(0)
 
 
 def state(c):
     """what a rollback to the cache's length needs (codes and page 0 are positional; the raw tail is not)"""
+    if isinstance(c, NativePages):
+        return c.state()
     m = c.n - c.raw0
     return c.n, c.n_comp, c.raw0, c.kraw[:m].to("cpu"), c.vraw[:m].to("cpu")
 
@@ -53,6 +65,8 @@ def cut(s):
 def load(c, s):
     if not rollback_ok(c, cut(s)):
         raise ClusteredRollback(f"rollback to {s[0]} (compressed {s[1]}) inside a clustered window")
+    if isinstance(c, NativePages):
+        return c.restore(s)
     if hasattr(c, "rolled_back"):
         c.rolled_back(cut(s))
     c.n, c.n_comp, c.raw0, k, v = s
@@ -130,13 +144,15 @@ def decode_tok(c, name, h, tok):
     dev = c.kraw.device
     t_src = tok.to(hi_t.device)
     hi = hi_t[h].index_select(0, t_src).to(dev, non_blocking=True)
-    lo = getattr(c, name + "lo")[h].index_select(0, t_src).to(dev, non_blocking=True)
+    lo_t = getattr(c, name + "lo")
+    lo = lo_t[h].index_select(0, t_src.to(lo_t.device)).to(dev, non_blocking=True)
     sh = torch.arange(0, 8, 2, device=dev, dtype=torch.uint8)
     codes = ((((hi[..., None] >> sh) & 3) << 2) | ((lo[..., None] >> sh) & 3)).view(len(tok), -1)
     lev = (c.k16 if name == "k" else c.v16).to(dev)
     y = lev.index_select(0, codes.flatten().int()).view(codes.shape)
     gl = c.glut[name].view(-1, c.glut_stride or c.glut[name].shape[-1])
-    g8 = getattr(c, name + "g8")[h].index_select(0, t_src).to(dev, non_blocking=True).long()
+    gains = getattr(c, name + "g8")
+    g8 = gains[h].index_select(0, t_src.to(gains.device)).to(dev, non_blocking=True).long()
     y *= gl[h if c.glut_stride else 0, g8][..., None]
     mu = getattr(c, name + "mu")[h]
     y += mu.index_select(0, (tok // BLK).to(mu.device)).to(dev).float()
@@ -283,6 +299,10 @@ STATE_CONTAINERS = ("segs", "perm", "held", "pins", "S_all")   # GlanceStack: cl
 def dump(c):
     """the whole cache (every tensor, scalar and container attribute -- e.g. the Glance segments, permutations and held
     tokens) in host memory: restore() makes an equal cache again"""
+    if isinstance(c, NativePages):
+        # Keep bf16 payloads and summaries once. The dense and sparse views must remain aliases.
+        return {"native": dump(c.cache), "state": _pack(c.state()), "segments": list(c.segments),
+                "pinned": c.pinned, "group": c.group}
     out = {}
     for k, v in vars(c).items():
         if isinstance(v, torch.Tensor):
@@ -300,6 +320,13 @@ def dump(c):
 def restore(c, d):
     """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold;
     containers rebuilt with their tensors back on their devices)"""
+    if isinstance(c, NativePages):
+        if d.get("group") != c.group or d["native"]["k"].shape != c.k.shape:
+            raise ValueError("incompatible native SparsePage dump")
+        restore(c.cache, d["native"])
+        c.segments, c.pinned = list(d["segments"]), d["pinned"]
+        c.restore(_unpack(d["state"]))
+        return
     for k, v in d.items():
         if k == "_tier":
             assert getattr(c, "tier", None) is not None, "restore: a dump with a storage tier into a cache without one"

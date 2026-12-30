@@ -330,6 +330,13 @@ class Runner:
                 # Quest: full attention in the first two attention layers (Quest evaluation/quest_attention.py:
                 # `if q_len > 1 or self.layer_id < 2: return self.flash_forward(...)`)
                 caches[i] = Dense16(st, snap["T"], self.G)
+            elif scheme.startswith("sparsepage"):
+                # A native reader is independent of the FoveaKV codec loaded in this process.
+                c = make_cache(scheme, self.Hkv, snap["cap"], str(st.k.device), head_dim=self.hd, group_size=self.G)
+                c.prefill(st.k[:, :snap["T"]].transpose(0, 1), st.v[:, :snap["T"]].transpose(0, 1))
+                if c.pages == "clustered":
+                    c.after_prefill(st.qm())
+                caches[i] = c
             else:
                 FG = foveakv_gpu()
                 if FG.G != self.G:          # a FoveaKV checkout without the GQA-group option reads G = 4 only

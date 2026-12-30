@@ -58,11 +58,11 @@ class DenseHM:
         return 16.0
 
 
-def make_cache(name, Hkv, Tmax):
+def make_cache(name, Hkv, Tmax, **geometry):
     if name == "dense":
         return DenseHM(Hkv, Tmax)
     from .caches import make_cache as mk
-    return mk(name, Hkv, Tmax)
+    return mk(name, Hkv, Tmax, **geometry)
 
 
 # ------------------------------------------------------------------------------------------------- weights
@@ -426,14 +426,14 @@ class Engine:
                 self.dense[i][0][:, :T] = k.transpose(0, 1).to(torch.bfloat16)
                 self.dense[i][1][:, :T] = v.transpose(0, 1).to(torch.bfloat16)
         for i, (k, v) in (snap["kv"].items() if cache_name != "dense" else ()):
-            c = make_cache(cache_name, self.Hkv, max(self.Tmax, T + 1024))
+            c = make_cache(cache_name, self.Hkv, max(self.Tmax, T + 1024),
+                           head_dim=self.hd, group_size=self.Hq // self.Hkv)
             c.prefill(k, v)
             if hasattr(c, "after_prefill"):              # glance: clustered pages in the prompt's query metric
                 c.after_prefill(snap.get("qm", {}).get(i))
-            if hasattr(c, "graph_setup"):
-                c.graph_setup()
             self.caches[i] = c
         self.graph_cache = None
+        self._cache_graph_ready = False
         lin = snap["lin"]
         for i in self.conv:
             cs = lin.layers[i].conv_states[0][0].float()                       # (conv_dim, 4)
@@ -442,6 +442,20 @@ class Engine:
         self.pos.fill_(T)
         self.tok.copy_(snap["last_logits"].argmax()[None])
         self.logits.copy_(snap["last_logits"].float())
+
+    def _prepare_cache_graph(self):
+        """Warm up eagerly until every layer has a candidate, then initialise graph buffers once."""
+        if not self.cache_graph or not self.caches or self.graphs is None:
+            return False
+        if not self._cache_graph_ready:
+            for c in self.caches.values():
+                if not hasattr(c, "graph_attend") or (hasattr(c, "graph_ready") and not c.graph_ready()):
+                    return False
+            for c in self.caches.values():
+                if hasattr(c, "graph_setup"):
+                    c.graph_setup()
+            self._cache_graph_ready = True
+        return True
 
     @torch.no_grad()
     def step(self, token=None):
@@ -457,7 +471,7 @@ class Engine:
                 self.graph_dense = self._capture_one(self._token_dense)
             self.graph_dense.replay()
             return
-        if self.cache_graph and self.caches and all(hasattr(c, "graph_attend") for c in self.caches.values()) and self.graphs is not None:
+        if self._prepare_cache_graph():
             for c in self.caches.values():
                 c.pre_step()
             if any(getattr(c, "recapture", False) for c in self.caches.values()):   # a cache grew its bucket

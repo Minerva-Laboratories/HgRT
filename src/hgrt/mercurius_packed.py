@@ -658,6 +658,9 @@ class PackedMercuriusEngine:
                 if k in fovea_args and fovea_args[k] != v:
                     raise ValueError(f"glance={{{k!r}: ...}} and fovea_{k} disagree")
             self.glance = glance_config(sel)
+            self.glance["prefill_rule"] = self.glance["prefill_rule"] or GLANCE_PF_RULE
+            if self.glance["prefill_rule"] == "row" and (GLANCE_PF_READ != "block" or self.glance["share_rows"]):
+                raise ValueError("row prefill needs the block reader and share_rows=0")
             self.fovea = fovea_config({**old, **fovea_args}, kvc)
         elif fovea_args:
             from .glance_mla import CODES
@@ -1315,7 +1318,8 @@ class PackedMercuriusEngine:
         pf = self.pf
         h, x = pf["h"][:M], pf["x"][:M]
         pf["enc2"] = None
-        if (GLANCE_PF_RULE == "row" and self.glance is not None and getattr(self, "f_pfmode", None) == "compressed"
+        if (self.glance is not None and self.glance.get("prefill_rule") == "row"
+                and getattr(self, "f_pfmode", None) == "compressed"
                 and self.fovea_prefill != "dense4" and pf.get("c0", 0) >= PF_CHUNK):
             # HGRT_GLANCE_PF_RULE row: the chunk's tokens retiring before its last row (npg(c0 + M - 1) 128), encoded
             # per MLA layer once mla_prep has written them to the ring (_pf_layer)
@@ -2417,10 +2421,6 @@ class PackedMercuriusEngine:
             d["f_gc"] = torch.zeros(rows, r // 128, device=DEV, dtype=d["f_gc"].dtype)     # gain codes: the fill ring
             d["f_gr"] = torch.zeros(rows, device=DEV, dtype=d["f_gr"].dtype)
             d["g_hrec"] = pinned_exact(NP, gm.rec_bytes(r), dtype=torch.uint8)   # plane-1 page records
-        # Logical bytes for coarse reads, refinement reads, coarse writes, then an overflow count.
-        # Host refinement is possible in compute mode as well.
-        if not d["g_c2"].is_cuda:
-            d["g_pcie"] = torch.zeros(4, device=DEV, dtype=torch.int64)
         d["g_tmap"] = torch.arange(NP * 128, device=DEV, dtype=torch.int32)
         Da = 64 + r
         if g["summary_bits"] == 32:
@@ -2446,6 +2446,12 @@ class PackedMercuriusEngine:
         NP = -(-self.Tmax // 128)
         self.g_NP = NP
         z = lambda *s, dt=torch.float32: torch.zeros(*s, dtype=dt, device=DEV)
+        # Coarse reads, refinement reads, coarse writes, overflow. Contiguous counters let
+        # us validate all host-backed layers together before handing out logits.
+        host = [d for d in self.layers if d["kind"] == "mla" and not d["g_c2"].is_cuda]
+        self.g_pcie_all = z(len(host), 4, dt=torch.int64)
+        for i, d in enumerate(host):
+            d["g_pcie"] = self.g_pcie_all[i]
         self.g_est, self.g_blse, self.g_psc = z(M * 16 * NP), z(M * 16), z(M * NP)
         self.g_plist, self.g_npsel = z(M * NP, dt=torch.int32), z(M, dt=torch.int32)
         self.g_nslot, self.g_cnt = z(M, dt=torch.int32), z(M + 1, dt=torch.int32)   # + the slot-bound overflow counter
@@ -2495,14 +2501,14 @@ class PackedMercuriusEngine:
         pages can break either; the kernels count it. Raises instead of returning wrong numbers."""
         if self.glance is None or self.x_off:
             return
-        o = int(self.g_cnt[-1])
-        if o:
-            raise RuntimeError(f"SparsePage: {o} decode rows selected more pages than the score scratch holds (ties)")
-        if self.glance.get("mode") != "memory":
-            return
-        n = sum(int(d["g_pcie"][3]) for d in self.layers if d["kind"] == "mla")
-        if n:
-            raise RuntimeError(f"SparsePage page cache too small: {n} kept pages found no slot (raise glance cache / cache_pages)")
+        failed = self.g_cnt[-1]
+        if self.glance.get("mode") == "memory":
+            failed = failed + self.g_pcie_all[:, 3].sum()
+        if int(failed):
+            o = int(self.g_cnt[-1])
+            if o:
+                raise RuntimeError(f"SparsePage: {o} decode rows selected more pages than the score scratch holds (ties)")
+            raise RuntimeError(f"SparsePage page cache too small: {int(failed)} kept pages found no slot (raise glance cache / cache_pages)")
 
     def _glance_slot_stride(self):
         """slots per row of the decode read's score / rank scratch (f_sc, f_lp): Tmax without SparsePage; with it a
@@ -2880,6 +2886,10 @@ class PackedMercuriusEngine:
             pl = plist[:(b - a) * NP].view(b - a, NP)[:, :npg].long()
             ok = torch.arange(npg, device=DEV)[None] < npsel[:b - a, None]
             psel[a:b].scatter_(1, torch.where(ok, pl, 0), ok)
+            # Padded list entries also write to column 0. Restore the documented mask
+            # explicitly. Both the exact band and the transfer union handle page 0 separately.
+            if npg:
+                psel[a:b, 0] = npsel[:b - a] > 0
         ws.reset(w0)
         return psel
 
@@ -2939,29 +2949,31 @@ class PackedMercuriusEngine:
             sq, ss = sq.to(DEV, non_blocking=True), ss.to(DEV, non_blocking=True)   # (after the kernels' writes to host)
         tf32_was = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = bool(self.glance.get("est_tf32", False))   # OPTION (default off)
-        lr_all = d["g_lr"]
-        pb = GLANCE_PF_EST_PAGES
-        for p0 in range(1, npg, pb):
-            p1 = min(npg, p0 + pb)
-            if s4:
-                b_ = sq[:, p0:p1]                                                        # (G, pb, 9, Da / 2) nibbles
-                nib = torch.stack([b_ & 15, b_ >> 4], -1).view(G, p1 - p0, 9, Da).float().sub_(8)
-                V = nib.mul_(ss[:, p0:p1].float().clamp_min(1e-30)[..., None])            # (G, pb, 9, Da)
-                mu, U = V[:, :, 0], V[:, :, 1:]
-            else:
-                mu, U = d["g_mu"][:, p0:p1], d["g_U"][:, p0:p1]
-            lr = lr_all[:, p0:p1]                                                        # (G, pb, 9)
-            rk = lr.shape[-1] - 1
-            zz = torch.einsum("grnd,gpkd->grnpk", q4, U)
-            z2 = zz * zz
-            del zz
-            l_ = lr[:, None, None]
-            quad = (l_[..., :rk] * z2).sum(-1) + l_[..., rk] * (qq - z2.sum(-1))
-            del z2
-            e_ = torch.einsum("grnd,gpd->grnp", q4, mu) + sig / 2 * quad                # (G, hg, n, pb)
-            est[:, :, p0:p1] = e_.permute(2, 0, 1, 3).reshape(n, 16, p1 - p0)
-            del e_, quad
-        torch.backends.cuda.matmul.allow_tf32 = tf32_was
+        try:
+            lr_all = d["g_lr"]
+            pb = GLANCE_PF_EST_PAGES
+            for p0 in range(1, npg, pb):
+                p1 = min(npg, p0 + pb)
+                if s4:
+                    b_ = sq[:, p0:p1]                                                        # (G, pb, 9, Da / 2) nibbles
+                    nib = torch.stack([b_ & 15, b_ >> 4], -1).view(G, p1 - p0, 9, Da).float().sub_(8)
+                    V = nib.mul_(ss[:, p0:p1].float().clamp_min(1e-30)[..., None])            # (G, pb, 9, Da)
+                    mu, U = V[:, :, 0], V[:, :, 1:]
+                else:
+                    mu, U = d["g_mu"][:, p0:p1], d["g_U"][:, p0:p1]
+                lr = lr_all[:, p0:p1]                                                        # (G, pb, 9)
+                rk = lr.shape[-1] - 1
+                zz = torch.einsum("grnd,gpkd->grnpk", q4, U)
+                z2 = zz * zz
+                del zz
+                l_ = lr[:, None, None]
+                quad = (l_[..., :rk] * z2).sum(-1) + l_[..., rk] * (qq - z2.sum(-1))
+                del z2
+                e_ = torch.einsum("grnd,gpd->grnp", q4, mu) + sig / 2 * quad                # (G, hg, n, pb)
+                est[:, :, p0:p1] = e_.permute(2, 0, 1, 3).reshape(n, 16, p1 - p0)
+                del e_, quad
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = tf32_was
 
     def _glance_rec_prefetch(self, d, T):
         """memory mode, pf_store "prefetch" (default): the host page records of every summarised page < T copied
@@ -3424,6 +3436,7 @@ class PackedMercuriusEngine:
     def step(self, token):
         """feed one token at self.pos -> logits (V,) fp32 (overwritten by the next call)."""
         self._run([token])
+        self.glance_check()
         self.pos.add_(1)
         return self.logits[0]
 
