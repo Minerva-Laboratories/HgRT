@@ -181,8 +181,9 @@ class Session:
                 s["mtp_fkv"] = mtp_fovea_state(e.mtp["fkv"])
         if self.glance:                   # pages summarised so far; the layout (g_tmap) is fixed once clustered
             s["g"] = [(int(d["g_nsum"]), bool(d.get("g_clu", False))) for d in e.layers if d["kind"] == "mla"]
-            if self.g_mem:                # memory mode: the VRAM fill ring (encoded tokens of pages not yet summarised)
-                s["g_fill"] = [tuple(d[k].to("cpu") for k in ("g_cc", "g_rc", "f_gc", "f_gr"))
+            if self.g_mem:
+                # Reading g_nsum above completed this stream's writes. A pinned source needs its own copy too.
+                s["g_fill"] = [tuple(d[k].to("cpu", copy=True) for k in ("g_cc", "g_rc", "f_gc", "f_gr"))
                                for d in e.layers if d["kind"] == "mla"]
         return s
 
@@ -313,7 +314,10 @@ class Session:
                     if not clu:           # a state saved before the layout was built (a prompt under one chunk)
                         d.pop("g_S", None)
                         d["g_clu"] = False
-            if self.g_mem:                # fill ring back; the page cache may hold pages the rollback rewrites
+            if self.g_mem:
+                # The last encode may still be writing the mapped buffer that this rollback replaces.
+                if p and e.glance.get("fill") == "host":
+                    torch.cuda.current_stream().synchronize()
                 for i, d in enumerate([d for d in e.layers if d["kind"] == "mla"]):
                     if p > 0:
                         for k, v in zip(("g_cc", "g_rc", "f_gc", "f_gr"), s["g_fill"][i]):

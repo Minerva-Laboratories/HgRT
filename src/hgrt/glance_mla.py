@@ -23,7 +23,7 @@ GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_
               mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, band_rows=0,
               rank_tiles_only=False, est_tf32=False,
               cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="prefetch",    # placement only
-              s0="host", resident=False, decode_store="cache", prefill_rule=None)
+              s0="host", resident=False, decode_store="cache", prefill_rule=None, fill="vram")
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # Optional share_rb=1 and band_rows=4 tiles for the 16-head MLA read change fp32
@@ -42,14 +42,17 @@ CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # cb6 (2, 2, 2) / 6. CB4 runs on the same three-plane kernels: its 15 boundaries each repeated 4 times (+ 3 at +inf)
 # give 6-bit cell indices 4 x i4 (third plane 0), levels l2 / l4 = CB4's 4 / 16 levels.
 # mode: "compute" = coarse codes on the GPU, unselected pages skipped; "memory" = coarse page records and refinement planes in
-# pinned host memory, VRAM page cache of `cache` x the largest kept set (LRU), kept pages fetched zero-copy in the graph.
+# pinned host memory. The default memory path keeps no coarse code replicas between calls. One transient
+# workspace receives the selected pages. Explicit decode_store="cache" requests the older hybrid policy.
 # Placement options (the same numbers whatever their value):
 #   resident=True (compute): keep all persistent SparsePage data, including summary seeds and query statistics, in
 #     VRAM. FoveaKV refinement storage remains independent (refine="vram" for both planes resident). Clustering
 #     during prefill can still use CPU workspace.
 #   decode_store="stage" (memory): share one selected-page buffer between MLA layers and fetch the row group's
 #     union afresh. cache_pages controls the shared capacity (0 = one kept set + tie allowance). The cache multiplier
-#     applies only to decode_store="cache" (default). Block prefill placement remains independent (pf_store).
+#     applies only to decode_store="cache". The memory prefill gathers the selected union by default.
+#   fill="host": keep the coarse codes of incomplete pages and their gains in mapped host memory, too.
+#     fill="vram" is available for comparisons with the earlier rolling buffer.
 #   cache, cache_pages (memory mode): the VRAM page budget per MLA layer, in pages of 128 tokens: cache_pages if > 0, else
 #     cache x the kept set (ceil(keep NP) + 1); at least the kept set + 4, at most NP (every page). Decode rows and the
 #     "rows" prefill read are served in groups of (budget // kept set) rows when the budget is below NP. compute <- NP ..
@@ -162,9 +165,19 @@ def glance_config(over=None):
         raise ValueError("glance: the exact rows follow the engine's fovea_read (sinks / tail rule), not glance keys")
     if over and set(over) - set(GLANCE):
         raise ValueError(f"glance read: keys {sorted(GLANCE)} only, got {sorted(over)}")
+    over = dict(over or {})
     g = dict(GLANCE)
-    g.update(over or {})
+    g.update(over)
     _validate_page_score(g)
+    # Resolve defaults by placement. A fully resolved option dictionary round trips unchanged.
+    if g["mode"] == "memory":
+        g["decode_store"] = over.get("decode_store", "stage")
+        g["fill"] = over.get("fill", "host" if g["decode_store"] == "stage" else "vram")
+        g["pf_store"] = over.get("pf_store", "union" if g["decode_store"] == "stage" else "prefetch")
+    elif g["mode"] == "compute" and "resident" not in over:
+        g["resident"] = not any(over.get(k) == "host" for k in ("s0", "qstats", "summaries"))
+    if g["fill"] not in ("host", "vram") or (g["fill"] == "host" and g["mode"] != "memory"):
+        raise ValueError("glance read: fill must be vram or, in memory mode, host")
     if type(g["cache"]) not in (float, int) or not math.isfinite(g["cache"]):
         raise ValueError("glance read: cache must be finite")
     if any(type(g[k]) is not int for k in ("cache_pages", "share_rows", "share_rb")):

@@ -655,7 +655,7 @@ class PackedMercuriusEngine:
         elif use_glance:
             from .glance_mla import fovea_config, glance_config, split_glance
             if fovea_gain != "fixed" or self.kv != "foveakv":
-                raise ValueError("the glance read needs kv='foveakv' (or kv='exact' with exact_offload) and the fixed gain grid")
+                raise ValueError("the coded SparsePage read needs kv='foveakv' and the fixed gain grid")
             sel, old = split_glance(glance if isinstance(glance, dict) else None)
             for k, v in old.items():
                 if k in fovea_args and fovea_args[k] != v:
@@ -735,7 +735,8 @@ class PackedMercuriusEngine:
                     u8 = lambda *sh: torch.zeros(*sh, device=DEV, dtype=torch.uint8)
                     gw = lambda *sh: torch.zeros(*sh, device=DEV, dtype=d["cod_c"].gdtype)          # gain codes
                     nb = -(-Tmax // k["block"])                                                     # blocks (the last partial too)
-                    d["f_gc"], d["f_gr"] = gw(Tmax, r // k["head_dim"]), gw(Tmax)                   # gain codes
+                    gains = 0 if self.glance and self.glance["mode"] == "memory" else Tmax
+                    d["f_gc"], d["f_gr"] = gw(gains, r // k["head_dim"]), gw(gains)
                     if self.glance is None:
                         if self.f_off:     # coarse planes on the GPU, refinement planes pinned host (fovea_planes)
                             h8 = lambda *sh: torch.zeros(*sh, dtype=torch.uint8).pin_memory()
@@ -2440,7 +2441,14 @@ class PackedMercuriusEngine:
         # the third plane p3 exists for CB6 only: CB4 (2+2) stores none (an empty tensor; the encoder skips it and the
         # read never reaches tier 3), 1,152 B per token over the 8 layers less than the CB6-shaped store
         n3 = 1 if self.fovea["code"] == "cb6" else 0
-        d["g_cc"], d["g_rc"] = u8(rows, r // 4), u8(rows, 16)            # plane 1 (memory mode: the fill ring)
+        # Retired pages are host records. Only the incomplete page uses the fill ring.
+        # CUDA writes mapped host storage directly, just as it does for the refinement planes.
+        def coarse(*shape, dtype=torch.uint8):
+            if g["mode"] == "memory" and g["fill"] == "host":
+                return torch.zeros(*shape, dtype=dtype, device="cpu", pin_memory=True)
+            return torch.zeros(*shape, device=DEV, dtype=dtype)
+
+        d["g_cc"], d["g_rc"] = coarse(rows, r // 4), coarse(rows, 16)
         if g["mode"] == "compute" and g["refine"] == "vram":
             d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = u8(Tmax, r // 4), u8(Tmax * n3, r // 4), u8(Tmax, 16), u8(Tmax * n3, 16)
         elif g["mode"] == "compute":             # refine="host": as memory mode's refinement planes
@@ -2453,8 +2461,8 @@ class PackedMercuriusEngine:
             # 256 sits just above one, so these planes took up to 2x their bytes of page-locked host memory)
             h8 = lambda *sh: pinned_exact(*sh, dtype=torch.uint8)
             d["g_c2"], d["g_c3"], d["g_r2"], d["g_r3"] = h8(Tmax, r // 4), h8(Tmax * n3, r // 4), h8(Tmax, 16), h8(Tmax * n3, 16)
-            d["f_gc"] = torch.zeros(rows, r // 128, device=DEV, dtype=d["f_gc"].dtype)     # gain codes: the fill ring
-            d["f_gr"] = torch.zeros(rows, device=DEV, dtype=d["f_gr"].dtype)
+            d["f_gc"] = coarse(rows, r // 128, dtype=d["f_gc"].dtype)
+            d["f_gr"] = coarse(rows, dtype=d["f_gr"].dtype)
             d["g_hrec"] = pinned_exact(NP, gm.rec_bytes(r), dtype=torch.uint8)   # plane-1 page records
         d["g_tmap"] = torch.arange(NP * 128, device=DEV, dtype=torch.int32)
         Da = 64 + r
@@ -2634,7 +2642,7 @@ class PackedMercuriusEngine:
         d["g_nsum"].fill_(Pp)
         if mem:
             self._glance_records(d, tmp, lambda t: t, 0, Pp)
-            self._glance_fill(d, tmp, lambda t: t, Pp * 128, n)
+            self._glance_fill(d, tmp, Pp * 128, n)
             torch.cuda.synchronize()
             del tmp
             self._glance_reset_cache(d)
@@ -2749,15 +2757,25 @@ class PackedMercuriusEngine:
                              gr[tok].view(n_, -1).view(torch.uint8)], 1)
             d["g_hrec"][a:b].copy_(rec)
 
-    def _glance_fill(self, d, tmp, rows, t0, t1):
-        """memory mode: tokens t0 .. t1 - 1 (encoded, page not complete) from tmp planes into the VRAM fill ring."""
+    @staticmethod
+    def _copy_ring(dst, src, t0, t1):
+        """Ordered copies of the shared time interval of two rings, split at either wrap point."""
         if t1 <= t0:
             return
-        t_ = torch.arange(t0, t1, device=DEV)
-        fr, src = t_ % d["g_cmod"], rows(t_)
+        a, b = len(dst), len(src)
+        if t0 < 0 or t1 - t0 > min(a, b) or dst.shape[1:] != src.shape[1:] or dst.dtype != src.dtype:
+            raise ValueError("invalid fill interval or incompatible ring buffers")
+        while t0 < t1:
+            i, j = t0 % a, t0 % b
+            n = min(a - i, b - j, t1 - t0)
+            dst[i:i + n].copy_(src[j:j + n], non_blocking=True)
+            t0 += n
+
+    def _glance_fill(self, d, tmp, t0, t1):
+        """Save incomplete page rows from the temporary prompt or rolling buffers."""
         cc, _, _, rc, _, _, gc, gr = tmp
         for dst, x in zip((d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"]), (cc, rc, gc, gr)):
-            dst[fr] = x[src]
+            self._copy_ring(dst, x, t0, t1)
 
     def _glance_ring_cluster(self, d, Pp):
         """the clustered layout of pages 1 .. Pp - 1 from the exact keys still in the ring (the first chunk's tokens)."""
@@ -2792,10 +2810,9 @@ class PackedMercuriusEngine:
             # tokens p0 * 128 .. lo - 1 were encoded by an earlier call (a prompt boundary, decode, a continued prompt)
             # into the fill ring: their plane-1 / gain codes join this call's tmp rows for the page records
             assert hi - p0 * 128 <= RW, (p0, lo, hi, RW)
-            t_ = torch.arange(p0 * 128, lo, device=DEV)
             cc, _, _, rc, _, _, gc, gr = tmp
             for dst, src in zip((cc, rc, gc, gr), (d["g_cc"], d["g_rc"], d["f_gc"], d["f_gr"])):
-                dst[t_ % RW] = src[t_ % d["g_cmod"]]
+                self._copy_ring(dst, src, p0 * 128, lo)
         if hi > lo:
             a, b = self._glance_enc_args(d, d["f_ring_c"], d["f_ring_r"], tmp)
             pos = torch.arange(lo, hi, device=DEV) + k["window"]
@@ -2807,7 +2824,7 @@ class PackedMercuriusEngine:
             if mem:
                 self._glance_records(d, tmp, lambda t: t % RW, p0, npg_to)
         if mem:
-            self._glance_fill(d, tmp, lambda t: t % RW, max(lo, npg_to * 128), hi)
+            self._glance_fill(d, tmp, max(lo, npg_to * 128), hi)
 
     def _glance_pf_retire(self, d, enc, c0):
         lo, hi, _ = enc

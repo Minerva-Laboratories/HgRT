@@ -49,8 +49,8 @@ def test_prefill_tiles_are_opt_in():
 def test_placement_option_checks():
     g = gm.glance_config()
     assert (g["cache_pages"], g["summaries"], g["refine"], g["qstats"], g["pf_store"]) == \
-        (0, "vram", "host", "host", "prefetch")
-    assert g["s0"] == "host"
+        (0, "vram", "host", "vram", "prefetch")
+    assert g["s0"] == "vram"
     for bad in ({"cache_pages": -1}, {"summaries": "nvme"}, {"refine": "x"}, {"qstats": "x"}, {"pf_store": "x"}, {"s0": "x"},
                 {"summaries": "host"}):                          # host summaries need summary_bits = 4
         with pytest.raises(ValueError):
@@ -58,9 +58,20 @@ def test_placement_option_checks():
     assert gm.glance_config({"summaries": "host", "summary_bits": 4})["summaries"] == "host"
 
 
-def test_resident_and_staging_are_opt_in():
+def test_native_placement_defaults_and_explicit_legacy_controls():
     base = gm.glance_config()
-    assert base["resident"] is False and base["decode_store"] == "cache"
+    assert base["resident"] and base["s0"] == base["qstats"] == "vram"
+    legacy = gm.glance_config({"resident": False})
+    assert legacy["s0"] == legacy["qstats"] == "host"
+    stage = gm.glance_config({"mode": "memory"})
+    assert stage["decode_store"] == "stage" and stage["fill"] == "host" and stage["pf_store"] == "union"
+    assert gm.glance_config(stage) == stage
+    cached = gm.glance_config({"mode": "memory", "decode_store": "cache"})
+    assert cached["fill"] == "vram" and cached["pf_store"] == "prefetch"
+    assert gm.glance_config(cached) == cached
+    for over in ({"fill": "host"}, {"mode": "memory", "fill": "ssd"}):
+        with pytest.raises(ValueError, match="fill"):
+            gm.glance_config(over)
     for refine in ("host", "vram"):
         g = gm.glance_config(dict(resident=True, refine=refine))
         assert g["summaries"] == g["s0"] == g["qstats"] == "vram"
@@ -87,11 +98,12 @@ def test_staging_reserves_tie_space_per_row(pages):
 ARMS = {
     "reference": {"mode": "compute", "qstats": "vram", "s0": "vram", "refine": "vram"},
     "compute_host": {"mode": "compute", "refine": "host", "summaries": "host"},
-    "memory_all": {"mode": "memory", "cache": 100, "pf_store": "all"},
-    "memory_min": {"mode": "memory", "cache": 1, "summaries": "host"},
-    "memory_2x": {"mode": "memory", "cache": 2},
+    "memory_all": {"mode": "memory", "decode_store": "cache", "cache": 100, "pf_store": "all"},
+    "memory_min": {"mode": "memory", "decode_store": "cache", "cache": 1, "summaries": "host"},
+    "memory_2x": {"mode": "memory", "decode_store": "cache", "cache": 2},
     "resident_host": {"mode": "compute", "resident": True},
-    "memory_stage": {"mode": "memory", "decode_store": "stage", "pf_store": "union"},
+    "memory_default": {"mode": "memory"},
+    "memory_stage": {"mode": "memory", "decode_store": "stage", "pf_store": "union", "fill": "vram"},
     "memory_stage_group": {"mode": "memory", "decode_store": "stage", "cache_pages": 36},
 }
 

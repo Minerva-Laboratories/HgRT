@@ -244,6 +244,7 @@ def _cmp_config(a, b):
             # The original cache backend had no staging or resident override.
             g.setdefault("decode_store", "cache")
             g.setdefault("resident", False)
+            g.setdefault("fill", "vram")
             # Prior snapshots omitted the prefill rule. Interpret them as the historical default.
             g["prefill_rule"] = g.get("prefill_rule") or "chunk"
     return a == b
@@ -316,6 +317,9 @@ def load_state(e, path):
             end = b
         if end + base != size:
             raise ValueError("state has trailing data")
+        # Previous work can still reference CPU destinations through zero-copy CUDA reads.
+        if any(not dst.is_cuda and dst.is_pinned() for dst in destinations.values()):
+            torch.cuda.current_stream().synchronize()
         for name in order:
             h = hdr[name]
             dst = destinations[name]
