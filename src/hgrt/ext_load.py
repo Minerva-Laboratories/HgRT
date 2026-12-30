@@ -37,6 +37,10 @@ def current(name, sources, build_directory, **kw):
 
 
 def load(name, sources, build_directory, **kw):
+    """HGRT_EXT_PREBUILT_ONLY=1 forbids building an extension during a model run."""
+    strict = os.environ.get("HGRT_EXT_PREBUILT_ONLY") == "1"
+    if strict and os.path.exists(os.path.join(build_directory, "lock")):
+        raise RuntimeError(f"{name}: lock present in {build_directory}, verify the build before loading")
     if os.environ.get("HGRT_EXT_JIT") != "1" and current(name, sources, build_directory, **kw):
         import torch  # noqa: F401  (the extension links against libtorch)
         so = os.path.join(build_directory, name + ".so")
@@ -50,5 +54,7 @@ def load(name, sources, build_directory, **kw):
         spec.loader.exec_module(mod)
         sys.modules[name] = mod
         return mod
+    if strict:
+        raise RuntimeError(f"{name}: prebuilt extension required in {build_directory}, build separately before running")
     from torch.utils.cpp_extension import load as jit
     return jit(name, sources, build_directory=build_directory, **kw)
