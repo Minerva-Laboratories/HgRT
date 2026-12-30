@@ -277,6 +277,27 @@ class Tiers:
         if not self.demand_first:
             self._then(nxt)
             nxt = None
+        self._step_math(layer, x, ids, p, y, nxt, None)
+        self._sweep(layer)
+
+    def ordered_rows(self, layer, x, ids, p, y, nxt=None):
+        """Read the union once. Retain each token's ordinary GPU/CPU grouping and accumulation order."""
+        if self.tick_host:
+            self.host[layer].tick(len(x))
+        if not self.demand_first:
+            self._then(nxt)
+            nxt = None
+        v = self.vram[layer]
+        needed = dict.fromkeys(int(e) for e in ids.flat if int(e) not in v)
+        union = self._records(layer, needed, nxt)
+        try:
+            for j in range(len(x)):
+                self._step_math(layer, x[j:j+1], ids[j], p[j], y[j:j+1], None, union)
+        finally:
+            self._place(layer, union)
+            self._sweep(layer)
+
+    def _step_math(self, layer, x, ids, p, y, nxt, union):
         v = self.vram[layer]
         ids = [int(e) for e in ids]
         on = [j for j, e in enumerate(ids) if e in v]
@@ -294,15 +315,20 @@ class Tiers:
             es = [ids[j] for j in off]
             pe = {ids[j]: p[j] for j in off}
             if self.fast:
-                recs = self._records(layer, es, nxt)
+                recs = union if union is not None else self._records(layer, es, nxt)
                 t = time.perf_counter()
                 cpu_fast.ffn([recs[e] for e in es], self.types[layer], x,
                              np.asarray([pe[e] for e in es], np.float32)[:, None], y, h=self.h[layer])
                 self.stats["cpu_s"] += time.perf_counter() - t
+            elif union is not None:
+                jobs = [self.work.submit(self._one, layer, union[e], x, pe[e]) for e in es]
+                for job in jobs:
+                    y += job.result()
             else:
                 recs = self._stream(layer, es, pe, x, y, nxt)
-            self._place(layer, recs)
-        else:
+            if union is None:
+                self._place(layer, recs)
+        elif union is None:
             self._then(nxt)
         if on:
             if not hasattr(self, "_gy"):
@@ -311,7 +337,6 @@ class Tiers:
             self.slots[layer].get(self._gy)
             self.stats["gpu_wait_s"] += time.perf_counter() - t
             y[0] += self._gy
-        self._sweep(layer)
 
     # ---- a few rows (speculative verification) ----------------------------------------------------------------
     def prefetch_n(self, layer, ids, cap):

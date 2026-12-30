@@ -8,7 +8,11 @@ positions pos .. pos + k; eager reads below exact_read).  Greedy acceptance: the
 kept, plus the main token after them, so the output is the main model's greedy sequence (up to the batched kernels'
 rounding, checked teacher-forced by the gate).
 
-    S = Speculator(runner, mtp_head, k=2)
+With ordered=True, a layer still reads each missing expert once across the batch. It uses the ordinary decode
+operations for each row, including the router and the expert sum, and keeps expert placement fixed during capture.
+This costs more kernel launches. Preserve the same placement when comparing logits.
+
+    S = Speculator(runner, mtp_head, k=2, ordered=True)  # opt in to one-token arithmetic
     out = S.generate(snap, 128)          # snap from runner.prefill(ids, keep_last=W) (hidden of the last W positions)
 """
 import os
@@ -91,7 +95,8 @@ class Verifier:
     caches). Before: one Verifier per row count, each with its own buffers, recurrent-state rows and graph pool, which
     ran out of VRAM under k="auto" (rows 1..5)."""
 
-    def __init__(self, R, B):
+    def __init__(self, R, B, *, ordered=False):
+        self.ordered = ordered
         self.R, self.Bmax = R, B
         H, hd = R.H, R.hd
         pin = lambda *s, dtype=torch.float32: torch.zeros(*s, dtype=dtype, pin_memory=True)
@@ -111,7 +116,8 @@ class Verifier:
         self.conv_out, self.rec_out = {}, {}
         for i, l in R.lin.layers.items():
             self.conv_out[i] = torch.zeros(B, *l.conv_states[0].shape, dtype=l.conv_states[0].dtype, device=DEV)
-            self.rec_out[i] = torch.zeros(B, *l.recurrent_states[0].shape, dtype=torch.float32, device=DEV)
+            self.rec_out[i] = torch.zeros(B, *l.recurrent_states[0].shape, dtype=(l.recurrent_states[0].dtype
+                                              if ordered else torch.float32), device=DEV)
         self.co_full, self.ro_full = self.conv_out, self.rec_out
         self.sel = torch.zeros(1, dtype=torch.long, device=DEV)            # accepted row, for commit
         self.ustats = {}                                                    # B -> expert union counters
@@ -119,6 +125,9 @@ class Verifier:
         self.pool = None                                                    # one graph pool for every row count
         self.commit_graph = None
         self.rows(B)
+        if ordered:
+            from .ordered import OrderedRows
+            self._exact = OrderedRows(self)
 
     ROWDIM = dict(emb=0, pos=0, h=1, sh=0, ye=0, hx=0, hids=0, hp=0, hnext=0, yh=0, hf=0, hraw=0, q=2, k=2, v=2, gate=1,
                   o=1)
@@ -163,6 +172,8 @@ class Verifier:
         b["h"].add_((b["ye"] + b["sh"])[None].to(b["h"].dtype))
 
     def _segments(self, ga):
+        if self.ordered:
+            return self._exact.segments(self, ga)
         R, b, mm, B = self.R, self.b, self.R.m.model, self.B
         segs = []
         for i, layer in enumerate(mm.layers):
@@ -230,7 +241,8 @@ class Verifier:
             try:
                 return self._capture(ga)
             except (torch.OutOfMemoryError, torch.AcceleratorError) as e:
-                if "out of memory" not in str(e) or R.mc.vram_slots >= 0 or not R.tiers.slots:
+                # Changing expert placement also changes the order of the fp32 sum.
+                if self.ordered or "out of memory" not in str(e) or R.mc.vram_slots >= 0 or not R.tiers.slots:
                     raise
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
@@ -337,16 +349,20 @@ class Verifier:
                 u["union"] += len(np.unique(self.np["hids"][:B]))
                 u["single"] += self.np["hids"].shape[1]
                 u["events"] += 1
-                nxt = None
-                if R.mc.prefetch and moe + 1 < R.n_layers:
-                    ids = list(dict.fromkeys(int(e) for e in self.np["hnext"][:, :R.mc.prefetch].T.reshape(-1)))
-                    nxt = [(moe + 1, ids, 2 * R.mc.prefetch)]        # after this layer's demand reads
-                tiers.rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"], nxt)
+                if self.ordered:
+                    nxt = self._exact.prefetch(B, moe)
+                    tiers.ordered_rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"], nxt)
+                else:
+                    nxt = None
+                    if R.mc.prefetch and moe + 1 < R.n_layers:
+                        ids = list(dict.fromkeys(int(e) for e in self.np["hnext"][:, :R.mc.prefetch].T.reshape(-1)))
+                        nxt = [(moe + 1, ids, 2 * R.mc.prefetch)]        # after this layer's demand reads
+                    tiers.rows(moe, self.np["hx"], self.np["hids"], self.np["hp"], self.np["yh"], nxt)
                 t = time.perf_counter()
                 tm["expert_s"] += t - t1
         R._sync_decode(stream)
         t1 = time.perf_counter()
-        lg = R.lm(self.np["hf"])
+        lg = self._exact.logits(R, self.np["hf"]) if self.ordered else R.lm(self.np["hf"])
         tm["gpu_s"] += t1 - t
         tm["lm_s"] = tm.get("lm_s", 0.0) + time.perf_counter() - t1
         return lg
@@ -386,12 +402,15 @@ class Speculator:
     verification cost V(M) per row count M, which here is measured online (it is dominated by the union of the rows'
     experts and their residency, not by a fixed graph replay as on Mercurius)."""
 
-    def __init__(self, R, head, k="auto", kmax=4, select="prefix", plain0=True):
+    ordered = False
+
+    def __init__(self, R, head, k="auto", kmax=4, select="prefix", plain0=True, *, ordered=False):
         """select (k="auto"): "prefix" drafts while one more draft can pay for its own draft step (S * c >= rate *
         draft step), then verifies the prefix with the best expected tokens per second, (1 + sum of predicted
         acceptances) / (draft time + V(rows)), over all lengths; "greedy" = the Mercurius controller's per-draft
         marginal test, which with a non-convex V (MoE: 3 rows cost about what 2 do) stops at the first expensive
         row (2026-12-27: 57 of 76 passes verified no draft at 0.88 acceptance)."""
+        self.ordered = ordered
         self.R, self.head = R, head
         self.select = select
         self.plain0 = plain0           # a pass with no draft runs the plain decode step (R.step: one row, the runner's
@@ -441,7 +460,7 @@ class Speculator:
 
     def _verifier(self, B):
         if self.shared is None:
-            self.shared = Verifier(self.R, self.k + 1)
+            self.shared = Verifier(self.R, self.k + 1, ordered=self.ordered)
         self.ver = self.shared.rows(B)
         return self.ver
 
