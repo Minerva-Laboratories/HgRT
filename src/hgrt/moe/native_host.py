@@ -61,6 +61,7 @@ def restore_host(c, snap, state, segments, pinned):
     # CPU overwrites of a pinned archive must wait for preceding writes and gathers.
     if h.pin:
         torch.cuda.current_stream(h.device).synchronize()
+    c._clear_replicas()
     for k, v in views.items():
         v.copy_(saved[k])
     for archive, sink, tail in ((s.k, h.sink_k, h.tail_k), (s.v, h.sink_v, h.tail_v)):

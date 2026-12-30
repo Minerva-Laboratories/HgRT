@@ -24,7 +24,7 @@ class NativePages:
             Hkv, capacity, device, head_dim, group_size, config.keep,
             final=config.page_read == "glance", heads=config.glance_heads, summary_bits=config.summary_bits,
             cluster_win=self.cluster_win, exact_read=config.exact_read, policy=config.native_policy,
-            memory=self.memory, stage=stage)
+            memory=self.memory, stage=stage, reuse_pages=getattr(config, "native_reuse_pages", 0))
         self.host = self.cache._host if self.memory else None
         self.k, self.v = self.cache.k, self.cache.v
         self.reset()
@@ -33,12 +33,18 @@ class NativePages:
     def n(self):
         return self.cache.n
 
+    def _clear_replicas(self):
+        # A snapshot or new turn can replace a page while retaining its numeric id.
+        if getattr(self.cache, "reuse_pages", 0):
+            self.cache.clear_reuse()
+
     def reset(self):
         c = self.cache
         c.n = c.npg = c.cl_end = 0
         c.qm = None
         if self.host is not None:
             self.host.start = 0
+            self._clear_replicas()
         self.cl_start = PAGE
         self.segments = []
         self.pinned = 0
@@ -141,6 +147,10 @@ class NativePages:
         n, _, npg, start, qq, nq = state
         if self.host is not None:
             self._restore_tail(n, npg)
+            # A speculative rollback discards replicas if any retired page might
+            # be overwritten. A full restore invalidates even same-length snapshots.
+            if npg < self.cache.npg:
+                self._clear_replicas()
         self.cache.n, self.cache.npg = n, npg
         self.segments = [(a, b) for a, b in self.segments if b <= npg * PAGE]
         self.cl_start = start

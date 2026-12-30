@@ -7,12 +7,21 @@ from .deps import foveakv_gpu, sparsepage_path
 
 
 def make_native_pages(Hkv, Tmax, device, head_dim, group_size, keep, *, final=True, heads="sum", summary_bits=32,
-                      cluster_win=16384, exact_read=1024, variant="", policy="legacy", memory=False, stage=None):
+                      cluster_win=16384, exact_read=1024, variant="", policy="legacy", memory=False, stage=None,
+                      reuse_pages=0):
     """Construct the native cache, checking the installed reader's geometry before it allocates."""
     import inspect
     sparsepage_path()
     from sparsepage import OLD_READ, SparsePageCache
     kw = {}
+    if type(reuse_pages) is not int or reuse_pages < 0:
+        raise ValueError("reuse_pages must be a nonnegative integer")
+    if reuse_pages:
+        if not memory:
+            raise ValueError("native reuse requires memory mode")
+        if "reuse_pages" not in inspect.signature(SparsePageCache).parameters:
+            raise ValueError("native reuse needs SparsePage with reuse_pages support")
+        kw["reuse_pages"] = reuse_pages
     if memory:
         if not {"mode", "stage"} <= set(inspect.signature(SparsePageCache).parameters):
             raise ValueError("native memory mode needs SparsePage host-page support")

@@ -135,3 +135,68 @@ def test_incompatible_placement(monkeypatch, extra):
 def test_too_small_stage_fails_before_allocating(monkeypatch):
     with pytest.raises(ValueError, match="complete read block"):
         make(monkeypatch, memory=True, native_stage_pages=1, cap=131072)
+
+
+@pytest.mark.parametrize("memory,replicas", [
+    (True, -1), (True, True), (True, 0.5), (False, 1), (True, 16)])
+def test_invalid_reuse_rejected_before_allocating(monkeypatch, memory, replicas):
+    with pytest.raises(ValueError, match="native_reuse_pages"):
+        make(monkeypatch, memory=memory, native_reuse_pages=replicas)
+
+
+def test_reuse_invalidated_by_retirement_and_snapshot(monkeypatch):
+    # CPU stand-in records the invalidations. The actual gather is a CUDA kernel.
+    a = make(monkeypatch, memory=True, cluster_win=0).comp[1]
+    k, v = torch.randn(2, 2, 897, 64).bfloat16()
+    a.put(k[:, :768], v[:, :768])
+    snap = kvstore.dump(a)
+    old = a.state()
+    a.put(k[:, 768:], v[:, 768:])
+    clears = []
+    monkeypatch.setattr(a.cache, "reuse_pages", 2, raising=False)
+    monkeypatch.setattr(a.cache, "clear_reuse", lambda: clears.append(True), raising=False)
+    kvstore.load(a, old)
+    assert len(clears) == 1
+    # A rollback inside the same unsummarized tail leaves every cached page valid.
+    a.put(k[:, 768:800], v[:, 768:800])
+    kvstore.load(a, old)
+    assert len(clears) == 1
+    kvstore.restore(a, snap)
+    assert len(clears) == 2
+    a.reset()
+    assert len(clears) == 3
+    assert a.cache.n == 0 and a.cache.npg == 0
+
+
+def test_reuse_requires_matching_reader_and_device(monkeypatch):
+    from hgrt.caches import make_native_pages
+    import inspect
+    if "reuse_pages" not in inspect.signature(sparsepage.SparsePageCache).parameters:
+        pytest.skip("reuse reader not installed")
+    args = (1, 1024, "cpu", 64, 3, 0.2)
+    with pytest.raises(ValueError, match="CUDA memory"):
+        make_native_pages(*args, memory=True, reuse_pages=2)
+    with pytest.raises(ValueError, match="memory mode"):
+        make_native_pages(*args, memory=False, reuse_pages=2)
+
+
+def test_serve_reuse_and_ordered_options(monkeypatch):
+    from hgrt.serve import moe as service
+    backend = service.MoeBackend
+    opts = []
+    monkeypatch.setattr(service, "MoeBackend", lambda *args, **kw: opts.append((args[3], kw)))
+    monkeypatch.setattr(service, "chat", lambda *args: None)
+    base = ["--model", "stub", "--chat"]
+    service.main(base)
+    mc, kw = opts.pop()
+    assert not kw["mtp_ordered"] and mc.native_reuse_pages == 0
+    service.main(base + ["--no-foveakv", "--kv-mem", "--native-reuse-pages", "3",
+                         "--native-stage-pages", "2", "--mtp", "head", "--mtp-ordered"])
+    mc, kw = opts.pop()
+    assert kw["mtp_ordered"] and kw["mtp"] == "head"
+    assert mc.native_reuse_pages == 3 and mc.native_stage_pages == 2
+    mc.validate_read()
+    with pytest.raises(SystemExit):
+        service.main(base + ["--mtp-ordered"])
+    with pytest.raises(ValueError, match="MTP head"):
+        backend("stub", mtp_ordered=True)

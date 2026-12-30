@@ -123,6 +123,8 @@ class MoeConfig:
 
     native_stage_pages: int = 0      # per KV head, shared across native layers. 0 uses SparsePage sizing
 
+    native_reuse_pages: int = 0      # optional replicas per KV head in each native layer
+
     def validate_read(self):
         if self.page_read not in ("glance", "stack"):
             raise ValueError("page_read must be glance or stack")
@@ -141,6 +143,10 @@ class MoeConfig:
             raise ValueError("native_stage_pages must be a nonnegative integer")
         if self.native_stage_pages and not (self.kv_mem and self.sparsepage and not self.foveakv):
             raise ValueError("native_stage_pages requires native memory mode")
+        if type(self.native_reuse_pages) is not int or self.native_reuse_pages < 0:
+            raise ValueError("native_reuse_pages must be a nonnegative integer")
+        if self.native_reuse_pages and not (self.kv_mem and self.sparsepage and not self.foveakv):
+            raise ValueError("native_reuse_pages requires native memory mode")
         if self.sparsepage and not self.foveakv:
             if self.kv_offload or self.kv_tier:
                 raise ValueError("native SparsePage has no residual code planes or file tier")
@@ -333,6 +339,8 @@ class MoeRunner(Runner):
         self._kv_pcie = self._kv_host = None
         if name != "bf16" and cap > self.mc.exact_read:
             if name.startswith("sparsepage"):
+                if self.mc.native_reuse_pages >= (cap + 127) // 128:
+                    raise ValueError("native_reuse_pages exceeds the non-sink page capacity")
                 stage, caches = None, {}
                 if self.mc.native_stage_pages:
                     from ..deps import sparsepage_path

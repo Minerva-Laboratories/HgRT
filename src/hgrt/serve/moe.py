@@ -147,7 +147,9 @@ class MoeBackend(Backend):
     template_preserves_thinking = True
 
     def __init__(self, model, name="qwen3.6-35b-a3b", ctx=16384, mc=None, log=None, preserve_thinking=True, mtp=None,
-                 mtp_k="auto", constrain=True):
+                 mtp_k="auto", constrain=True, *, mtp_ordered=False):
+        if mtp_ordered and not mtp:
+            raise ValueError("ordered verification requires an MTP head")
         from transformers import AutoTokenizer
         self.log, self.slots, self.name, self.k = log, 1, name, 0
         self.preserve_thinking = preserve_thinking
@@ -173,7 +175,8 @@ class MoeBackend(Backend):
         if mtp:                                          # speculative decoding with the MTP head
             from ..moe.mtp import MTPHead
             from ..moe.spec import Speculator
-            self.spec = Speculator(self.runner, MTPHead(self.runner, mtp, cpu_threads=mc.cpu_threads), mtp_k)
+            self.spec = Speculator(self.runner, MTPHead(self.runner, mtp, cpu_threads=mc.cpu_threads),
+                                   mtp_k, ordered=mtp_ordered)
             self.session.keep_last = 1024
         print(f"loaded in {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
 
@@ -452,6 +455,8 @@ def main(argv=None):
                     help="native final SparsePage only. shared_v1 enables shared seeds, stable ties and decimal budgets")
     ap.add_argument("--page-read", choices=["glance", "stack"], default="glance", help="glance (final read) | stack (older SparsePage read)")
     ap.add_argument("--kv-mem", action="store_true", help="keep retired native pages or FoveaKV planes in pinned host memory")
+    ap.add_argument("--native-reuse-pages", type=int, default=0,
+                    help="GPU replicas per KV head per layer in native memory mode (default 0)")
     ap.add_argument("--native-stage-pages", type=int, default=0,
                     help="pages per KV head in the shared native staging buffer, 0 for automatic sizing")
     ap.add_argument("--mem-cache", type=float, default=1.5, help="memory mode: VRAM page cache = this x the kept pages")
@@ -462,6 +467,7 @@ def main(argv=None):
     ap.add_argument("--tier-host", type=float, default=6.0, help="kv tier: host cache = this x the kept pages")
     ap.add_argument("--tier-margin", type=float, default=0.5,
                     help="kv tier: prefetch the pages of a keep x (1 + margin) selection (0: off)")
+    ap.add_argument("--mtp-ordered", action="store_true", help="verify in ordinary decode order at fixed expert placement")
     ap.add_argument("--mtp", default=None, help="MTP head directory (scripts/mtp_convert.py): speculative decoding")
     ap.add_argument("--mtp-k", default="auto", help="drafted tokens per main pass, or auto (default: Speculator select=prefix; measured: ties k=2 at short context, faster at 32K)")
     ap.add_argument("--no-constrain", action="store_true",
@@ -471,6 +477,8 @@ def main(argv=None):
                     help="lowmem: host memory about 6 GB in all, CPU threads 2, context 180K; explicit flags still "
                          "override (rainbench: former name of lowmem)")
     a = ap.parse_args(argv)
+    if a.mtp_ordered and not a.mtp:
+        ap.error("--mtp-ordered requires --mtp")
     if a.preset:
         given = {x.split("=")[0] for x in (argv if argv is not None else sys.argv[1:]) if x.startswith("--")}
         for k, v in LOWMEM.items():
@@ -482,6 +490,7 @@ def main(argv=None):
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
     mc.native_policy, mc.native_stage_pages = a.native_policy, a.native_stage_pages
+    mc.native_reuse_pages = a.native_reuse_pages
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
     mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
     mc.kv_tier, mc.tier_dir, mc.tier_host, mc.tier_margin = a.kv_tier, a.tier_dir, a.tier_host, a.tier_margin
@@ -489,7 +498,8 @@ def main(argv=None):
         ap.error("--kv-tier needs --kv-mem (the tier sits under memory mode's VRAM page cache)")
     mc.host_floor_gb = a.host_floor_gb
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
-                    mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain)
+                    mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain,
+                    mtp_ordered=a.mtp_ordered)
     if a.chat:
         return chat(be, a.max_new, not a.no_think, {} if a.temperature is None else {"temperature": a.temperature})
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
