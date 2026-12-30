@@ -73,6 +73,10 @@ def _entries(e):
             out += [(f"l{i}.{k}", d[k], None) for k in GDN_KEYS]
             continue
         for k, trim in MLA_KEYS.items():
+            # The compute backend's new refinement counter is telemetry only. Keep its state compatible
+            # with older snapshots. Memory snapshots already include the cache overflow counter.
+            if k == "g_pcie" and "g_hrec" not in d:
+                continue
             v = d.get(k)
             if isinstance(v, torch.Tensor) and v.numel():
                 out.append((f"l{i}.{k}", v, trim))
@@ -168,7 +172,13 @@ def save_state(e, path):
 
 def _cmp_config(a, b):
     a, b = (json.loads(json.dumps(x)) for x in (a, b))     # as stored (tuples -> lists, int keys -> str)
-    a.pop("Tmax", None), b.pop("Tmax", None)
+    for cfg in (a, b):
+        cfg.pop("Tmax", None)
+        g = cfg.get("glance")
+        if isinstance(g, dict) and g.get("mode") in ("compute", "memory"):
+            # The original cache backend had no staging or resident override.
+            g.setdefault("decode_store", "cache")
+            g.setdefault("resident", False)
     return a == b
 
 

@@ -15,6 +15,27 @@ READS = {"fovea": {"glance": False}, "glance-compute": {"glance": {"mode": "comp
          "glance-memory": {"glance": {"mode": "memory", "summary_bits": 4}}}
 
 
+def test_glance_storage_snapshot_compatibility():
+    from types import SimpleNamespace
+    from hgrt import state_io
+    for mode in ("compute", "memory"):
+        old = {"glance": {"mode": mode}}
+        new = {"glance": {"mode": mode, "resident": False, "decode_store": "cache"}}
+        assert state_io._cmp_config(old, new)
+        assert old == {"glance": {"mode": mode}}
+        if mode == "memory":
+            new["glance"]["decode_store"] = "stage"
+        else:
+            new["glance"]["resident"] = True
+        assert not state_io._cmp_config(old, new)
+        d = dict(kind="mla", g_pcie=torch.zeros(4, dtype=torch.int64))
+        if mode == "memory":
+            d["g_hrec"] = torch.zeros(1, dtype=torch.uint8)
+        e = SimpleNamespace(layers=[d], mtp=None, **{k: None for k in state_io.ENGINE_KEYS})
+        names = {name for name, _, _ in state_io._entries(e)}
+        assert ("l0.g_pcie" in names) == (mode == "memory")
+
+
 def _engine(read, Tmax, **kw):
     from hgrt.mercurius_packed import PackedMercuriusEngine
     return PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=Tmax, maxM=1, mtp=False, **READS[read], **kw)

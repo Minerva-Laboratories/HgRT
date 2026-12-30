@@ -23,7 +23,7 @@ GLANCE = dict(keep=0.2, pages="clustered", heads="sum", summary_rank=8, summary_
               mode="compute", summary_bits=32, cache=4, share_rows=0, share_rb=0, band_rows=0,
               rank_tiles_only=False, est_tf32=False,
               cache_pages=0, summaries="vram", refine="host", qstats="host", pf_store="prefetch",    # placement only
-              s0="host")
+              s0="host", resident=False, decode_store="cache")
 FOVEA = dict(code=None, nesting=None, depth=None, budgets={4: 0.10, 6: 0.05})      # FoveaKV's own settings
 CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # Optional share_rb=1 and band_rows=4 tiles for the 16-head MLA read change fp32
@@ -41,9 +41,15 @@ CODES = {"cb4": "cb4", "cb6": "cb6", "2+2": "cb4", "2+2+2": "cb6"}
 # section with nesting [2, 2, 2] or bits 6 -> cb6, else cb4). nesting / depth follow the code when None: cb4 (2, 2) / 4,
 # cb6 (2, 2, 2) / 6. CB4 runs on the same three-plane kernels: its 15 boundaries each repeated 4 times (+ 3 at +inf)
 # give 6-bit cell indices 4 x i4 (third plane 0), levels l2 / l4 = CB4's 4 / 16 levels.
-# mode: "compute" = codes on the GPU, unselected pages skipped; "memory" = coarse page records and refinement planes in
+# mode: "compute" = coarse codes on the GPU, unselected pages skipped; "memory" = coarse page records and refinement planes in
 # pinned host memory, VRAM page cache of `cache` x the largest kept set (LRU), kept pages fetched zero-copy in the graph.
 # Placement options (the same numbers whatever their value):
+#   resident=True (compute): keep all persistent SparsePage data, including summary seeds and query statistics, in
+#     VRAM. FoveaKV refinement storage remains independent (refine="vram" for both planes resident). Clustering
+#     during prefill can still use CPU workspace.
+#   decode_store="stage" (memory): share one selected-page buffer between MLA layers and fetch the row group's
+#     union afresh. cache_pages controls the shared capacity (0 = one kept set + tie allowance). The cache multiplier
+#     applies only to decode_store="cache" (default). Block prefill placement remains independent (pf_store).
 #   cache, cache_pages (memory mode): the VRAM page budget per MLA layer, in pages of 128 tokens: cache_pages if > 0, else
 #     cache x the kept set (ceil(keep NP) + 1); at least the kept set + 4, at most NP (every page). Decode rows and the
 #     "rows" prefill read are served in groups of (budget // kept set) rows when the budget is below NP. compute <- NP ..
@@ -143,6 +149,17 @@ def glance_config(over=None):
         raise ValueError(f"glance read: keys {sorted(GLANCE)} only, got {sorted(over)}")
     g = dict(GLANCE)
     g.update(over or {})
+    if type(g["resident"]) is not bool or g["decode_store"] not in ("cache", "stage"):
+        raise ValueError("glance read: resident must be boolean and decode_store must be cache or stage")
+    if g["resident"]:
+        if g["mode"] != "compute":
+            raise ValueError("glance read: resident=True requires compute mode")
+        for key in ("summaries", "s0", "qstats"):
+            if key in over and g[key] != "vram":
+                raise ValueError(f"glance read: resident=True conflicts with {key}={g[key]!r}")
+            g[key] = "vram"
+    if g["decode_store"] == "stage" and g["mode"] != "memory":
+        raise ValueError("glance read: decode_store='stage' requires memory mode")
     if g["heads"] != "sum" or g["summary_rank"] != RANK:
         raise ValueError(f"glance read: heads 'sum', summary_rank {RANK} only, got {g}")
     if g["pages"] not in ("clustered", "contiguous"):
@@ -172,6 +189,12 @@ def cache_slots(keep, NP, cache, cache_pages, M):
     budget = int(cache_pages) or int(cache * mk)
     C = min(NP, max(budget, mk + 4))
     return mk, C, M if C >= NP else max(1, min(M, C // mk))
+
+
+def stage_slots(keep, NP, cache_pages, M):
+    """Capacity for a shared staging buffer. Include the tie allowance for every simultaneous row."""
+    mk, C, _ = cache_slots(keep, NP, 1, cache_pages, M)
+    return mk, C, M if C == NP else min(M, C // (mk + 4))
 
 
 def glance_exact_config(over=None):

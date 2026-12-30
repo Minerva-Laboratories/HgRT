@@ -737,7 +737,7 @@ struct GlRead {
   // storage: cmod > 0: the plane-1 / gain arrays above are a ring of cmod rows (row = token % cmod: memory mode's fill
   // ring; the refinement planes c2 / c3 / r2 / r3 stay token-indexed, in pinned host memory in memory mode);
   // mem: page slots read plane 1 / gains from the VRAM cache slot of their page (record layout below); pcie: [fetch,
-  // refine, write] byte counters
+  // refine, write] logical byte counters. Refinement placement is independent of coarse storage.
   int cmod, mem, RB, ir32, cs;                                  // cs >= 0: prompt rows of the chunk at cs
   const uint8_t* cache; const int* page_slot; unsigned long long* pcie;
 };
@@ -787,7 +787,7 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
   __shared__ int tier[CH], sblk[CH], uni;
   __shared__ const uint8_t *pa1[CH], *pa2[CH], *pa3[CH], *pb1[CH], *pb2[CH], *pb3[CH];
   __shared__ const short* pgl[CH];
-  unsigned long long rfb = 0;                           // refinement bytes read from the host (memory mode)
+  unsigned long long rfb = 0;                           // host refinement bytes in either mode
   if (tid < 84) slut[tid] = g_lev[tid];
   // rotated query: registers (TC = 0) or read where used (TC: its A fragments are in registers instead)
   float qv[NE], qk[2], qvr[TC ? 1 : NE], qkr[TC ? 1 : 2];
@@ -879,11 +879,10 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
           a1 = F.cc + row * (AR / 4); b1 = F.rc + row * (ARD / 4);
           gl = F.gc + row * NH;
         }
-        // refinement planes at the token row: VRAM (compute mode) or pinned host, read over PCIe (memory mode, as the
-        // FoveaKV GQA offload reads its residual planes)
+        // Refinement planes are indexed by token even when the coarse data uses page slots.
         const uint8_t *a2 = F.c2 + (size_t)tok * (AR / 4), *a3 = F.c3 + (size_t)tok * (AR / 4);
         const uint8_t *b2 = F.r2 + (size_t)tok * (ARD / 4), *b3 = F.r3 + (size_t)tok * (ARD / 4);
-        if (F.mem && PASS == 2 && tr >= 2) rfb += tr == 2 ? AR / 4 + 16 : 2 * (AR / 4 + 16);
+        if (F.pcie && PASS == 2 && tr >= 2) rfb += tr == 2 ? AR / 4 + 16 : 2 * (AR / 4 + 16);
         pa1[tid] = a1; pa2[tid] = a2; pa3[tid] = a3; pb1[tid] = b1; pb2[tid] = b2; pb3[tid] = b3; pgl[tid] = gl;
         if (tr != 0) sgr[tid] = F.glut64[q_gr];
       }
@@ -1326,7 +1325,9 @@ __global__ void __launch_bounds__(1024) glance_cache_k(const int* __restrict__ p
     const int p = p0 + tid;
     bool mi = false;
     if (p < NP && pused[p] == step) {
-      const int sl = page_slot[p];
+      // With no persistent cache the page table is scratch shared across layers. Every selected page
+      // is fetched anew, so previous slots may never count as hits, even at consecutive decode steps.
+      const int sl = slot_page ? page_slot[p] : -1;
       if (sl >= 0) slot_stamp[sl] = step; else mi = true;
     }
     const unsigned b = __ballot_sync(0xffffffff, mi);
@@ -1344,6 +1345,19 @@ __global__ void __launch_bounds__(1024) glance_cache_k(const int* __restrict__ p
   const int n_miss = nm;
   if (tid == 0) nmiss[0] = n_miss;
   if (n_miss == 0) return;
+  if (!slot_page) {
+    // The compacted union is already ordered. Assign its records directly without running LRU.
+    for (int j = tid; j < n_miss; j += blockDim.x) {
+      const int p = miss[2 * j], slot = j < C ? j : -1;
+      page_slot[p] = slot;
+      miss[2 * j + 1] = slot;
+    }
+    if (tid == 0) {
+      atomicAdd(pcie, (unsigned long long)min(C, n_miss) * RB);
+      if (n_miss > C) atomicAdd(pcie + 3, (unsigned long long)(n_miss - C));
+    }
+    return;
+  }
   for (int i = tid; i < C; i += blockDim.x) { const int st = slot_stamp[i]; key[i] = st == step ? -INFINITY : -(float)st; }
   __syncthreads();
   const float th = block_kth(key, 0, C, min(n_miss, C), hist, sbk);
@@ -1425,10 +1439,13 @@ GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::ve
   F.SS = F.Tmax;                                                       // glance_attn: g[5] (a bound on a row's slots)
   F.sinks = i[0]; F.rule = i[1]; F.NP = i[2]; F.NB = i[3];
   for (int k = 0; k < 3; k++) { F.sk[k] = f[k]; F.sv[k] = f[3 + k]; }
-  // t[24..27] = [cache, page_slot, (unused), pcie] (memory mode; empty = absent), i[4] = cmod, i[5] = mem
+  // t[24..27] = [cache, page_slot, (unused), pcie]. Host refinement alone needs just pcie.
   F.cmod = i.size() > 4 ? (int)i[4] : 0; F.mem = i.size() > 5 ? (int)i[5] : 0; F.cs = i.size() > 6 ? (int)i[6] : -1;
   F.cache = t.size() > 24 && t[24].numel() ? ptr<uint8_t>(t[24]) : nullptr;
   F.page_slot = t.size() > 24 && t[25].numel() ? ptr<int>(t[25]) : nullptr;
+  if (t.size() > 24 && t[27].numel())
+    TORCH_CHECK(t[27].is_cuda() && t[27].is_contiguous() && t[27].scalar_type() == torch::kLong && t[27].numel() >= 4,
+                "glance: invalid transfer counters");
   F.pcie = t.size() > 24 && t[27].numel() ? ptr<unsigned long long>(t[27]) : nullptr;
   F.RB = t.size() > 24 && t[24].numel() ? (int)t[24].size(1) : 0;
   TORCH_CHECK(!F.mem || (F.cache && F.page_slot && F.pcie), "glance: memory mode needs cache / tables / counters");
@@ -1565,8 +1582,11 @@ void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, in
   if (F.mem) {
     TORCH_CHECK(sel.size() == 27, "glance_attn: memory mode cache state");
     const cudaStream_t sm = fork ? g_side : st;
-    const int C = sel[19].size(0);
-    glance_cache_k<<<1, 1024, 0, sm>>>(F.plist, F.npsel, (int)M, F.NP, C, const_cast<int*>(F.page_slot), ptr<int>(sel[19]),
+    const int C = t[24].size(0);
+    const bool stage = sel[19].numel() == 0;
+    TORCH_CHECK(C > 0 && (stage || sel[19].numel() == C), "glance_attn: invalid page storage");
+    glance_cache_k<<<1, 1024, 0, sm>>>(F.plist, F.npsel, (int)M, F.NP, C, const_cast<int*>(F.page_slot),
+        stage ? nullptr : ptr<int>(sel[19]),
         ptr<int>(sel[20]), ptr<int>(sel[21]), ptr<int>(sel[22]), ptr<float>(sel[23]), ptr<int>(sel[24]), ptr<int>(sel[25]),
         F.RB, F.pcie);
     glance_fetch_k<<<64, 256, 0, sm>>>(ptr<uint8_t>(sel[26]), const_cast<uint8_t*>(F.cache), ptr<int>(sel[24]),

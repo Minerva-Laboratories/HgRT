@@ -2389,7 +2389,7 @@ class PackedMercuriusEngine:
     # README, "Glance"). Kept apart from the 0.3.1 read: these methods run only with glance set.
     def _glance_layer(self, d, Tmax):
         """per MLA layer: the page layout map, page summaries (fp32 or 4-bit), page 0 exactly, and the codes: compute
-        mode three 2-bit planes per token in VRAM; memory mode a VRAM fill ring of FILL pages plus pinned host page records
+        mode has resident coarse codes and independently placed refinements. Memory mode uses a VRAM fill ring plus host page records
         and refinement records (the cache slots are allocated in _glance_alloc, once maxM is known)."""
         from . import glance_mla as gm
         g = self.glance
@@ -2417,7 +2417,10 @@ class PackedMercuriusEngine:
             d["f_gc"] = torch.zeros(rows, r // 128, device=DEV, dtype=d["f_gc"].dtype)     # gain codes: the fill ring
             d["f_gr"] = torch.zeros(rows, device=DEV, dtype=d["f_gr"].dtype)
             d["g_hrec"] = pinned_exact(NP, gm.rec_bytes(r), dtype=torch.uint8)   # plane-1 page records
-            d["g_pcie"] = torch.zeros(4, device=DEV, dtype=torch.int64)    # fetch, refine, write bytes
+        # Logical bytes for coarse reads, refinement reads, coarse writes, then an overflow count.
+        # Host refinement is possible in compute mode as well.
+        if not d["g_c2"].is_cuda:
+            d["g_pcie"] = torch.zeros(4, device=DEV, dtype=torch.int64)
         d["g_tmap"] = torch.arange(NP * 128, device=DEV, dtype=torch.int32)
         Da = 64 + r
         if g["summary_bits"] == 32:
@@ -2458,6 +2461,18 @@ class PackedMercuriusEngine:
             if d["kind"] == "mla" and 64 + d["r"] not in self.g_S0:
                 self.g_S0[64 + d["r"]] = gm.summary_start(d["G"], 64 + d["r"], DEV, host=g["s0"] == "host")
         if g["mode"] == "memory":
+            if g["decode_store"] == "stage":
+                self.g_mk, self.g_C, self.g_grp = gm.stage_slots(g["keep"], NP, g["cache_pages"], M)
+                # Layers and row groups execute serially. The side-stream gather joins before the attention read.
+                # Keep transient slot state out of each layer and out of serialised sessions.
+                rb = max(d["g_hrec"].shape[1] for d in self.layers if d["kind"] == "mla")
+                self.g_stage = z(self.g_C * rb, dt=torch.uint8)
+                self.g_stage_slot = z(NP, dt=torch.int32)
+                self.g_stage_used = z(NP, dt=torch.int32)
+                self.g_stage_step = z(1, dt=torch.int32)
+                self.g_stage_miss = z(2 * NP, dt=torch.int32)
+                self.g_stage_nmiss = z(1, dt=torch.int32)
+                return
             # VRAM page cache per layer: the budget (cache_pages / cache), see glance_mla.cache_slots
             mk, C, grp = gm.cache_slots(g["keep"], NP, g["cache"], g["cache_pages"], M)
             self.g_mk, self.g_C, self.g_grp = mk, C, grp
@@ -2501,6 +2516,8 @@ class PackedMercuriusEngine:
         return min(self.Tmax, -(-((mk + 4) * 128 + PF_CHUNK + 256 + self.maxM) // 256) * 256)
 
     def _glance_reset_cache(self, d):
+        if self.glance["decode_store"] == "stage":
+            return  # no persistent slots
         d["g_pslot"].fill_(-1); d["g_spage"].fill_(-1); d["g_sstamp"].fill_(-1); d["g_pused"].fill_(-1)
         d["g_stepc"].zero_()
 
@@ -2623,6 +2640,26 @@ class PackedMercuriusEngine:
                             [d["g_cmod"], M])
         self._glance_read(d, M, a, ql, qlr, olat, [])
 
+    def _glance_storage(self, d, sel, t):
+        """Attach the storage backend to the shared decode and row-prefill argument lists."""
+        if self.glance["mode"] == "compute":
+            if "g_pcie" in d:
+                t.extend((self._E, self._E, self._E, d["g_pcie"]))
+            return
+        if self.glance["decode_store"] == "stage":
+            # A zero-length slot-page table selects fresh staging in glance_cache_k. Only selected pages
+            # have valid slot numbers, written by this call before either pass reads them.
+            empty = self.g_stage_slot[:0]
+            sel.extend((empty, empty, self.g_stage_used, self.g_stage_step, self._E, self.g_stage_miss,
+                        self.g_stage_nmiss, d["g_hrec"]))
+            rb = d["g_hrec"].shape[1]
+            buf = self.g_stage[:self.g_C * rb].view(self.g_C, rb)
+            t.extend((buf, self.g_stage_slot, self._E, d["g_pcie"]))
+        else:
+            sel.extend((d["g_spage"], d["g_sstamp"], d["g_pused"], d["g_stepc"], self.g_key, d["g_miss"],
+                        d["g_nmiss"], d["g_hrec"]))
+            t.extend((d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]))
+
     def _glance_read(self, d, M, a, ql, qlr, olat, extra):
         """glance_attn of decode rows a .. a + M - 1; extra: [cs, 0] (cs = 0: the exact rows below the split)."""
         from . import glance_mla as gm
@@ -2638,10 +2675,7 @@ class PackedMercuriusEngine:
         t = [d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"], d["f_gc"], d["f_gr"], self.g_glut128,
              self.g_glut64, d["f_Mc"], d["f_Mr"], d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"], d["f_ir"],
              d["g_tmap"], self.g_plist, self.g_npsel, self.g_nslot, self.g_qmb, self.f_lp, self.g_thr]
-        if mem:
-            sel += [d["g_spage"], d["g_sstamp"], d["g_pused"], d["g_stepc"], self.g_key, d["g_miss"], d["g_nmiss"],
-                    d["g_hrec"]]
-            t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
+        self._glance_storage(d, sel, t)
         g = self.glance
         gx.glance_attn([self.b_qr[a:a + M], ql, self.b_qrr[a:a + M], qlr], posM, M, self.nsf, sel, t,
                        [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)] + extra, self.g_shr,
@@ -3274,10 +3308,7 @@ class PackedMercuriusEngine:
             t = [d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"], d["f_gc"], d["f_gr"], self.g_glut128,
                  self.g_glut64, d["f_Mc"], d["f_Mr"], d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"],
                  d["f_ir"], d["g_tmap"], S["plist"], S["npsel"], S["nslot"], S["qmb"], S["rank"], S["thr"]]
-            if mem:
-                sel += [d["g_spage"], d["g_sstamp"], d["g_pused"], d["g_stepc"], self.g_key, d["g_miss"], d["g_nmiss"],
-                        d["g_hrec"]]
-                t += [d["g_cache"], d["g_pslot"], self._E, d["g_pcie"]]
+            self._glance_storage(d, sel, t)
             gx.glance_attn([qr[a:b], ql[a:b], qrr[a:b], qlr[a:b]], pos[a:b], b - a, self.nsf, sel, t,
                            [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem), c0, int(lse_all is not None)], self.g_shr,
                            [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]] + ([self.g_SS] if mem else []))

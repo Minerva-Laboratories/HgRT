@@ -58,12 +58,41 @@ def test_placement_option_checks():
     assert gm.glance_config({"summaries": "host", "summary_bits": 4})["summaries"] == "host"
 
 
+def test_resident_and_staging_are_opt_in():
+    base = gm.glance_config()
+    assert base["resident"] is False and base["decode_store"] == "cache"
+    for refine in ("host", "vram"):
+        g = gm.glance_config(dict(resident=True, refine=refine))
+        assert g["summaries"] == g["s0"] == g["qstats"] == "vram"
+        assert g["refine"] == refine and gm.glance_config(g) == g
+    assert gm.glance_config(dict(mode="memory", decode_store="stage"))["decode_store"] == "stage"
+    for bad in (dict(resident="true"), dict(resident=True, mode="memory"), dict(resident=True, s0="host"),
+                dict(resident=True, qstats="host"), dict(resident=True, summaries="host", summary_bits=4),
+                dict(decode_store="other"), dict(decode_store="stage")):
+        with pytest.raises(ValueError):
+            gm.glance_config(bad)
+
+
+@pytest.mark.parametrize("pages", [1, 64, 512, 2048, 8192])
+def test_staging_reserves_tie_space_per_row(pages):
+    for budget in (0, 1, 300, 830, 8192):
+        mk, C, group = gm.stage_slots(0.2, pages, budget, 8)
+        assert C == min(pages, max(budget, mk + 4))
+        assert 1 <= group <= 8
+        assert C == pages or group * (mk + 4) <= C
+    assert gm.stage_slots(0.2, 2048, 0, 8) == (411, 415, 1)
+    assert gm.stage_slots(0.2, 2048, 830, 8) == (411, 830, 2)
+
+
 ARMS = {
     "reference": {"mode": "compute", "qstats": "vram", "s0": "vram", "refine": "vram"},
     "compute_host": {"mode": "compute", "refine": "host", "summaries": "host"},
     "memory_all": {"mode": "memory", "cache": 100, "pf_store": "all"},
     "memory_min": {"mode": "memory", "cache": 1, "summaries": "host"},
     "memory_2x": {"mode": "memory", "cache": 2},
+    "resident_host": {"mode": "compute", "resident": True},
+    "memory_stage": {"mode": "memory", "decode_store": "stage", "pf_store": "union"},
+    "memory_stage_group": {"mode": "memory", "decode_store": "stage", "cache_pages": 36},
 }
 
 
@@ -79,6 +108,13 @@ def test_placement_is_lossless():
         plain, _ = e.generate(prompt, 300, k=0)
         lg = e.logits[0].clone().cpu()
         spec, _ = e.generate(prompt, 300, k=3)
+        mla = [d for d in e.layers if d["kind"] == "mla"]
+        if opts.get("decode_store") == "stage":
+            assert all("g_cache" not in d and "g_spage" not in d for d in mla)
+            assert e.g_stage.numel() == e.g_C * max(d["g_hrec"].shape[1] for d in mla)
+            assert all(int(d["g_pcie"][0]) > 0 for d in mla)
+        if opts.get("resident"):
+            assert all(int(d["g_pcie"][0]) == 0 and int(d["g_pcie"][1]) > 0 for d in mla)
         if opts["mode"] == "memory":
             assert sum(int(d["g_pcie"][3]) for d in e.layers if d["kind"] == "mla") == 0, name
         assert e.g_SS < e.Tmax and e.f_sc.numel() == e.maxM * 16 * e.g_SS, name   # the score scratch is slot-bounded
