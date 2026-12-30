@@ -353,6 +353,19 @@ def load_packed(path):
     return cfg, spec, packed, dense
 
 
+def _mtp_options(glance, over):
+    """Keep the auxiliary draft's code planes under the same placement contract as the main attention layers."""
+    opts = dict(over or {})
+    host = (glance is not None and glance.get("mode") == "memory"
+            and glance.get("decode_store") == "stage" and glance.get("fill") == "host")
+    if host:
+        # The draft uses its own fixed window and no SparsePage selector.
+        if opts.get("coarse", "host") != "host" or opts.get("offload", True) is not True:
+            raise ValueError("host-only SparsePage needs host coarse and fine draft planes")
+        opts["coarse"] = "host"
+    return opts
+
+
 def _mtp_fovea(G, D, Tmax, over):
     """the MTP head's zero-shot FoveaKV cache: third_party/foveakv gpu.FoveaKV (2-bit coarse plane, 2-bit refinement of
     the hot tokens, 128-token block means, exact tail) with the gains on the engine's fixed 10-bit log grid
@@ -364,11 +377,15 @@ def _mtp_fovea(G, D, Tmax, over):
     fg = foveakv_gpu()
     if fg.D != D:
         raise ValueError(f"mtp_kv foveakv: head dim {D} vs the library's {fg.D}")
-    o = dict(k_frac=0.1, offload=True, window=MTP_WINDOW)
+    o = dict(k_frac=0.1, offload=True, window=MTP_WINDOW, coarse="vram")
     unknown = set(over) - set(o)
     if unknown:
         raise ValueError(f"mtp_fovea: unknown keys {sorted(unknown)}")
     o.update(over)
+    if o["coarse"] not in ("host", "vram"):
+        raise ValueError("mtp_fovea coarse must be host or vram")
+    if o["coarse"] == "host" and o["offload"] is not True:
+        raise ValueError("mtp_fovea host coarse requires offload=True")
     _, lo, spn = FIXED_GAIN
     nlev = 1 << FIXED_GAIN[0]
 
@@ -387,8 +404,14 @@ def _mtp_fovea(G, D, Tmax, over):
             # rows were dropped (drafts only: the output stays the verified tokens; acceptance may change)
             self.win, self.off = win, 0
             self.kg8 = self.vg8 = None
-            self.kg16 = torch.zeros(G, self.cap, dtype=torch.float16, device=DEV)
-            self.vg16 = torch.zeros_like(self.kg16)
+            self.coarse = o["coarse"]
+            if self.coarse == "host":
+                # No tokens have been written yet. The kernels accept mapped UVA pointers for every plane.
+                self.khi, self.vhi = (pinned_exact(G, self.cap, D // 4, dtype=torch.uint8) for _ in range(2))
+                self.kg16, self.vg16 = (pinned_exact(G, self.cap, dtype=torch.float16) for _ in range(2))
+            else:
+                self.kg16 = torch.zeros(G, self.cap, dtype=torch.float16, device=DEV)
+                self.vg16 = torch.zeros_like(self.kg16)
             self.name = "FoveaKV (MTP, fixed 10-bit gain)"
             inf = float("inf")
             self.lg_seen = {n: [torch.tensor(inf, device=DEV), torch.tensor(-inf, device=DEV)] for n in ("k", "v")}
@@ -437,7 +460,7 @@ def _mtp_fovea(G, D, Tmax, over):
             if s_ <= B:
                 raise RuntimeError(f"MTP FoveaKV window: no room for {m} rows (n {self.n}, cap {self.cap})")
             d_, n_ = s_ - B, self.n - s_
-            if not self.klo.is_cuda:                     # host planes: kernels queued before may still read them
+            if self.kraw.is_cuda and not self.klo.is_cuda:     # previous kernels may still read host planes
                 torch.cuda.current_stream().synchronize()
             for t in (self.khi, self.vhi, self.klo, self.vlo, self.kg16, self.vg16):
                 t[:, B:B + n_] = t[:, s_:s_ + n_].clone()
@@ -775,7 +798,7 @@ class PackedMercuriusEngine:
                 raise ValueError(f"mtp_kv must be 'bf16' or 'foveakv', got {mtp_kv!r}")
             m["fkv"] = None
             if mtp_kv == "foveakv":
-                m["fkv"] = _mtp_fovea(m["G"], m["D"], self.Tmax, mtp_fovea or {})
+                m["fkv"] = _mtp_fovea(m["G"], m["D"], self.Tmax, _mtp_options(self.glance, mtp_fovea))
             else:
                 m["K"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
                 m["Vc"] = torch.zeros(self.Tmax, m["G"], m["D"], device=DEV, dtype=BF16)
@@ -2429,8 +2452,8 @@ class PackedMercuriusEngine:
     # README, "Glance"). Kept apart from the 0.3.1 read: these methods run only with glance set.
     def _glance_layer(self, d, Tmax):
         """per MLA layer: the page layout map, page summaries (fp32 or 4-bit), page 0 exactly, and the codes: compute
-        mode has resident coarse codes and independently placed refinements. Memory mode uses a VRAM fill ring plus host page records
-        and refinement records (the cache slots are allocated in _glance_alloc, once maxM is known)."""
+        mode has resident coarse codes and independently placed refinements. Memory mode stores the fill ring and retired pages
+        on the host by default. A shared workspace holds only the active group of pages in _glance_alloc."""
         from . import glance_mla as gm
         g = self.glance
         r, G = d["r"], d["G"]

@@ -432,19 +432,18 @@ def main(argv=None):
                     help="FoveaKV code: 2+2 (CB4, the 4-bit code Mercurius-0.5 is trained with) or 2+2+2 "
                          "(CB6, needs --glance); default: the checkpoint's kv_cache (4 bits -> 2+2)")
     ap.add_argument("--glance-mode", choices=["memory", "compute"], default="memory",
-                    help="memory (default): coarse page records and refinement planes in pinned host memory, a VRAM page "
-                         "cache, kept pages fetched in the decode graph; compute: every plane on the GPU. Same numbers in "
-                         "both modes. At Tmax 256K on 6 GB only memory mode with 4-bit summaries fits (2026-12-24: "
-                         "persistent 4.57 GiB vs compute 5.13 GiB s4 (prefill OOM), fp32 summaries OOM in both modes)")
+                    help="memory keeps all code planes in host RAM and stages the current page selection. "
+                         "compute reads resident coarse pages and follows --glance-refine for the fine plane")
+    ap.add_argument("--glance-hybrid", action="store_true",
+                    help="enable the older persistent GPU page cache with --glance-mode memory")
     ap.add_argument("--glance-summary-bits", type=int, choices=[32, 4], default=4,
                     help="page summaries: 4 (default; s4, the design of record's 4-bit summaries, 1/8 of fp32) or 32 "
                          "(fp32, as the training student computes them today)")
     ap.add_argument("--glance-cache", type=float, default=4,
-                    help="memory mode: VRAM page budget per layer as a multiple of the kept set (default 4; 1: the kept "
-                         "set alone, least VRAM; capped at every page)")
+                    help="only with --glance-hybrid, page budget per layer as a multiple of the selected set")
     ap.add_argument("--glance-cache-pages", type=int, default=0,
-                    help="memory mode: VRAM page budget per layer in pages of 128 tokens (0 = use --glance-cache; never "
-                         "below the kept set)")
+                    help="capacity in pages of the shared decode stage or per-layer hybrid cache. Zero selects the "
+                         "automatic capacity for that policy")
     ap.add_argument("--glance-summaries", choices=["vram", "host"], default="vram",
                     help="page summaries on the GPU (default) or in pinned host memory (4-bit summaries only)")
     ap.add_argument("--glance-refine", choices=["vram", "host"], default="host",
@@ -471,6 +470,10 @@ def main(argv=None):
     print(json.dumps({"cuda_sync": cuda_sched.apply()}), flush=True)   # before the first CUDA call
     gopt = {"mode": a.glance_mode, "summary_bits": a.glance_summary_bits, "cache": a.glance_cache,
             "cache_pages": a.glance_cache_pages, "summaries": a.glance_summaries, "refine": a.glance_refine}
+    if a.glance_hybrid:
+        if not a.glance or a.glance_mode != "memory" or a.kv != "foveakv":
+            ap.error("--glance-hybrid requires --glance --glance-mode memory and --kv foveakv")
+        gopt.update(decode_store="cache")
     be = Backend(a.model, a.tmax, a.name, a.slots, a.kv, a.glance, a.mtp, a.log, a.prefill, a.mtp_kv, a.depth, gopt,
                  a.fovea_ir, a.kv_depth, mtp_window=a.mtp_window)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(be))
