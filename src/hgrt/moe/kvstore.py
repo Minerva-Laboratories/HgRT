@@ -300,12 +300,8 @@ def dump(c):
     """the whole cache (every tensor, scalar and container attribute -- e.g. the Glance segments, permutations and held
     tokens) in host memory: restore() makes an equal cache again"""
     if isinstance(c, NativePages):
-        # Keep bf16 payloads and summaries once. The dense and sparse views must remain aliases.
-        if c.host is not None:
-            from .native_host import dump_host
-            payload = dump_host(c)
-        else:
-            payload = dump(c.cache)
+        from .native_host import dump_native
+        payload = dump_native(c)
         return {"native": payload, "state": _pack(c.state()), "segments": list(c.segments),
                 "pinned": c.pinned, "group": c.group}
     out = {}
@@ -326,17 +322,12 @@ def restore(c, d):
     """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold;
     containers rebuilt with their tensors back on their devices)"""
     if isinstance(c, NativePages):
-        if d.get("group") != c.group or ("contract" in d["native"]) != (c.host is not None):
+        from .native_host import restore_native
+        snap = d.get("native")
+        if (d.get("group") != c.group or not isinstance(snap, dict)
+                or ("contract" in snap) != (c.host is not None)):
             raise ValueError("incompatible native SparsePage placement")
-        if c.host is not None:
-            from .native_host import restore_host
-            return restore_host(c, d["native"], _unpack(d["state"]), d["segments"], d["pinned"])
-        if d["native"]["k"].shape != c.k.shape:
-            raise ValueError("incompatible native SparsePage dump")
-        restore(c.cache, d["native"])
-        c.segments, c.pinned = list(d["segments"]), d["pinned"]
-        c.restore(_unpack(d["state"]))
-        return
+        return restore_native(c, snap, _unpack(d.get("state")), d.get("segments"), d.get("pinned"))
     for k, v in d.items():
         if k == "_tier":
             assert getattr(c, "tier", None) is not None, "restore: a dump with a storage tier into a cache without one"
