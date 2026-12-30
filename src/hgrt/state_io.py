@@ -10,7 +10,7 @@ configuration (Tmax may differ if it holds the saved position).
 What is saved: per MLA layer the cache state its read uses (exact cache / exact_offload host cache and ring; FoveaKV
 codes, refinement planes (pinned host when offloaded), gain codes, block means, exact ring, sinks, 1 / rms, the
 codecs' gain ranges; Glance layout map, page summaries, page 0, planes / host page records, page-cache slots and
-counters), per GDN-2 layer the recurrent and conv states, the MTP head's cache, and the engine's position / last
+counters, plus stride-four queries for the clustered layout), per GDN-2 layer the recurrent and conv states, the MTP head's cache, and the engine's position / last
 pick / logits / normed hidden row. Weights are never written. Token- / block- / page-indexed buffers are written only
 up to the position (rounded up to a 128-token block), so the file grows with the conversation, not with Tmax.
 
@@ -116,10 +116,72 @@ def _flags(e):
     f = {k: getattr(e, k) for k in ("fovea_on", "f_enc", "f_pfmode", "Pcap", "x_hidden_used") if hasattr(e, k)}
     f["g_clu"] = {str(i): bool(d["g_clu"]) for i, d in enumerate(e.layers) if "g_clu" in d}
     f["x_read_B"] = getattr(e, "x_read_B", 0)
+    f["g_query_split"] = _query_split(e)
+    if f["g_query_split"] and getattr(e, "g_t1", None) is not None:
+        f["g_t1"] = list(e.g_t1)
     c = e.mtp.get("fkv") if getattr(e, "mtp", None) is not None else None
     if c is not None:
         f["mtp_fkv_n"] = [int(c.n), int(c.n_comp), int(getattr(c, "raw0", c.n_comp)), int(getattr(c, "off", 0))]
     return f
+
+
+def _query_split(e):
+    """Length of the exact prefix whose queries feed the first clustered page map."""
+    if getattr(e, "glance", None) and e.glance.get("pages") == "clustered" and e._g_split():
+        return e.config()["prefill_chunk"]
+    return 0
+
+
+def _query_entries(e, n, split, flags, hdr=None):
+    """Build bounded targets for the stride-four query samples, allocated only at the exact prefix.
+
+    The file contains just the valid prefix of each layer. Loading into a reused engine must
+    discard its old samples, including any layers omitted by a legacy snapshot.
+    """
+    from math import prod
+    items, buffers = [], {}
+    loading = hdr is not None
+    if not split or not n:
+        return items, buffers
+    layers = [(i, d) for i, d in enumerate(e.layers) if d["kind"] == "mla"]
+    layouts = flags.get("g_clu", {})
+    ready = all(layouts.get(str(i), False) for i, _ in layers)
+    names = {f"l{i}.g_qst" for i, _ in layers}
+    sampled = min(n, split)
+    count = (sampled + 3) // 4
+    if loading:
+        found = {k for k in hdr if k.endswith(".g_qst")}
+        if not found and ready and n >= split and not flags.get("g_t1"):
+            # Earlier snapshots made after clustering can resume from their fixed layout.
+            return items, buffers
+        if found != names:
+            raise ValueError("state is missing clustering queries needed to build the page map")
+    else:
+        if ready and n >= split and not flags.get("g_t1") and all("g_qst" not in d for _, d in layers):
+            return items, buffers  # re-saving a settled legacy snapshot
+    head_count, width = e.b_qr.shape[-2:]
+    dtype = torch.promote_types(e.b_qr.dtype, e.b_ql.dtype)
+    for i, d in layers:
+        name = f"l{i}.g_qst"
+        shape = (head_count, (split + 3) // 4, width + d["r"])
+        if loading:
+            h = hdr[name]
+            a, b = h["data_offsets"]
+            expected = (head_count, count, shape[2])
+            if tuple(h["shape"]) != expected or h["dtype"] != DT[dtype] or b - a != prod(expected) * dtype.itemsize:
+                raise ValueError(f"state tensor {name} has incompatible query statistics")
+            host = layouts.get(str(i), False) and e.glance.get("qstats", "host") == "host"
+            device = torch.device("cpu") if host else e.b_qr.device
+            t = d.get("g_qst")
+            if t is None or tuple(t.shape) != shape or t.device != device or t.dtype != dtype:
+                t = torch.zeros(shape, dtype=dtype, device=device)
+            buffers[i] = t
+        else:
+            t = d.get("g_qst")
+            if t is None or tuple(t.shape) != shape or t.dtype != dtype:
+                raise ValueError(f"state tensor {name} is unavailable or incompatible")
+        items.append((name, t[:, :count], None))
+    return items, buffers
 
 
 def _bytes_view(t):
@@ -135,6 +197,9 @@ def save_state(e, path):
     os.makedirs(path, exist_ok=True)
     n = int(e.pos)
     items = [(name, _trimmed(t, trim, n, e.Tmax)) for name, t, trim in _entries(e)]
+    flags = _flags(e)
+    queries, _ = _query_entries(e, n, flags["g_query_split"], flags)
+    items.extend((name, t) for name, t, _ in queries)
     hdr, off = {}, 0
     for name, t in items:
         nb = t.numel() * t.element_size()
@@ -163,7 +228,7 @@ def save_state(e, path):
                 stage[:b - a].copy_(flat[a:b])
                 f.write(memoryview(stage[:b - a].numpy()))
     man = {"format": FORMAT, "version": VERSION, "engine": e.config(), "checkpoint": _ckpt_hash(e.ckpt_path),
-           "pos": n, "flags": _flags(e), "bytes": off + 8 + len(hb)}
+           "pos": n, "flags": flags, "bytes": off + 8 + len(hb)}
     json.dump(man, open(os.path.join(path, "manifest.json.tmp"), "w"), indent=1)
     os.replace(os.path.join(path, "state.safetensors.tmp"), os.path.join(path, "state.safetensors"))
     os.replace(os.path.join(path, "manifest.json.tmp"), os.path.join(path, "manifest.json"))
@@ -197,8 +262,17 @@ def load_state(e, path):
     if not _cmp_config(man["engine"], e.config()):
         raise ValueError(f"state engine options differ: saved {man['engine']} vs this engine {e.config()}")
     n = man["pos"]
-    if n + 1 > e.Tmax:
+    if type(n) is not int or n < 0 or n + 1 > e.Tmax:
         raise ValueError(f"state position {n} does not fit Tmax {e.Tmax}")
+    fl = man["flags"]
+    split = _query_split(e)
+    if fl.get("g_query_split", split) != split:
+        raise ValueError("state has a different exact prefix for clustering")
+    trans = fl.get("g_t1")
+    if trans is not None and (not split or not isinstance(trans, list) or len(trans) != 2
+                              or any(type(x) is not int for x in trans) or trans[0] != split
+                              or not 0 <= trans[1] <= trans[0]):
+        raise ValueError("invalid pending clustering transition")
     ents = {name: (t, trim) for name, t, trim in _entries(e)}
     stage = torch.empty(STAGE, dtype=torch.uint8).pin_memory()
     with open(os.path.join(path, "state.safetensors"), "rb") as f:
@@ -206,20 +280,45 @@ def load_state(e, path):
         hdr = json.loads(f.read(hl))
         base = 8 + hl
         names = [k for k in hdr if k != "__metadata__"]
+        queries, buffers = _query_entries(e, n, split, fl, hdr)
+        ents.update((name, (t, trim)) for name, t, trim in queries)
         if set(names) != set(ents):
             raise ValueError(f"state tensors differ from this engine's: {sorted(set(names) ^ set(ents))[:8]}")
-        for name in sorted(names, key=lambda k: hdr[k]["data_offsets"][0]):
+        order = sorted(names, key=lambda k: hdr[k]["data_offsets"][0])
+        # Verify contiguous byte ranges, including the final one, before touching live buffers.
+        size = os.fstat(f.fileno()).st_size
+        end = 0
+        destinations = {}
+        for name in order:
             h = hdr[name]
+            a, b = h["data_offsets"]
             t, trim = ents[name]
+            count = 1
+            for dim in h["shape"]:
+                if type(dim) is not int or dim < 0:
+                    raise ValueError(f"state tensor {name} has an invalid shape")
+                count *= dim
+            if (type(a) is not int or type(b) is not int or a != end or b - a != count * t.element_size()
+                    or DT[t.dtype] != h["dtype"] or b + base > size):
+                raise ValueError(f"state tensor {name} has an invalid byte range or dtype")
             shape = tuple(h["shape"])
-            dst = t
-            if trim is not None or shape != tuple(t.shape):
-                if trim in ("page1", "tok1", "blk1"):
-                    dst = t[:, :shape[1]]
-                else:
-                    dst = t[:shape[0]]
-            if tuple(dst.shape) != shape or DT[t.dtype] != h["dtype"]:
-                raise ValueError(f"state tensor {name}: saved {h['dtype']} {shape}, engine {DT[t.dtype]} {tuple(dst.shape)}")
+            if len(shape) != t.dim():
+                raise ValueError(f"state tensor {name} has the wrong number of dimensions")
+            if trim in ("page1", "tok1", "blk1"):
+                dst = t[:, :shape[1]]
+            elif trim in ("tok", "blk"):
+                dst = t[:shape[0]]
+            else:
+                dst = t
+            if tuple(dst.shape) != shape:
+                raise ValueError(f"state tensor {name} has shape {shape}, expected {tuple(dst.shape)}")
+            destinations[name] = dst
+            end = b
+        if end + base != size:
+            raise ValueError("state has trailing data")
+        for name in order:
+            h = hdr[name]
+            dst = destinations[name]
             a0, a1 = h["data_offsets"]
             f.seek(base + a0)
             nb = a1 - a0
@@ -245,7 +344,13 @@ def load_state(e, path):
                 f.readinto(memoryview(stage[:b - a].numpy()))
                 flat[a:b].copy_(stage[:b - a])
                 torch.cuda.current_stream().synchronize()   # the stage is reused by the next read
-    fl = man["flags"]
+    if hasattr(e, "g_t1") or split:
+        e.g_t1 = tuple(trans) if trans is not None else None
+    for i, d in enumerate(e.layers):
+        if i in buffers:
+            d["g_qst"] = buffers[i]
+        else:
+            d.pop("g_qst", None)
     for k in ("fovea_on", "f_enc", "f_pfmode", "Pcap", "x_hidden_used", "x_read_B"):
         if k in fl:
             setattr(e, k, fl[k])
