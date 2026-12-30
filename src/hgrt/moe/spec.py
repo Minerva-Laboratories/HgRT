@@ -10,7 +10,8 @@ rounding, checked teacher-forced by the gate).
 
 With ordered=True, a layer still reads each missing expert once across the batch. It uses the ordinary decode
 operations for each row, including the router and the expert sum, and keeps expert placement fixed during capture.
-This costs more kernel launches. Preserve the same placement when comparing logits.
+Each row's graph is reused across verification lengths. This costs more kernel launches. Preserve the same
+placement when comparing logits.
 
     S = Speculator(runner, mtp_head, k=2, ordered=True)  # opt in to one-token arithmetic
     out = S.generate(snap, 128)          # snap from runner.prefill(ids, keep_last=W) (hidden of the last W positions)
@@ -253,10 +254,14 @@ class Verifier:
                 R.tiers.set_vram(R.counts, n)
 
     def _capture(self, ga):
+        if self.ordered:
+            return self._exact.capture(self, ga)
+        return self._capture_segments(self._segments(ga), save_live=True)
+
+    def _capture_segments(self, segs, *, save_live):
         from .. import cuda_sched
-        segs = self._segments(ga)
-        R = self.R
-        saved = [t.clone() for t in self._live()]
+        live = self._live() if save_live else ()
+        saved = [t.clone() for t in live]
         graphs = []
         try:
             st = torch.cuda.Stream()
@@ -276,7 +281,7 @@ class Verifier:
                         fn()
                     graphs.append((g.replay, att, moe))
         finally:
-            for t, s in zip(self._live(), saved):
+            for t, s in zip(live, saved):
                 t.copy_(s)
         return graphs
 

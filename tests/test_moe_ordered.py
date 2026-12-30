@@ -140,3 +140,34 @@ def test_one_row_logits_are_owned():
     got = OrderedRows.logits(SimpleNamespace(lm=LM()), hidden)
     assert np.array_equal(got, hidden[:, :2])
     assert not np.shares_memory(got, hidden)
+
+
+def test_ordered_graph_count_grows_only_with_the_longest_prefix(monkeypatch):
+    monkeypatch.setattr(spec, "DEV", "cpu")
+    zeros = torch.zeros
+    monkeypatch.setattr(spec.torch, "zeros", lambda *s, pin_memory=False, **kw: zeros(*s, **kw))
+    runner = _Runner()
+    v = spec.Verifier(runner, 4, ordered=True)
+    v.full["pos"].copy_(torch.tensor([2, 3, 4, 5]))
+    v.full["emb"].fill_(0.5)
+    recorded = []
+
+    def capture(segments, *, save_live):
+        assert not save_live
+        recorded.append(segments)
+        return segments
+
+    monkeypatch.setattr(v, "_capture_segments", capture)
+    plans = {}
+    for ga, n, total in [(True, 3, 3), (True, 2, 3), (True, 4, 4), (False, 2, 6),
+                         (True, 1, 6), (True, 3, 6), (False, 4, 8)]:
+        v.rows(n)
+        plans.setdefault((ga, n), v._capture(ga))
+        assert len(recorded) == total
+        v.full["hraw"].fill_(-1)
+        for fn, _, _ in plans[ga, n]:
+            fn()
+        assert v.full["hraw"][:min(n, 3), 0].tolist() == [8.5, 14.5, 24.5][:n]
+        assert (v.full["hraw"][n:] == -1).all()
+        assert runner.lin.layers[0].conv_states[0].item() == 1
+        assert runner.lin.layers[0].recurrent_states[0].item() == 5

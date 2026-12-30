@@ -7,7 +7,7 @@ import torch
 
 
 class OrderedRows:
-    """Run one graph per layer over B rows, with one host expert handoff.
+    """Capture each row once per attention path and hand all rows to the experts together.
 
     A row uses the runner's ordinary segments, including its actual recurrent
     module. The segments refer to that row's own fixed buffers. Only KV writes
@@ -18,6 +18,7 @@ class OrderedRows:
     def __init__(self, verifier):
         v = verifier
         R = v.R
+        self.captured = {}
         self.rows = []
         for j in range(v.Bmax):
             row = copy(R)
@@ -43,26 +44,49 @@ class OrderedRows:
                     b[name] = v.full[name].narrow(dim, j, 1).view_as(template)
         return b
 
-    def segments(self, v, ga):
-        runners = self.rows[:v.B]
-        plans = [r._segments(ga) for r in runners]
+    def _row(self, v, ga, j):
+        # All addresses are tied to row j in the maximum-size allocation.
+        # The count of rows in a verification call never changes them.
+        runner = self.rows[j]
+        previous = self.rows[j - 1].lin if j else v.R.lin
+        result = []
+        for fn, att, moe in runner._segments(ga):
+            def run(fn=fn, moe=moe, att=att):
+                if moe in previous.layers:
+                    dst, src = runner.lin.layers[moe], previous.layers[moe]
+                    dst.conv_states[0].copy_(src.conv_states[0])
+                    dst.recurrent_states[0].copy_(src.recurrent_states[0])
+                fn()
+                if att is None and moe is None:
+                    v.full["hraw"][j].copy_(runner.b["h"][0, 0].float(), non_blocking=True)
+            result.append((run, att, moe))
+        return result
+
+    @staticmethod
+    def _together(plans):
         result = []
         for group in zip(*plans, strict=True):
             _, att, moe = group[0]
+            assert all((a, m) == (att, moe) for _, a, m in group)
 
-            def run(group=group, moe=moe, att=att):
-                previous = v.R.lin
-                for j, ((fn, _, _), r) in enumerate(zip(group, runners, strict=True)):
-                    if moe in previous.layers:
-                        dst, src = r.lin.layers[moe], previous.layers[moe]
-                        dst.conv_states[0].copy_(src.conv_states[0])
-                        dst.recurrent_states[0].copy_(src.recurrent_states[0])
+            def run(group=group):
+                for fn, _, _ in group:
                     fn()
-                    if att is None and moe is None:
-                        v.full["hraw"][j].copy_(r.b["h"][0, 0].float(), non_blocking=True)
-                    previous = r.lin
             result.append((run, att, moe))
         return result
+
+    def segments(self, v, ga):
+        return self._together([self._row(v, ga, j) for j in range(v.B)])
+
+    def capture(self, v, ga):
+        # Avoid retaining 1+2+...+B copies of every captured segment. One
+        # ordered segment touches only its private linear buffers. Warm-up
+        # can therefore read the previous row without saving the live state.
+        plans = self.captured.setdefault(ga, [])
+        while len(plans) < v.B:
+            row = self._row(v, ga, len(plans))
+            plans.append(v._capture_segments(row, save_live=False))
+        return self._together(plans[:v.B])
 
     def prefetch(self, B, i):
         r = self.rows[0]
