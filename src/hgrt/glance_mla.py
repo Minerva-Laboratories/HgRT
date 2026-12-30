@@ -288,9 +288,17 @@ def shrinkage(shrink=True, code="cb6"):
     return ([(1 - d) ** -0.5 if shrink else 1.0 for d in D], [1.0 / (1 - d) if shrink else 1.0 for d in D])
 
 
-def set_luts(dev="cuda", code="cb6"):
+def device_luts(dev="cuda", code="cb6"):
+    """Graph-stable thresholds and levels owned by the engine, one copy across its layers."""
+    if code not in ("cb4", "cb6"):
+        raise ValueError("SparsePage codec must be cb4 or cb6")
     bnd, l2, l4, l6, _ = codebook(code)
-    gext().glance_set_luts(bnd.float().to(dev).contiguous(), torch.cat([l2, l4, l6]).float().to(dev).contiguous())
+    return bnd.float().to(dev).contiguous(), torch.cat([l2, l4, l6]).float().to(dev).contiguous()
+
+
+def set_luts(dev="cuda", code="cb6"):
+    """Legacy extension callers without explicit codebooks use these default tables."""
+    gext().glance_set_luts(*device_luts(dev, code))
 
 
 def qsym(x, b):

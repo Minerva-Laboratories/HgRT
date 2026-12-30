@@ -2456,7 +2456,10 @@ class PackedMercuriusEngine:
         self.g_plist, self.g_npsel = z(M * NP, dt=torch.int32), z(M, dt=torch.int32)
         self.g_nslot, self.g_cnt = z(M, dt=torch.int32), z(M + 1, dt=torch.int32)   # + the slot-bound overflow counter
         self.g_qmb, self.g_thr = z(M * 16 * NP), z(M * 4)    # thresholds + tie slots (4 per row)
-        gm.set_luts(DEV, self.fovea["code"])
+        # Captured graphs retain the pointers. Another engine may use a different codec on the same GPU.
+        self.g_bnd, self.g_lev = gm.device_luts(DEV, self.fovea["code"])
+        if "HGRT_GLANCE_KTH_AGG" in os.environ:
+            gm.gext().glance_set_kth_agg(int(not os.environ["HGRT_GLANCE_KTH_AGG"].startswith("0")))
         self.g_glut128, self.g_glut64 = gm.gain_table(128, dev=DEV), gm.gain_table(64, dev=DEV)
         sk, sv = gm.shrinkage(k["shrink"], self.fovea["code"])
         self.g_shr = list(sk) + list(sv)
@@ -2558,8 +2561,8 @@ class PackedMercuriusEngine:
     def _glance_enc_args(self, d, rows_c, rows_r, planes=None):
         cc, c2, c3, rc, r2, r3, gc, gr = planes or (d["g_cc"], d["g_c2"], d["g_c3"], d["g_rc"], d["g_r2"], d["g_r3"],
                                                     d["f_gc"], d["f_gr"])
-        return ([rows_c, self.f_R, d["cod_c"].lo, d["cod_c"].span, cc, c2, c3, gc, d["f_Mc"]],
-                [rows_r, self.f_R64, d["cod_r"].lo, d["cod_r"].span, rc, r2, r3, gr, d["f_Mr"]])
+        return ([rows_c, self.f_R, d["cod_c"].lo, d["cod_c"].span, cc, c2, c3, gc, d["f_Mc"], self.g_bnd],
+                [rows_r, self.f_R64, d["cod_r"].lo, d["cod_r"].span, rc, r2, r3, gr, d["f_Mr"], self.g_bnd])
 
     def _glance_sum_args(self, d, rows_c, rows_r):
         return [rows_c, rows_r, d["f_ir"], d["g_tmap"], self.g_S0[64 + d["r"]], d["g_mu"], d["g_U"], d["g_lr"],
@@ -2683,7 +2686,7 @@ class PackedMercuriusEngine:
              d["g_tmap"], self.g_plist, self.g_npsel, self.g_nslot, self.g_qmb, self.f_lp, self.g_thr]
         self._glance_storage(d, sel, t)
         g = self.glance
-        gx.glance_attn([self.b_qr[a:a + M], ql, self.b_qrr[a:a + M], qlr], posM, M, self.nsf, sel, t,
+        gx.glance_attn([self.b_qr[a:a + M], ql, self.b_qrr[a:a + M], qlr, self.g_lev], posM, M, self.nsf, sel, t,
                        [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem)] + extra, self.g_shr,
                        [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1], self.g_SS])
 
@@ -3321,7 +3324,7 @@ class PackedMercuriusEngine:
                  self.g_glut64, d["f_Mc"], d["f_Mr"], d["f_sink_c"], d["f_sink_r"], d["f_ring_c"], d["f_ring_r"],
                  d["f_ir"], d["g_tmap"], S["plist"], S["npsel"], S["nslot"], S["qmb"], S["rank"], S["thr"]]
             self._glance_storage(d, sel, t)
-            gx.glance_attn([qr[a:b], ql[a:b], qrr[a:b], qlr[a:b]], pos[a:b], b - a, self.nsf, sel, t,
+            gx.glance_attn([qr[a:b], ql[a:b], qrr[a:b], qlr[a:b], self.g_lev], pos[a:b], b - a, self.nsf, sel, t,
                            [self.f_sinks, self.f_rule, self.g_NP, self.g_NP, d["g_cmod"], int(mem), c0, int(lse_all is not None)], self.g_shr,
                            [d["D"] ** -0.5, g["summary_sigma"], g["keep"], self.g_f[0], self.g_f[1]] + ([self.g_SS] if mem else []))
 

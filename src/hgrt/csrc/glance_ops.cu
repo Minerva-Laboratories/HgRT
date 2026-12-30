@@ -139,6 +139,7 @@ __device__ float block_kth(const float* v, int lo, int hi, long kk, unsigned* hi
 // key as one chunk) the fp16 block mean, y = (x - M) @ R^T, g = |y|, i6 = #(bnd64 < y / g sqrt(w)), the three planes,
 // gain code clamp(floor((log g - lo) / span 2^bits)). Arithmetic as HgRT's fovea_encode (FoveaCodec.encode_codes).
 struct GlEnc {
+  const float* boundaries;
   const __nv_bfloat16* rows; int RW, C, hd; const float* R; const float* lo; const float* span;
   uint8_t* pc; uint8_t* p2; uint8_t* p3; short* gains; int gstride; half* means;
   int cmod;     // coarse plane / gain rows: s % cmod (0: s); refinement planes p2, p3: row s (memory mode: pinned host)
@@ -173,7 +174,7 @@ __global__ void __launch_bounds__(128) glance_encode_k(GlEnc E0, GlEnc E1, int n
     const float z = __fmul_rn(__fdiv_rn(yv, gc), __fsqrt_rn((float)hd));
     int idx = 0;
 #pragma unroll
-    for (int b = 0; b < 63; b++) idx += g_bnd64[b] < z;
+    for (int b = 0; b < 63; b++) idx += (E.boundaries ? E.boundaries[b] : g_bnd64[b]) < z;
     sidx[j] = idx;
   }
   __syncthreads();
@@ -722,6 +723,7 @@ __global__ void __launch_bounds__(256) glance_qmb_k(const float* __restrict__ qr
 
 // ------------------------------------------------------------------------------------------------ the read
 struct GlRead {
+  const float* levels;
   const uint8_t* cc; const uint8_t* c2; const uint8_t* c3;       // latent planes (Tmax, r / 4)
   const uint8_t* rc; const uint8_t* r2; const uint8_t* r3;       // RoPE planes (Tmax, 16)
   const short* gc; const short* gr;                              // gain codes (Tmax, r / 128), (Tmax)
@@ -788,7 +790,7 @@ __global__ void __launch_bounds__(16 * 32) glance_read_k(const float* __restrict
   __shared__ const uint8_t *pa1[CH], *pa2[CH], *pa3[CH], *pb1[CH], *pb2[CH], *pb3[CH];
   __shared__ const short* pgl[CH];
   unsigned long long rfb = 0;                           // host refinement bytes in either mode
-  if (tid < 84) slut[tid] = g_lev[tid];
+  if (tid < 84) slut[tid] = F.levels ? F.levels[tid] : g_lev[tid];
   // rotated query: registers (TC = 0) or read where used (TC: its A fragments are in registers instead)
   float qv[NE], qk[2], qvr[TC ? 1 : NE], qkr[TC ? 1 : 2];
   const float* qlrh = qlr + ((size_t)m * AH + h) * AR;
@@ -1427,6 +1429,7 @@ GlRead make_read(std::vector<torch::Tensor>& t, std::vector<int64_t>& i, std::ve
   //     nslot, qmb, rank, thr]; i: [sinks, rule, NP, NB]; f: [sk2, sk4, sk6, sv2, sv4, sv6]
   TORCH_CHECK((t.size() == 24 || t.size() == 28) && i.size() >= 4 && i.size() <= 8 && f.size() == 6, "glance: argument lists");
   GlRead F;
+  F.levels = nullptr;
   F.cc = ptr<uint8_t>(t[0]); F.c2 = ptr<uint8_t>(t[1]); F.c3 = ptr<uint8_t>(t[2]);
   F.rc = ptr<uint8_t>(t[3]); F.r2 = ptr<uint8_t>(t[4]); F.r3 = ptr<uint8_t>(t[5]);
   F.gc = ptr<short>(t[6]); F.gr = ptr<short>(t[7]); F.glut128 = ptr<float>(t[8]); F.glut64 = ptr<float>(t[9]);
@@ -1467,11 +1470,21 @@ void glance_set_luts(torch::Tensor bnd64, torch::Tensor lev84) {
   glance_set_kth_agg(v && v[0] == '0' ? 0 : 1);
 }
 
-// latent / k_rope encoders: [rows, R, lo, span, pc, p2, p3, gains, means] each; i = [window, gain_bits]
+// Engine-owned fp32 tables outlive all graph replays. Older callers may omit them.
+const float* codec_table(const torch::Tensor& data, const torch::Tensor& table, int length) {
+  TORCH_CHECK(table.is_cuda() && table.device() == data.device() && table.is_contiguous() &&
+              table.scalar_type() == torch::kFloat && table.dim() == 1 && table.numel() == length,
+              "glance: expected a contiguous fp32 codec table of length ", length, " on the input device");
+  return table.data_ptr<float>();
+}
+
+// latent / k_rope encoders: [rows, R, lo, span, pc, p2, p3, gains, means, optional boundaries] each
 void glance_encode(std::vector<torch::Tensor> a, std::vector<torch::Tensor> b, torch::Tensor pos, int64_t M, std::vector<int64_t> i,
                    int64_t RW, int64_t cmod) {
   auto mk = [RW, cmod](std::vector<torch::Tensor>& v) {
+    TORCH_CHECK(v.size() == 9 || v.size() == 10, "glance_encode: invalid encoder argument count");
     GlEnc E;
+    E.boundaries = v.size() == 10 ? codec_table(v[0], v[9], 63) : nullptr;
     E.rows = ptr<__nv_bfloat16>(v[0]); E.RW = (int)RW; E.C = v[0].size(1);
     E.hd = v[1].size(0); E.R = ptr<float>(v[1]); E.lo = ptr<float>(v[2]); E.span = ptr<float>(v[3]);
     E.pc = ptr<uint8_t>(v[4]); E.p2 = ptr<uint8_t>(v[5]); E.p3 = ptr<uint8_t>(v[6]);
@@ -1479,6 +1492,7 @@ void glance_encode(std::vector<torch::Tensor> a, std::vector<torch::Tensor> b, t
     TORCH_CHECK(E.hd <= 128 && E.C % E.hd == 0 && v[7].scalar_type() == torch::kShort, "glance_encode: head size / gains");
     return E;
   };
+  TORCH_CHECK(a.size() == b.size(), "glance_encode: thresholds must be supplied for both encoders");
   GlEnc E0 = mk(a), E1 = mk(b);
   if (M == 0) return;
   dim3 grid(M, E0.C / E0.hd + E1.C / E1.hd);
@@ -1543,11 +1557,13 @@ static void join_side(cudaStream_t st) {
 }
 
 // the whole decode read of one layer for M rows.
-// q: [qr, ql, qrr, qlr] fp32; sel: [smu, sU, slr, est, blse, psc, p0c, p0r, cnt, lse, sc, pm, pl, pax, par, R, out]
+// q: [qr, ql, qrr, qlr, optional levels] fp32; sel: [smu, sU, slr, est, blse, psc, p0c, p0r, cnt, lse, sc, pm, pl, pax, par, R, out]
 // t, i, f: make_read; g: [scale, sigma, keep, f4, f6]
 void glance_attn(std::vector<torch::Tensor> q, torch::Tensor npos, int64_t M, int64_t ns, std::vector<torch::Tensor> sel,
                  std::vector<torch::Tensor> t, std::vector<int64_t> i, std::vector<double> f, std::vector<double> g) {
   GlRead F = make_read(t, i, f);
+  TORCH_CHECK(q.size() == 4 || q.size() == 5, "glance_attn: invalid query argument count");
+  if (q.size() == 5) F.levels = codec_table(q[0], q[4], 84);
   const int r = q[1].size(-1);
   const float scale = g[0], sigma = g[1], keep = g[2];
   auto st = c10::cuda::getCurrentCUDAStream();
