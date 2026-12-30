@@ -95,7 +95,7 @@ class MoeConfig:
     native_policy: str = "legacy"    # native bf16 only. shared_v1 uses shared seeds, stable ties and decimal budgets
     cluster_win: int = 16384         # glance: tokens per clustering window (0: contiguous pages)
     summary_bits: int = 32           # glance: page summaries fp32 (GLANCE default) or 4 ("s4", 8x smaller)
-    kv_mem: bool = False             # glance memory mode: code planes in pinned host memory, LRU page cache in VRAM
+    kv_mem: bool = False             # retired native pages or FoveaKV code planes in pinned memory
     mem_cache: float = 1.5           # memory mode: cache slots per KV head = mem_cache x the kept pages
     kv_offload: bool = False         # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
     kv_tier: str = ""                # memory mode storage tier: "" off | "nvme" = code planes as page records in a file,
@@ -121,6 +121,8 @@ class MoeConfig:
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
 
+    native_stage_pages: int = 0      # per KV head, shared across native layers. 0 uses SparsePage sizing
+
     def validate_read(self):
         if self.page_read not in ("glance", "stack"):
             raise ValueError("page_read must be glance or stack")
@@ -135,13 +137,17 @@ class MoeConfig:
             raise ValueError("cluster_win must be zero or a positive multiple of 128")
         if self.exact_read < 0 or min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
             raise ValueError("exact_read must be nonnegative and prefill work sizes positive")
+        if type(self.native_stage_pages) is not int or self.native_stage_pages < 0:
+            raise ValueError("native_stage_pages must be a nonnegative integer")
+        if self.native_stage_pages and not (self.kv_mem and self.sparsepage and not self.foveakv):
+            raise ValueError("native_stage_pages requires native memory mode")
         if self.sparsepage and not self.foveakv:
-            if self.kv_mem or self.kv_offload or self.kv_tier:
-                raise ValueError("native SparsePage stores bf16 pages on the device")
+            if self.kv_offload or self.kv_tier:
+                raise ValueError("native SparsePage has no residual code planes or file tier")
             if self.pf_read != "dense":
                 raise ValueError("native SparsePage requires exact dense prefill")
         if self.kv_mem and (not self.sparsepage or self.page_read != "glance"):
-            raise ValueError("kv_mem requires the final SparsePage and FoveaKV reader")
+            raise ValueError("kv_mem requires the final SparsePage reader")
         if self.kv_tier and (not self.kv_mem or self.kv_offload):
             raise ValueError("NVMe pages require kv_mem and no residual offload")
 
@@ -155,8 +161,16 @@ class MoeConfig:
                     (f"-{self.kv_tier}{self.tier_host:g}" if self.kv_tier else "")
             return f"stack{rho}" + ("-off" if self.kv_offload else "")
         if self.sparsepage:
-            return f"sparsepage{rho}" + ("-final" if self.page_read == "glance" else "")
+            return f"sparsepage{rho}" + ("-final" if self.page_read == "glance" else "") + ("-mem" if self.kv_mem else "")
         return "dyn5" if self.foveakv else "bf16"
+
+
+def _prefill_groups(layers, attn_ids, staged):
+    """Layer intervals. Each passes its residual stream to the next interval."""
+    if not staged:
+        return [(0, layers)]
+    cuts = [0] + [i + 1 for i in sorted(attn_ids)[:-1]] + [layers]
+    return list(zip(cuts, cuts[1:]))
 
 
 class Embedding:
@@ -319,10 +333,29 @@ class MoeRunner(Runner):
         self._kv_pcie = self._kv_host = None
         if name != "bf16" and cap > self.mc.exact_read:
             if name.startswith("sparsepage"):
-                # One native bf16 store per layer supports dense prefill and sparse decode.
-                self.comp = {i: kvstore.NativePages(self.Hkv, cap, self.hd, self.G, self.mc, DEV)
-                             for i in self.attn_ids}
-                self.stores = self.comp
+                stage, caches = None, {}
+                if self.mc.native_stage_pages:
+                    from ..deps import sparsepage_path
+                    sparsepage_path()
+                    import sparsepage
+                    if not hasattr(sparsepage, "PageStage"):
+                        raise ValueError("native memory mode needs SparsePage host-page support")
+                    # Check the largest selected set before allocating the cache or admitting a write.
+                    import math
+                    from fractions import Fraction
+                    keep = Fraction(str(self.mc.keep)) if self.mc.native_policy == "shared_v1" else self.mc.keep
+                    pages = max(0, (cap - 128) // 128)
+                    selected = math.ceil(keep * pages)
+                    need = min(selected, sparsepage.tokens_per_block(selected * 128, self.Hkv) // 128)
+                    if self.mc.native_stage_pages < need:
+                        raise ValueError(f"native stage needs at least {need} pages for a complete read block")
+                    stage = sparsepage.PageStage(self.Hkv, self.hd, self.mc.native_stage_pages, DEV)
+                for i in self.attn_ids:
+                    c = kvstore.NativePages(self.Hkv, cap, self.hd, self.G, self.mc, DEV, stage=stage)
+                    caches[i] = c
+                    if c.host is not None:
+                        stage = c.host.stage             # one workspace for layers on this stream
+                self.comp = self.stores = caches
                 return
             if name.startswith("glance"):
                 from .glance_stack import GlanceStack
@@ -400,7 +433,7 @@ class MoeRunner(Runner):
             raise ValueError(f"pf_read: dense | glance, got {self.mc.pf_read!r}")
         return kvstore.attend_chunk(c, q, k, v)
 
-    def _attn_chunk(self, a, x, cos, sin, i, c0):
+    def _attn_chunk(self, a, x, cos, sin, i, c0, work=None, p0=0):
         """gated attention of the chunk x (1, T, H) at positions c0 ...; its K/V are stored."""
         T, hd, st = x.shape[1], self.hd, self.stores[i]
         q, gate = torch.chunk(a.q_proj(x).view(1, T, -1, 2 * hd), 2, dim=-1)
@@ -417,8 +450,16 @@ class MoeRunner(Runner):
                 self.comp[i].observe_q(q[0], c0)             # glance: the clustering metric's prefill queries
         if isinstance(st, kvstore.NativePages):
             with off():
+                if st.host is not None:
+                    if work is None:
+                        raise ValueError("host-backed native prefill needs its dense layer workspace")
+                    if c0 == p0:
+                        st.start_prefill(work)
+                    if work.n != st.n or c0 != st.n:
+                        raise ValueError("native prefix length differs from the prefill position")
+                    work.put(k, v)
                 st.put(k, v)
-            o = self._prefill_attn(q, st, T, None)[0]
+            o = self._prefill_attn(q, work if st.host is not None else st, T, None)[0]
         elif self.comp is None or c0 + T <= self.mc.exact_read:
             st.put(k, v)
             o = self._prefill_attn(q, st, T, None)[0]
@@ -497,14 +538,25 @@ class MoeRunner(Runner):
             cur.append((a, e))
             ntok += e - a
         spans.append(cur)
-        for span in spans:
+        # A memory-mode layer sees every span while its prefix is still in the dense workspace.
+        # This keeps prefix transfers linear, even with one chunk per expert pass. A single host
+        # array holds the residual stream between groups, with one attention layer per group.
+        host_pages = any(isinstance(st, kvstore.NativePages) and st.host is not None for st in self.stores.values())
+        work = Store(self.Hkv, self.hd, -(-T // 128) * 128) if host_pages else None
+        groups = _prefill_groups(len(mm.layers), self.attn_ids, host_pages and len(spans) > 1)
+        carry = (torch.empty(len(ids), self.H, dtype=self.stream_dtype, device="cpu", pin_memory=DEV == "cuda")
+                 if len(groups) > 1 else None)
+        schedule = ((lo, hi, chunk_span) for lo, hi in groups for chunk_span in spans)
+        for begin, end, span in schedule:
             hs, rope = [], []
             for a, e in span:
-                hs.append(self._embed(ids[a:e])[None])
+                h = self._embed(ids[a:e]) if begin == 0 else carry[a:e].to(DEV, non_blocking=True)
+                hs.append(h[None])
                 pos = torch.arange(p0 + a, p0 + e, device=DEV)[None]
                 with torch.autocast(DEV, dtype=torch.bfloat16):
                     rope.append(mm.rotary_emb(hs[-1], pos[None].expand(3, *pos.shape)))
-            for i, layer in enumerate(mm.layers):
+            for i in range(begin, end):
+                layer = mm.layers[i]
                 t0 = time.perf_counter()
                 xs, eis, ps, shs = [], [], [], []
                 if trace:
@@ -517,7 +569,7 @@ class MoeRunner(Runner):
                     with torch.autocast(DEV, dtype=torch.bfloat16):
                         y = layer.input_layernorm(hs[j])
                         if i in self.stores:
-                            y = self._attn_chunk(layer.self_attn, y, *rope[j], i, p0 + a)
+                            y = self._attn_chunk(layer.self_attn, y, *rope[j], i, p0 + a, work, p0)
                         else:
                             y = layer.linear_attn(y, cache_params=lin)
                     hs[j] = hs[j] + y.to(self.stream_dtype)
@@ -539,11 +591,16 @@ class MoeRunner(Runner):
                 t2 = time.perf_counter()
                 tm["gpu_s"] += t1 - t0
                 tm["expert_s"] += t2 - t1
+            if end != len(mm.layers):
+                for h, (a, e) in zip(hs, span):
+                    carry[a:e].copy_(h[0], non_blocking=True)
+                continue
             for h in hs:
                 hid.append(h[0] if collect or keep_last else h[0, -1:])
                 if keep_last and not collect:            # only the last keep_last rows are kept
                     tail = torch.cat(hid)[-keep_last:]
                     hid = [tail]
+        del work, carry
         for c in (self.comp or {}).values():
             if hasattr(c, "end_prefill"):
                 c.end_prefill()                          # glance: cluster the retired remainder of this prompt
@@ -761,7 +818,8 @@ class MoeRunner(Runner):
             self._alloc()
             self.segs = self._segments()
         self.lin.load_(snap["lin"])
-        self.kv = {i: Dense16(st, min(snap["T"], st.k.shape[1]), self.G) for i, st in self.stores.items()}
+        self.kv = {i: Dense16(st.exact_store() if isinstance(st, kvstore.NativePages) else st,
+                              min(snap["T"], st.k.shape[1]), self.G) for i, st in self.stores.items()}
         if snap.get("kv"):
             for i, c in self.comp.items():
                 kvstore.load(c, snap["kv"][i])

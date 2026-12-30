@@ -18,6 +18,14 @@ is retrained. Outputs differ from a reference only by kernel rounding.
 - **Prefill.** Routed experts are streamed to VRAM and run batched in groups (`prefill_experts="gpu"`, `gpu_group`). Each chunk of `prefill_chunk` tokens is one pass over the experts it routes to.
 - **KV of the 10 attention layers.** By default these use SparsePage page selection plus FoveaKV 2+2 codes (`keep`, `page_read`, `summary_bits`). Memory mode (`kv_mem`) moves the code planes to pinned host memory. The KV storage tier (`kv_tier="nvme"`, `docs/KV_TIER.md`) moves them to a file. Both are options.
 
+## Native SparsePage placement
+
+With `--no-foveakv` the attention layers can use the model's native bf16 keys and values and still select pages. The installed SparsePage library must support the model's query group size. The legacy four-head interface only supports a group of four. The general reader accepts the actual group size separately from the query tile selected for the GPU.
+
+In compute mode the selected pages are read directly from device memory. With `--no-foveakv --kv-mem`, the native reader archives retired pages in pinned host memory. It keeps page summaries, the first page and the exact recent rows on the device. The selected pages pass through a shared buffer in the same order as the resident read. Set `--native-stage-pages` to reserve a fixed number of pages per KV head or leave it at zero for automatic sizing. The buffer has to fit at least one complete attention reduction block. This mode requires the final page selector and a SparsePage checkout with host-page support. The residual-plane and file-tier options belong to FoveaKV.
+
+Exact causal prefill uses a temporary device workspace for the KV of one attention layer. With multiple spans, each group of layers processes the spans in order before handing the residual stream to the next group through pinned host memory. Each group contains at most one full attention layer. This loads the previous turn's prompt KV once per layer. Decode reuses the stage across layers. Native memory snapshots contain live rows and summaries while the stage remains scratch space.
+
 ## Host pool: fixed or adaptive
 
 - **Fixed:** `host_slots` experts per layer.
@@ -57,7 +65,8 @@ The aim is about 6 GB of host memory in all, so other programs keep their share.
 | `--cpu-kernel`, `--cpu-threads` | `ggml`, 4 | CPU experts: ggml's kernels or the VNNI kernel (falls back to ggml on CPUs without AVX-512 VNNI or for other quant types) |
 | `--keep`, `--exact-read` | 0.2, 1024 | fraction of KV pages read per step; exact attention up to this context |
 | `--page-read`, `--summary-bits` | `glance`, 32 | page selection (`stack` = the earlier read); summaries fp32 or 4-bit |
-| `--kv-mem`, `--mem-cache` | off, 1.5 | KV code planes in pinned host memory, VRAM page cache size |
+| `--kv-mem`, `--mem-cache` | off, 1.5 | Retired KV in host memory. The cache multiplier applies to the FoveaKV page cache. |
+| `--no-foveakv`, `--native-stage-pages` | off, 0 | Use native bf16 KV and size the optional shared staging buffer |
 | `--kv-tier`, `--tier-dir`, `--tier-host`, `--tier-margin` | off, -, 6.0, 0.5 | KV storage tier under memory mode |
 | `--prefill-chunk` | 512 | tokens per expert pass in the prefill |
 | `--mtp DIR`, `--mtp-k` | off, `auto` | drafted decoding with the MTP head |

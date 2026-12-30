@@ -1,9 +1,13 @@
-"""Resident bf16 SparsePage for the MoE engine.
+"""Resident or host-backed bf16 SparsePage for the MoE engine.
 
-One store backs the exact causal prefill, short exact decode and page-selected decode.
+A resident cache shares its store with dense prefill and exact short decode.
+In memory mode the retired pages live on the host. The dense prefill uses
+temporary space for one layer and short decode reads the device tail.
 Only retired pages can be clustered. Layout changes occur at prefill boundaries and
 never during speculative verification. A cut through reordered data requires re-prefill.
 """
+from types import SimpleNamespace
+
 import torch
 
 from ..caches import make_native_pages
@@ -12,13 +16,16 @@ PAGE = 128
 
 
 class NativePages:
-    def __init__(self, Hkv, capacity, head_dim, group_size, config, device="cuda"):
+    def __init__(self, Hkv, capacity, head_dim, group_size, config, device="cuda", *, stage=None):
         self.cluster_win = config.cluster_win if config.page_read == "glance" else 0
         self.group = group_size
+        self.memory = config.kv_mem
         self.cache = make_native_pages(
             Hkv, capacity, device, head_dim, group_size, config.keep,
             final=config.page_read == "glance", heads=config.glance_heads, summary_bits=config.summary_bits,
-            cluster_win=self.cluster_win, exact_read=config.exact_read, policy=config.native_policy)
+            cluster_win=self.cluster_win, exact_read=config.exact_read, policy=config.native_policy,
+            memory=self.memory, stage=stage)
+        self.host = self.cache._host if self.memory else None
         self.k, self.v = self.cache.k, self.cache.v
         self.reset()
 
@@ -30,10 +37,47 @@ class NativePages:
         c = self.cache
         c.n = c.npg = c.cl_end = 0
         c.qm = None
+        if self.host is not None:
+            self.host.start = 0
         self.cl_start = PAGE
         self.segments = []
         self.pinned = 0
         self.qq, self.nq, self._host_qq = None, 0, None
+
+    def exact_store(self):
+        """The first exact_read rows remain in the tail throughout short decode."""
+        if self.host is None:
+            return self
+        return SimpleNamespace(k=self.host.tail_k, v=self.host.tail_v)
+
+    def start_prefill(self, work):
+        """Restore this layer's past once, then reuse the device workspace across prompt chunks."""
+        if self.host is None:
+            raise ValueError("dense scratch is only used in native memory mode")
+        h = self.host
+        work.n = self.n
+        for dst, archive, tail in ((work.k, self.k, h.tail_k), (work.v, self.v, h.tail_v)):
+            if h.start:
+                # The pinned archive may still have a same-stream write pending.
+                for i in range(dst.shape[0]):
+                    dst[i, :h.start].copy_(archive[i, :h.start], non_blocking=h.pin)
+            dst[:, h.start:self.n].copy_(tail[:, :self.n - h.start])
+
+    def _restore_tail(self, n, npg):
+        """When a speculative append retired a page, re-open its exact rows on rollback."""
+        h = self.host
+        dst = 0 if n <= h.limit else npg * PAGE
+        if dst == h.start:
+            return
+        if dst > h.start or n > self.n or not 0 <= n - dst <= h.tail_k.shape[1]:
+            raise ValueError("invalid native memory rollback")
+        for tail, archive in ((h.tail_k, self.k), (h.tail_v, self.v)):
+            if n > h.start:
+                tail[:, h.start - dst:n - dst].copy_(tail[:, :n - h.start].clone())
+            stop = min(h.start, n)
+            for i in range(tail.shape[0]):
+                tail[i, :stop - dst].copy_(archive[i, dst:stop], non_blocking=h.pin)
+        h.start = dst
 
     def observe_q(self, q, c0):
         if not self.cluster_win:
@@ -95,9 +139,11 @@ class NativePages:
 
     def restore(self, state):
         n, _, npg, start, qq, nq = state
+        if self.host is not None:
+            self._restore_tail(n, npg)
         self.cache.n, self.cache.npg = n, npg
         self.segments = [(a, b) for a, b in self.segments if b <= npg * PAGE]
         self.cl_start = start
         self.pin_contiguous(self.pinned if self.pinned <= n else 0)
-        self.qq = None if qq is None else qq.to(self.k.device)
+        self.qq = None if qq is None else qq.to(self.cache.lamres.device)
         self.nq, self._host_qq = nq, qq

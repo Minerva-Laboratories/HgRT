@@ -88,7 +88,7 @@ def test_native_cluster_freezes_and_rejects_unsafe_rollback(monkeypatch):
 def test_no_progress_and_invalid_modes():
     with pytest.raises(RuntimeError, match="cannot advance"):
         kvstore.append_rows(SimpleNamespace(n=256, raw0=0), torch.empty(1, 1, 1), torch.empty(1, 1, 1))
-    for kw in (dict(kv_mem=True), dict(kv_offload=True), dict(pf_read="glance"), dict(cluster_win=255),
+    for kw in (dict(kv_mem=True, kv_offload=True), dict(kv_offload=True), dict(pf_read="glance"), dict(cluster_win=255),
                dict(keep=0), dict(keep=float("nan")), dict(keep=1.03), dict(prefill_chunk=0)):
         with pytest.raises(ValueError):
             moe.MoeConfig(foveakv=False, sparsepage=True, **kw).validate_read()

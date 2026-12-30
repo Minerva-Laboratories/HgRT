@@ -217,8 +217,9 @@ python -m hgrt.serve.moe --model DIR --chat                      # terminal chat
 | `--exact-read` | 1024 | attention is exact up to this context length |
 | `--page-read` | `glance` | `glance` or `stack` (the earlier read) |
 | `--summary-bits` | 32 | page summaries in fp32 or 4-bit |
-| `--kv-mem`, `--mem-cache` | off, 1.5 | KV code planes in pinned host memory with a VRAM page cache |
-| `--no-sparsepage`, `--no-foveakv` | off | read every page / 16-bit K/V (GQA group 8 needs both together) |
+| `--kv-mem`, `--mem-cache` | off, 1.5 | Keep retired KV in pinned host memory. The cache multiplier controls FoveaKV reuse. |
+| `--no-sparsepage`, `--no-foveakv` | off | Read every page or use native 16-bit KV. These choices are independent with a compatible SparsePage reader. |
+| `--native-stage-pages` | 0 | Shared stage capacity per KV head in [native memory mode](docs/MOE_ENGINE.md#native-sparsepage-placement), with automatic sizing at zero |
 | `--prefill-chunk` | 512 | tokens per expert pass in the prefill |
 | `--mtp DIR`, `--mtp-k` | off, `auto` | speculative decoding with the MTP head (`scripts/mtp_convert.py` prepares it) |
 | `--yarn` | 0 | static YaRN factor for contexts past 262,144 |

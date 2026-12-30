@@ -301,7 +301,12 @@ def dump(c):
     tokens) in host memory: restore() makes an equal cache again"""
     if isinstance(c, NativePages):
         # Keep bf16 payloads and summaries once. The dense and sparse views must remain aliases.
-        return {"native": dump(c.cache), "state": _pack(c.state()), "segments": list(c.segments),
+        if c.host is not None:
+            from .native_host import dump_host
+            payload = dump_host(c)
+        else:
+            payload = dump(c.cache)
+        return {"native": payload, "state": _pack(c.state()), "segments": list(c.segments),
                 "pinned": c.pinned, "group": c.group}
     out = {}
     for k, v in vars(c).items():
@@ -321,7 +326,12 @@ def restore(c, d):
     """dump() of a cache made with the same name and capacity -> c (tensors copied in place: graph addresses hold;
     containers rebuilt with their tensors back on their devices)"""
     if isinstance(c, NativePages):
-        if d.get("group") != c.group or d["native"]["k"].shape != c.k.shape:
+        if d.get("group") != c.group or ("contract" in d["native"]) != (c.host is not None):
+            raise ValueError("incompatible native SparsePage placement")
+        if c.host is not None:
+            from .native_host import restore_host
+            return restore_host(c, d["native"], _unpack(d["state"]), d["segments"], d["pinned"])
+        if d["native"]["k"].shape != c.k.shape:
             raise ValueError("incompatible native SparsePage dump")
         restore(c.cache, d["native"])
         c.segments, c.pinned = list(d["segments"]), d["pinned"]
