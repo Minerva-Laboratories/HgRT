@@ -1,5 +1,5 @@
 """[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/pages_block.py
-at perf/glance-kernels 9102971, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
+at fix/isolated-glance-tiles 53d90e2, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
 Never fork kernel changes here.]
 
 Block page kernels of the Glance + FoveaKV MLA read (kernels.PG_IMPL = "block"; shared pages only).
@@ -457,14 +457,14 @@ def segments(bi, mode):
     return order
 
 
-_FIT = {}                      # (kernel, DL, tile, warps) -> the largest token tile that fits the shared memory
+_FIT = {}                      # launch configuration -> the largest token tile that fits shared memory
 
 
 def _launch(kern, grid_of, bn, w, args, kw):
     """Launch with token tile bn, halved (down to 16) while the compiled kernel needs more shared memory than the GPU
-    has (rank 640 needs smaller tiles than 384 / 512). The tile changes the schedule only, not the values."""
+    has (rank 640 needs smaller tiles than 384 / 512). The tile can change the fp32 reduction order."""
     from triton.runtime.errors import OutOfResources
-    key = (kern.__name__, kw["DL"], bn, w, kw.get("MODE"), kw.get("RB"))
+    key = (kern.__name__, bn, w, K._resource_key(args[0], kw))
     bn = _FIT.get(key, bn)
     while True:
         try:

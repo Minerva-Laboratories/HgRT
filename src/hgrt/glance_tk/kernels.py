@@ -1,5 +1,5 @@
 """[HgRT vendored copy of Mercurius-Pipeline src/mercurius/quant/glance/kernels.py
-at perf/glance-kernels 9102971, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
+at fix/isolated-glance-tiles 53d90e2, unchanged; the codec import is HgRT's shim (glance_tk/codec.py).
 Never fork kernel changes here.]
 
 Glance + FoveaKV nested-code training read for Mercurius MLA attention (CB4 2+2, the default, or CB6 2+2+2):
@@ -1598,6 +1598,18 @@ def _identity_map(P, dev):
     return _TMAP[key]
 
 
+def _resource_key(query, kw):
+    """Identify a compiled launch without retaining tensors or reading device scalars.
+
+    A two-stage kernel can need a smaller token tile than a one-stage kernel.
+    Reusing that fallback in a different launch changes the order of fp32 sums.
+    Launch flags and tile sizes are Python bools, integers or strings. Tensor
+    pointers and runtime scale values must never prolong an operand's lifetime.
+    """
+    settings = tuple((k, v) for k, v in kw.items() if type(v) in (bool, int, str))
+    return query.device, query.dtype, settings
+
+
 def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, rows=None, **ptrs):
     a = _named(ql.device, **ptrs)
     if P == 0:
@@ -1621,7 +1633,8 @@ def _pg(mode, ql, qr_, kv, ir, idx, n, P, MAXS, scale, cfg, kw, rows=None, **ptr
     # x3 holds the queries' lo parts too: the token tile is halved while the kernel does not fit the shared memory
     # (per shape and mode; a token tile splits the tokens only, not a logit's reduction over the latent, so the
     # histogram and the lists see the same values with other tiles, as pages_block._launch)
-    fk = (kv.DL, kv.DR, cfg["HS"], br, kw["num_warps"], mode) if x3 else None
+    fk = (_resource_key(ql, kw), mode, br, cfg["HS"], cfg["RS"], cfg["AGG"], tuple(cfg["lv"]),
+          PG_SPLIT, ATOM_SEM, a["EXCL"]) if x3 else None
     bn0 = kw["BN"]
     if fk is not None and fk in _X3_BN:
         bn_, br = _X3_BN[fk]
@@ -1679,7 +1692,12 @@ def _bd(mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, rows=None, **
     # x3 holds the lo parts too: the token tile is halved while the kernel does not fit the shared memory (per shape
     # and mode; a token tile splits the exact tokens only, not a logit's reduction over the latent: mode 0's fp32 sums
     # change their order only)
-    fk = (kv.DL, kv.DR, cfg["BRb"], kw.get("num_warps"), mode) if x3 else None
+    if mode <= 3 and BAND_STAGES != kw.get("num_stages", 1):
+        kw = dict(kw, num_stages=BAND_STAGES)
+    fk = (_resource_key(ql, kw), mode, cfg["BRb"], cfg["RS"], cfg["AGG"], tuple(cfg["lv"]),
+          a["EXCL"], rsel is not None, ex["sinks"], _tail(ex, qpos0), BAND_SKIPC,
+          _band_split(mode, ex, qpos0), getattr(kv, "sd", None) is not None,
+          getattr(kv, "cix", None) is not None) if x3 else None
     if fk in _X3_BD:
         kw = dict(kw, BN=_X3_BD[fk])
     while True:
@@ -1695,12 +1713,10 @@ def _bd(mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, rows=None, **
             kw = dict(kw, BN=kw["BN"] // 2)
 
 
-_X3_BD = {}                                # band_k x3: (DL, DR, BR, warps, mode) -> token tile that fits
+_X3_BD = {}                                # band_k x3: launch configuration -> token tile that fits
 
 
 def _bd_launch(nb, mode, ql, qr_, kv, ex, ir, n, qpos0, MAXS, scale, cfg, kw, a, x3, qlo, qrlo, lo):
-    if mode <= 3 and BAND_STAGES != kw.get("num_stages", 1):
-        kw = dict(kw, num_stages=BAND_STAGES)
     band_k[(nb,)](ql, qr_, a["do"], *kv.args_c(), ex["xs_l"], ex["xx_l"], ex["xs_r"], ex["xx_r"], ir, a["lse"],
                   a["dd"], a["pm"], a["pl"], a["hist"], a["bnd"], a["lptr"], a["lfill"], a["ltok"], a["llev"],
                   a["cptr"], a["cfill"], a["ctok"], a["cval"], a["cpos"], a["out"], a["out2"], a["xm"], a["lu"], n,
@@ -1874,7 +1890,7 @@ def mla_fwd(ql, qr_, kv, ex, ir, psel, qpos0, scale, budgets, levels, refsel, tm
 
 
 from triton.runtime.errors import OutOfResources as _OOR  # noqa: E402
-_X3_BN = {}                                # pg_k x3: (DL, DR, HS, BR, warps, mode) -> (token tile, BR) that fit
+_X3_BN = {}                                # pg_k x3: launch configuration -> (token tile, BR) that fit
 
 
 def _sel_done(cfg):
@@ -2254,7 +2270,7 @@ def _hold_launch(kern, grid, args, kw):
     """Launch a key-major dc kernel holding the decoded tile across row blocks (HOLD, faster) when that fits the
     shared memory of the GPU, else re-decoding it per row block (same arithmetic, same results)."""
     from triton.runtime.errors import OutOfResources
-    key = (kern.__name__, kw["DL"], kw["BN"], kw["BR"], kw.get("HS"), kw["num_warps"])
+    key = (kern.__name__, _resource_key(args[0], kw))
     hold = _HOLD.get(key, True)
     try:
         kern[grid](*args, HOLD=hold, **kw)
