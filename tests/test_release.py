@@ -65,3 +65,7 @@ def test_linear_cache_history_contract():
     for layer in (None, 2, 5):
         assert not cache.is_recording_past(layer)
         assert cache.get_recurrent_states_to_keep(layer) == 0
+    for layer in (2, 5):
+        cache.increase_count(layer, 0)
+        assert cache.get_conv_state(layer) is None
+        assert cache.get_recurrent_state(layer) is None

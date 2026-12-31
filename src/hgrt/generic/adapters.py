@@ -61,6 +61,14 @@ class LinCache:
     def is_recording_past(self, layer_idx=None):
         return False
 
+    def increase_count(self, layer_idx, state_idx=0):
+        """The runner supplies positions directly, including on CUDA graph replay.
+
+        Transformers calls this hook after an in-place convolution update.
+        No separate per-layer sequence counter is consumed by these layers.
+        """
+        return None
+
     def get_recurrent_states_to_keep(self, layer_idx=None):
         """This cache retains the final recurrent state and no intermediate history."""
         return 0
