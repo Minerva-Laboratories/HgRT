@@ -20,8 +20,14 @@ def test_configure(tmp_path, monkeypatch):
     monkeypatch.setenv("FOVEAKV_GQA_GROUP", "4")
     configure(_cfg(tmp_path, head_dim=128, num_attention_heads=16, num_key_value_heads=4, hidden_size=512))
     assert os.environ["FOVEAKV_HEAD_DIM"] == "128" and os.environ["FOVEAKV_GQA_GROUP"] == "4"
-    with pytest.raises(AssertionError):                       # Gemma-3-4B: group 2
-        configure(_cfg(tmp_path, head_dim=256, num_attention_heads=8, num_key_value_heads=4, hidden_size=2560))
+    for group in range(1, 9):
+        configure(_cfg(tmp_path, head_dim=256, num_attention_heads=4*group, num_key_value_heads=4))
+        assert os.environ["FOVEAKV_GQA_GROUP"] == str(group)
+    configure(_cfg(tmp_path, head_dim=128, num_attention_heads=12))
+    assert os.environ["FOVEAKV_GQA_GROUP"] == "1"
+    for q, kv in [(8, 0), (7, 2), (36, 4)]:
+        with pytest.raises(ValueError):
+            configure(_cfg(tmp_path, head_dim=128, num_attention_heads=q, num_key_value_heads=kv))
 
 
 def test_w8_format():

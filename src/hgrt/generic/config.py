@@ -13,12 +13,23 @@ def text_config(d):
     return c.get("text_config", c), c
 
 
-def configure(d=None):
+def configure(d=None, *, require_codec=True):
     """Set FOVEAKV_HEAD_DIM from the model config (must run before gpu.foveakv_gpu is imported)."""
     tc, _ = text_config(d or model_dir())
-    hd = tc.get("head_dim") or tc["hidden_size"] // tc["num_attention_heads"]
-    G = tc["num_attention_heads"] // tc["num_key_value_heads"]
-    assert 4 <= G <= 8 and hd in (128, 256), f"kernels need GQA group 4..8 and head_dim 128/256 (got G={G}, hd={hd})"
+    heads = tc["num_attention_heads"]
+    kv = tc.get("num_key_value_heads", heads)
+    if type(heads) is not int or type(kv) is not int or kv <= 0 or heads <= 0 or heads % kv:
+        raise ValueError(f"query heads ({heads}) must split evenly across KV heads ({kv})")
+    hd = tc.get("head_dim")
+    if hd is None:
+        hd, remainder = divmod(tc["hidden_size"], heads)
+        if remainder:
+            raise ValueError("cannot infer a whole head width from hidden_size")
+    if type(hd) is not int or hd <= 0:
+        raise ValueError("head_dim must be a positive integer")
+    G = heads // kv
+    if require_codec and (not 1 <= G <= 8 or hd not in (128, 256)):
+        raise ValueError(f"codec v2 kernels support groups 1..8 and width 128/256 (got G={G}, hd={hd})")
     os.environ["FOVEAKV_HEAD_DIM"] = str(hd)
     os.environ["FOVEAKV_GQA_GROUP"] = str(G)
     return tc

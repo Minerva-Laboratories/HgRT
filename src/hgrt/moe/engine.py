@@ -89,7 +89,7 @@ class MoeConfig:
     sparsepage: bool = True          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
     foveakv: bool = True             # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
     keep: float = 0.2
-    page_read: str = "glance"        # page selection: "glance" = the final read (moe.glance_stack: rank 8, sigma 1,
+    page_read: str = "glance"        # page selection: "glance" = the final read (glance_stack: rank 8, sigma 1,
                                      # 'sum' rule, clustered pages); "stack" = the older public SparsePage read (A/B)
     glance_heads: str = "sum"        # glance: GQA group rule, "sum" of normalised masses (GLANCE) or "max"
     native_policy: str = "legacy"    # native bf16 only. shared_v1 uses shared seeds, stable ties and decimal budgets
@@ -125,6 +125,9 @@ class MoeConfig:
 
     native_reuse_pages: int = 0      # optional replicas per KV head in each native layer
 
+    summary_seed: str = "legacy"     # shared_v1 for a basis independent of prefill chunking
+    legacy_scores: bool = True       # reproduce existing full-capacity score reductions when resuming
+
     def validate_read(self):
         if self.page_read not in ("glance", "stack"):
             raise ValueError("page_read must be glance or stack")
@@ -133,6 +136,8 @@ class MoeConfig:
             raise ValueError("shared_v1 requires the native final SparsePage reader")
         if self.sparsepage and (type(self.keep) not in (int, float) or not 0 < self.keep <= 1):
             raise ValueError("SparsePage keep must be in (0, 1]")
+        if self.summary_seed not in ("legacy", "shared_v1"):
+            raise ValueError("summary_seed must be legacy or shared_v1")
         if self.glance_heads not in ("sum", "max") or self.summary_bits not in (4, 32):
             raise ValueError("SparsePage needs heads sum or max and 4- or 32-bit summaries")
         if type(self.cluster_win) is not int or self.cluster_win < 0 or self.cluster_win % 128:
@@ -253,7 +258,7 @@ class MoeRunner(Runner):
         self.mc = mc or MoeConfig()
         self.mc.validate_read()
         self.dir = d
-        configure(d)
+        configure(d, require_codec=self.mc.foveakv)
         path, = glob.glob(os.path.join(d, "*.gguf"))
         self.g = GGUF(path)
         cfg = AutoConfig.from_pretrained(d).text_config
@@ -271,7 +276,8 @@ class MoeRunner(Runner):
         self.attn_ids = [i for i, t in enumerate(self.types) if t == "full_attention"]
         self.lin_ids = [i for i, t in enumerate(self.types) if t != "full_attention"]
         self.hd, self.H = cfg.head_dim, cfg.hidden_size
-        self.Hkv, self.G = cfg.num_key_value_heads, cfg.num_attention_heads // cfg.num_key_value_heads
+        self.Hkv = getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
+        self.G = cfg.num_attention_heads // self.Hkv
         self.topk = cfg.num_experts_per_tok
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_rotary_pos_emb
         self.rope, self.mrope, self.l4 = apply_rotary_pos_emb, True, None
@@ -366,15 +372,18 @@ class MoeRunner(Runner):
                 self.comp = self.stores = caches
                 return
             if name.startswith("glance"):
-                from .glance_stack import GlanceStack
-                mk = lambda: GlanceStack(self.Hkv, cap, rho=self.mc.keep, heads=self.mc.glance_heads,
-                                         cluster_win=self.mc.cluster_win, offload=self.mc.kv_offload,
-                                         sbits=self.mc.summary_bits, mem=self.mc.kv_mem,
-                                         mem_cache=self.mc.mem_cache, tier=self.mc.kv_tier,
-                                         tier_dir=self.mc.tier_dir or None, tier_host=self.mc.tier_host,
-                                         tier_margin=self.mc.tier_margin, tier_threads=self.mc.tier_threads)
+                from ..glance_stack import make_paged_attention
+                mk = lambda: make_paged_attention(
+                    self.Hkv, cap, head_dim=self.hd, group_size=self.G, incremental=True,
+                    legacy_scores=self.mc.legacy_scores, seed_policy=self.mc.summary_seed,
+                    rho=self.mc.keep, heads=self.mc.glance_heads,
+                    cluster_win=self.mc.cluster_win, offload=self.mc.kv_offload,
+                    sbits=self.mc.summary_bits, mem=self.mc.kv_mem,
+                    mem_cache=self.mc.mem_cache, tier=self.mc.kv_tier,
+                    tier_dir=self.mc.tier_dir or None, tier_host=self.mc.tier_host,
+                    tier_margin=self.mc.tier_margin, tier_threads=self.mc.tier_threads)
             else:
-                mk = lambda: make_cache(name, self.Hkv, cap)
+                mk = lambda: make_cache(name, self.Hkv, cap, head_dim=self.hd, group_size=self.G)
             self.comp = {i: mk() for i in self.attn_ids}
             if self.mc.kv_mem:
                 self._kv_pcie = torch.zeros(len(self.comp), 4, device=DEV, dtype=torch.int64)

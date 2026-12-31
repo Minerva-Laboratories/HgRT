@@ -54,7 +54,7 @@ def make_native_pages(Hkv, Tmax, device, head_dim, group_size, keep, *, final=Tr
 def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None):
     if name.startswith("glance"):
         from .glance_stack import make_glance
-        return make_glance(name, Hkv, Tmax, device)
+        return make_glance(name, Hkv, Tmax, device, head_dim=head_dim, group_size=group_size)
     if name.startswith(("stack", "sparsepage")):
         sparsepage_path()
     if name.startswith("stack"):

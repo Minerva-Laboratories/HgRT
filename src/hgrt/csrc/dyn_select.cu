@@ -9,7 +9,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 
-// v2 (select_topk2): GQA group G in 4..8 (template), scores of the tokens [t0, t0 + n) (hot = absolute token index) and
+// v2 (select_topk2): GQA group G in 1..8 (template), scores of the tokens [t0, t0 + n) (hot = absolute token index) and
 // k = min(ceil(k_frac * (pos + 1)), n) in double precision (= Python's math.ceil(k_frac * n), FoveaKV v2 attend).
 // select_topk (v1) is G = 4, t0 = 0, k in float, as before.
 constexpr int NB1 = 4096, NB2 = 4096, NB3 = 256, TPB = 256;
@@ -163,17 +163,20 @@ void select_topk(torch::Tensor logits, torch::Tensor lse, int64_t b, torch::Tens
   select_impl<4, false>(logits, lse, b, 0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot);
 }
 
-// v2: G in 4..8, tokens [t0, t0 + n), k in double
+// v2: G in 1..8, tokens [t0, t0 + n), k in double
 void select_topk2(torch::Tensor logits, torch::Tensor lse, int64_t b, int64_t t0, torch::Tensor n_dev, torch::Tensor pos,
                   double k_frac, torch::Tensor sel, torch::Tensor h1, torch::Tensor h2, torch::Tensor h3,
                   torch::Tensor state, torch::Tensor hot) {
   switch (logits.size(1)) {
+    case 1: select_impl<1, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
+    case 2: select_impl<2, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
+    case 3: select_impl<3, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
     case 4: select_impl<4, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
     case 5: select_impl<5, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
     case 6: select_impl<6, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
     case 7: select_impl<7, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
     case 8: select_impl<8, true>(logits, lse, b, t0, n_dev, pos, k_frac, sel, h1, h2, h3, state, hot); break;
-    default: TORCH_CHECK(false, "select_topk2: GQA group 4..8");
+    default: TORCH_CHECK(false, "select_topk2: GQA group 1..8");
   }
 }
 

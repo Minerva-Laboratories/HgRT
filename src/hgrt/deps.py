@@ -3,7 +3,7 @@ FoveaKV's GPU caches are a module of its repository, put on sys.path here.
 
 FoveaKV codec (one per process; both define the module `gpu.foveakv_gpu`):
   HGRT_FOVEAKV_CODEC=v2 (default): third_party/foveakv_v2, a pinned copy (see its PIN.md):
-      GQA group 4..8, fixed 10-bit log gain grid, exact first 128 + last 128 tokens, reference read (no subtract-and-add).
+      GQA group 1..8, fixed 10-bit log gain grid, exact first 128 + last 128 tokens, reference read (no subtract-and-add).
   HGRT_FOVEAKV_CODEC=v1: third_party/foveakv (submodule, cb9521d): GQA group 4, 8-bit prefill-range gain, block-retired
       exact tail, coarse pass + delta.
 HGRT_FOVEAKV=<checkout> overrides the directory; the codec is then read from the module itself (fg.CODEC)."""

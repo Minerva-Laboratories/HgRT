@@ -1,6 +1,6 @@
 // DynReq CUDA decode-attention kernels (batch 1, GQA group G=FKV_G (default 4), head_dim D=FKV_D in {128, 256}, default 256).
 // Split-K flash-decoding: one warp per token, each lane owns LD = D/32 consecutive dims; the G query heads of a KV group
-// (G in 4..8, padded to GP = 4 or 8 virtual heads in float4 lanes) are processed together so every compressed code is read once per KV head.
+// (G in 1..8, padded to GP = 4 or 8 virtual heads in float4 lanes) are processed together so every compressed code is read once per KV head.
 //
 // Formats (all per KV head h, token t; Tcap = allocated capacity):
 //   BF16 : k,v (Hkv, Tcap, D) bf16                                     [dense baseline, recent window, Quest pages]
@@ -27,8 +27,8 @@ static_assert(D == 128 || D == 256, "head_dim must be 128 or 256");
 #define FKV_G 4
 #endif
 constexpr int G = FKV_G;          // GQA group (query heads per KV head), compiled per model
-static_assert(G >= 4 && G <= 8, "GQA group must be 4..8 (query group packed into NV float4 lanes, padded to GP)");
-// The pass kernel packs a KV group's query heads into NV float4 lanes ("virtual heads" GP = 4 * NV). For 4 < G < 8 the
+static_assert(G >= 1 && G <= 8, "GQA group must be 1..8 (query group packed into NV float4 lanes, padded to GP)");
+// The pass kernel packs a KV group's query heads into NV float4 lanes ("virtual heads" GP = 4 * NV). For G not divisible by four the
 // heads G..GP-1 are zero queries: their logits / probabilities / accumulators are never stored (logits, partials and
 // everything the Python side sees keep the real G), so they cannot affect any group-shared selection. G = 4 is NV = 1.
 constexpr int NV = (G + 3) / 4;

@@ -269,7 +269,7 @@ class Engine:
         pq = self.fused and self.weights == "w4"
         x = self._rms(self.h, d["ln1"], quant=True)
         y = d["qkv"](x, prequant=pq)
-        if self.fused:
+        if self.fused and self.hd == 256:  # fused projection has a 256-thread RMS reduction
             ops().attn_pre(y, d["qn"], d["kn"], self.pos, self.inv_freq, self.qbuf, self.kbuf[0], self.vbuf[0], self.gbuf,
                            self.Hq, self.Hkv, self.rot, self.eps)
             return

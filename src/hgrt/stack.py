@@ -14,7 +14,7 @@ Codec v2 (HGRT_FOVEAKV_CODEC=v2): codes, gain grid (fixed 10-bit) and pass kerne
 exact first block (page 0, never a candidate page) and the raw tail [raw0, n) with raw0 = 128 * floor((n - W) / 128)
 (block-retired, 128..255 tokens: pages are whole 128-token blocks, so the tail stays block-aligned as in v1; v2's own
 dyn read keeps exactly W). Candidate pages: 1 .. raw0/128 - 1; m = max(1, ceil(rho * raw0/128)) as in v1 (page 0
-counted, read exactly). G = 4 only (SparsePage's kernels)."""
+counted, read exactly). The max scorer uses four-lane tiles and repeats the last head for partial tiles."""
 import math
 import os
 
@@ -45,7 +45,6 @@ class StackCache(fg.GainShape):
         # offload: the residual (lo) planes in pinned host memory, read by the pass kernel over PCIe (FoveaKV's own
         # offload: about half the code bytes leave the GPU; the coarse planes, gains, means and summaries stay)
         super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True, offload=offload)
-        assert G in (4, 8), "stack: GQA group 4 or 8 (SparsePage scores 4 query heads per call)"
         self.rho, self.cov, self.bound, self.sig = rho, cov, bound, sig
         npg = self.cap // BLK
         f16 = lambda *s: torch.zeros(*s, dtype=torch.float16, device=device)
@@ -123,10 +122,17 @@ class StackCache(fg.GainShape):
         two halves and combined by max, which is the score's definition over the group. npg_dev: the live page count
         on the GPU (graph mode; npg is then the capacity)."""
         def one(a, out):
-            re.score(qr[:, a:a + 4].contiguous(), qs[:, a:a + 4].contiguous(), self.kmu, self.U, self.lamres, self.kmx,
+            # This older scorer reduces by max. Duplicate the last real head to
+            # fill four lanes, so a padded zero cannot beat a negative score.
+            def tile(x):
+                t = x[:, a:a + 4]
+                if t.shape[1] < 4:
+                    t = torch.cat([t, t[:, -1:].expand(-1, 4 - t.shape[1], -1)], dim=1)
+                return t.contiguous()
+            re.score(tile(qr), tile(qs), self.kmu, self.U, self.lamres, self.kmx,
                      self.kmn, npg, int(self.cov), int(self.bound), self.sig, out, npg_dev)
         one(0, self._scores)
-        if G == 8:
+        if G > 4:
             if not hasattr(self, "_scores2"):
                 self._scores2 = torch.empty_like(self._scores)
             one(4, self._scores2)

@@ -192,7 +192,7 @@ def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
     its rows' kept pages is decoded once (slice_tok tokens at a time) and the (row, page) pairs not kept are masked.
     Same online-softmax order as attend_chunk (coded slices, then the exact part), so with every page kept it reads what
     attend_chunk reads. q (Hkv * G, M, D), k, v (Hkv, M, D) post-RoPE -> (Hkv * G, M, D) fp32; the caller appends k, v."""
-    from .glance_stack import LN128, RK, SIG
+    from ..glance_stack import RK, estimate_pages, aggregate_heads
     Hkv, M, D = k.shape
     G = q.shape[0] // Hkv
     npg, mk = c._npg(), c.n_open()
@@ -227,17 +227,9 @@ def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
             est = torch.empty(Hkv, G * b, P, device=dev)
             for p0 in range(0, P, page_slice):                                  # _psc's estimate, page slices
                 p1 = min(P, p0 + page_slice)
-                y = torch.einsum("hgd,hprd->hgpr", qb, U_[:, p0:p1])
-                y2 = y * y
-                est[:, :, p0:p1] = torch.einsum("hgd,hpd->hgp", qb, mu_[:, p0:p1]) + SIG / 2 * (
-                    (lam[:, None, p0:p1] * y2).sum(-1) + nu[:, None, p0:p1] * (qn2[..., None] - y2.sum(-1)))
-            est = est.view(Hkv, G, b, P)
-            if c.heads == "max":
-                sc = est.amax(1)
-            else:
-                e = est + LN128
-                logZ = torch.logaddexp(base, torch.logsumexp(e, -1))
-                sc = torch.logsumexp(e - logZ[..., None], 1)                    # (Hkv, b, P)
+                est[:, :, p0:p1] = estimate_pages(qb, qn2, mu_[:, p0:p1], U_[:, p0:p1],
+                                                   lam[:, p0:p1], nu[:, p0:p1])
+            sc = aggregate_heads(est.view(Hkv, G, b, P), c.heads, base)
             del est
             top = torch.topk(sc, mk, -1).indices
             sel = torch.zeros(Hkv, b, P, dtype=torch.bool, device=dev).scatter_(-1, top, True)

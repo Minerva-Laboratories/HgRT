@@ -192,46 +192,48 @@ __global__ void attn_post_k(const float* __restrict__ o, const __nv_bfloat16* __
   y[i] = __float2bfloat16(bf(o[i]) / (1.f + __expf(-gg)));
 }
 
-// ---- dense bf16 decode attention, GQA group G = 4 or 8 (template), head_dim 256, length read from the GPU (graph-capturable).
-// Split-K: grid (NS, Hkv), 4 warps per block, a lane holds 8 dims; online softmax per warp, merged per block, then
+// ---- dense bf16 decode attention, MHA and grouped queries, head_dim 128 or 256, length read from the GPU (graph-capturable).
+// Split-K: grid (NS, Hkv), 4 warps per block, a lane holds AD / 32 dims; online softmax per warp, merged per block, then
 // combine_k merges the NS partials. K/V layout (Hkv, Tcap, D) bf16; q (Hkv*G, D) fp32 unscaled; out (Hkv*G, D) fp32.
-constexpr int AD = 256, AW = 4;
-template <int AG>
+constexpr int AW = 4;
+template <int AG, int AD>
 __global__ void __launch_bounds__(AW * 32) dense_split_k(const float* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
                                                          const __nv_bfloat16* __restrict__ vb, const long* __restrict__ pos,
                                                          const int* __restrict__ off, float* __restrict__ pm,
                                                          float* __restrict__ pl, float* __restrict__ pacc, long hstride,
                                                          long tstride, float scale) {
+  constexpr int LD = AD / 32;
+  using Pack = typename std::conditional<AD == 256, uint4, uint2>::type;
   __shared__ float sm_m[AW][AG], sm_l[AW][AG], sm_acc[AW][AG][AD];
   const int s = blockIdx.x, NS = gridDim.x, h = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int n = (int)pos[0] + 1 - (off ? off[0] : 0);       // tokens [0, n) of this buffer
   const int chunk = (n + NS - 1) / NS, t0 = s * chunk, t1 = min(n, t0 + chunk);
-  float qv[AG][8];
+  float qv[AG][LD];
 #pragma unroll
   for (int g = 0; g < AG; g++)
 #pragma unroll
-    for (int e = 0; e < 8; e++) qv[g][e] = q[(h * AG + g) * AD + lane * 8 + e] * scale;
-  float m[AG], l[AG], acc[AG][8];
+    for (int e = 0; e < LD; e++) qv[g][e] = q[(h * AG + g) * AD + lane * LD + e] * scale;
+  float m[AG], l[AG], acc[AG][LD];
 #pragma unroll
   for (int g = 0; g < AG; g++) { m[g] = -INFINITY; l[g] = 0.f;
 #pragma unroll
-    for (int e = 0; e < 8; e++) acc[g][e] = 0.f; }
-  const __nv_bfloat16* K = kb + (size_t)h * hstride + lane * 8;
-  const __nv_bfloat16* V = vb + (size_t)h * hstride + lane * 8;
+    for (int e = 0; e < LD; e++) acc[g][e] = 0.f; }
+  const __nv_bfloat16* K = kb + (size_t)h * hstride + lane * LD;
+  const __nv_bfloat16* V = vb + (size_t)h * hstride + lane * LD;
   for (int t = t0 + w; t < t1; t += AW) {
-    const uint4 ku = __ldg(reinterpret_cast<const uint4*>(K + (size_t)t * tstride));
-    const uint4 vu = __ldg(reinterpret_cast<const uint4*>(V + (size_t)t * tstride));
+    const Pack ku = __ldg(reinterpret_cast<const Pack*>(K + (size_t)t * tstride));
+    const Pack vu = __ldg(reinterpret_cast<const Pack*>(V + (size_t)t * tstride));
     const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&ku);
     const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vu);
-    float kf[8], vf[8];
+    float kf[LD], vf[LD];
 #pragma unroll
-    for (int e = 0; e < 4; e++) { float2 a = __bfloat1622float2(k2[e]); kf[2*e] = a.x; kf[2*e+1] = a.y;
+    for (int e = 0; e < LD / 2; e++) { float2 a = __bfloat1622float2(k2[e]); kf[2*e] = a.x; kf[2*e+1] = a.y;
                                   float2 b = __bfloat1622float2(v2[e]); vf[2*e] = b.x; vf[2*e+1] = b.y; }
     float sc[AG];
 #pragma unroll
     for (int g = 0; g < AG; g++) { float d = 0.f;
 #pragma unroll
-      for (int e = 0; e < 8; e++) d = fmaf(qv[g][e], kf[e], d);
+      for (int e = 0; e < LD; e++) d = fmaf(qv[g][e], kf[e], d);
       sc[g] = d; }
 #pragma unroll
     for (int o = 16; o; o >>= 1)
@@ -242,17 +244,17 @@ __global__ void __launch_bounds__(AW * 32) dense_split_k(const float* __restrict
       const float mn = fmaxf(m[g], sc[g]), c = __expf(m[g] - mn), p = __expf(sc[g] - mn);
       l[g] = l[g] * c + p; m[g] = mn;
 #pragma unroll
-      for (int e = 0; e < 8; e++) acc[g][e] = fmaf(acc[g][e], c, p * vf[e]);
+      for (int e = 0; e < LD; e++) acc[g][e] = fmaf(acc[g][e], c, p * vf[e]);
     }
   }
 #pragma unroll
   for (int g = 0; g < AG; g++) {
     if (lane == 0) { sm_m[w][g] = m[g]; sm_l[w][g] = l[g]; }
 #pragma unroll
-    for (int e = 0; e < 8; e++) sm_acc[w][g][lane * 8 + e] = acc[g][e];
+    for (int e = 0; e < LD; e++) sm_acc[w][g][lane * LD + e] = acc[g][e];
   }
   __syncthreads();
-  // merge the 4 warps: thread t handles dims t and t + 128 for every g
+  // merge the 4 warps: thread t handles dims t and, at width 256, t + 128 for every g
   for (int g = 0; g < AG; g++) {
     float M = -INFINITY;
 #pragma unroll
@@ -261,14 +263,15 @@ __global__ void __launch_bounds__(AW * 32) dense_split_k(const float* __restrict
 #pragma unroll
     for (int i = 0; i < AW; i++) {
       const float f = sm_m[i][g] == -INFINITY ? 0.f : __expf(sm_m[i][g] - M);
-      L += sm_l[i][g] * f; a0 += sm_acc[i][g][threadIdx.x] * f; a1 += sm_acc[i][g][threadIdx.x + 128] * f;
+      L += sm_l[i][g] * f; a0 += sm_acc[i][g][threadIdx.x] * f; if constexpr (AD == 256) a1 += sm_acc[i][g][threadIdx.x + 128] * f;
     }
     const size_t o = ((size_t)s * gridDim.y + h) * AG + g;
     if (threadIdx.x == 0) { pm[o] = M; pl[o] = L; }
-    pacc[o * AD + threadIdx.x] = a0; pacc[o * AD + threadIdx.x + 128] = a1;
+    pacc[o * AD + threadIdx.x] = a0; if constexpr (AD == 256) pacc[o * AD + threadIdx.x + 128] = a1;
   }
 }
 
+template <int AD>
 __global__ void dense_combine_k(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
                                 float* __restrict__ out, int NS, int HG) {
   const int hg = blockIdx.x, d = threadIdx.x;
@@ -286,22 +289,45 @@ __global__ void dense_combine_k(const float* __restrict__ pm, const float* __res
 
 // kb/vb: head-major (Hkv, Tcap, D) when token_major is false, else token-major (T, Hkv, D); length = pos + 1 - off.
 // out given: finished attention; else only the NS partials (to be merged with other partials by the caller).
-void dense_attn(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, torch::Tensor pos, c10::optional<torch::Tensor> off,
+template <int AD>
+void dense_attn_width(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, torch::Tensor pos, c10::optional<torch::Tensor> off,
                 torch::Tensor pm, torch::Tensor pl, torch::Tensor pacc, c10::optional<torch::Tensor> out, bool token_major,
                 double scale) {
   const int Hkv = token_major ? kb.size(1) : kb.size(0), NS = pm.size(0);
   const long hstride = token_major ? AD : kb.size(1) * AD, tstride = token_major ? (long)Hkv * AD : AD;
+  TORCH_CHECK(Hkv > 0 && NS > 0 && q.size(0) % Hkv == 0, "dense_attn: invalid query/KV head counts or splits");
   const int AG = q.size(0) / Hkv;
-  TORCH_CHECK(kb.size(2) == AD && q.size(0) == Hkv * AG && (AG == 4 || AG == 8), "dense_attn: D 256, G 4 or 8");
-  auto split = AG == 8 ? dense_split_k<8> : dense_split_k<4>;
+  TORCH_CHECK(q.size(-1) == AD && vb.sizes() == kb.sizes() && q.is_contiguous() &&
+              kb.is_contiguous() && vb.is_contiguous() && kb.scalar_type() == torch::kBFloat16 &&
+              vb.scalar_type() == torch::kBFloat16, "dense_attn: expected contiguous queries and bf16 KV");
+  auto split = dense_split_k<1, AD>;
+  switch (AG) {
+    case 1: split = dense_split_k<1, AD>; break;
+    case 2: split = dense_split_k<2, AD>; break;
+    case 3: split = dense_split_k<3, AD>; break;
+    case 4: split = dense_split_k<4, AD>; break;
+    case 5: split = dense_split_k<5, AD>; break;
+    case 6: split = dense_split_k<6, AD>; break;
+    case 7: split = dense_split_k<7, AD>; break;
+    case 8: split = dense_split_k<8, AD>; break;
+    default: TORCH_CHECK(false, "dense_attn: expected 1 to 8 query heads per KV head");
+  }
   split<<<dim3(NS, Hkv), AW * 32, 0, c10::cuda::getCurrentCUDAStream()>>>(
       q.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(kb.data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(vb.data_ptr()), pos.data_ptr<long>(),
       off.has_value() ? off->data_ptr<int>() : nullptr, pm.data_ptr<float>(), pl.data_ptr<float>(), pacc.data_ptr<float>(),
       hstride, tstride, (float)scale);
   if (!out.has_value()) return;
-  dense_combine_k<<<Hkv * AG, AD, 0, c10::cuda::getCurrentCUDAStream()>>>(pm.data_ptr<float>(), pl.data_ptr<float>(),
+  dense_combine_k<AD><<<Hkv * AG, AD, 0, c10::cuda::getCurrentCUDAStream()>>>(pm.data_ptr<float>(), pl.data_ptr<float>(),
       pacc.data_ptr<float>(), out->data_ptr<float>(), NS, Hkv * AG);
+}
+
+void dense_attn(torch::Tensor q, torch::Tensor kb, torch::Tensor vb, torch::Tensor pos, c10::optional<torch::Tensor> off,
+                torch::Tensor pm, torch::Tensor pl, torch::Tensor pacc, c10::optional<torch::Tensor> out, bool token_major,
+                double scale) {
+  TORCH_CHECK(kb.dim() == 3 && (kb.size(2) == 128 || kb.size(2) == 256), "dense_attn: width must be 128 or 256");
+  auto run = kb.size(2) == 128 ? dense_attn_width<128> : dense_attn_width<256>;
+  run(q, kb, vb, pos, off, pm, pl, pacc, out, token_major, scale);
 }
 
 #define BF(t) reinterpret_cast<__nv_bfloat16*>(t.data_ptr())

@@ -171,7 +171,7 @@ adapters and the MoE engine (which builds the name from its options).
 | `stack<keep%>`, `sparsepage<keep%>` | the earlier SparsePage read, kept for comparison |
 
 Two FoveaKV codecs are available, one per process (`HGRT_FOVEAKV_CODEC`): `v2` (default, the pinned copy in
-`third_party/foveakv_v2`: GQA group 4 to 8, fixed 10-bit log gain grid, exact first and last 128 tokens) and `v1` (the
+`third_party/foveakv_v2`: MHA or GQA group 1 to 8, fixed 10-bit log gain grid, exact first and last 128 tokens) and `v1` (the
 `third_party/foveakv` submodule: GQA group 4). `HGRT_FOVEAKV=<checkout>` overrides the directory.
 
 The Mercurius-0.5 engine has its own MLA form of these reads, with SparsePage (`glance` in the code) on by default in
@@ -394,7 +394,7 @@ With the checkpoint, it also runs the whole engine and checks:
 ## Limitations
 
 - One sequence at a time (batch 1).
-- The long-context stack is built for the Qwen3.5 family (head_dim 256); `stack*` reads need GQA group 4 or 8.
+- The long-context stack is built for the Qwen3.5 family (head_dim 256); the v2 reader supports groups 1 through 8. See [shared attention](docs/shared-attention.md).
 - The Mercurius engines are specific to Mercurius-1-4B and to `mercurius-packed-v1` checkpoints (Mercurius-0.5).
 - The Mercurius-0.5 prefill is quadratic in attention.
 - The Mercurius-1-4B native prefill needs `prefill_extra.pt`, which no script in this repository creates.

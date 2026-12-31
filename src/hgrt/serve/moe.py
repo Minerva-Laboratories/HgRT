@@ -450,6 +450,8 @@ def main(argv=None):
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
     ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
+    ap.add_argument("--summary-seed", choices=["legacy", "shared_v1"], default="legacy")
+    ap.add_argument("--live-page-scores", action="store_true", help="use live pages for eager score reductions")
     ap.add_argument("--summary-bits", type=int, default=32, help="Glance page summaries: 32 (fp32) or 4 (s4)")
     ap.add_argument("--native-policy", choices=["legacy", "shared_v1"], default="legacy",
                     help="native final SparsePage only. shared_v1 enables shared seeds, stable ties and decimal budgets")
@@ -491,6 +493,7 @@ def main(argv=None):
     mc.yarn = a.yarn
     mc.native_policy, mc.native_stage_pages = a.native_policy, a.native_stage_pages
     mc.native_reuse_pages = a.native_reuse_pages
+    mc.summary_seed, mc.legacy_scores = a.summary_seed, not a.live_page_scores
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
     mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
     mc.kv_tier, mc.tier_dir, mc.tier_host, mc.tier_margin = a.kv_tier, a.tier_dir, a.tier_host, a.tier_margin

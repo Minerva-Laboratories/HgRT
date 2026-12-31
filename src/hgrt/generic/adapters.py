@@ -179,7 +179,7 @@ class Runner:
     def __init__(self, d=None):
         d = d or model_dir()
         self.dir = d
-        tc = configure(d)
+        tc = configure(d, require_codec=False)
         from transformers import AutoTokenizer
         self.m = load_w8(d)
         self.tok = AutoTokenizer.from_pretrained(d)
@@ -197,7 +197,8 @@ class Runner:
         self.window = {i: cfg.sliding_window for i, t in enumerate(self.types) if t == "sliding_attention"}
         self.global_ids = [i for i in self.attn_ids if i not in self.window]
         self.hd = tc.get("head_dim") or tc["hidden_size"] // tc["num_attention_heads"]
-        self.Hkv, self.G = cfg.num_key_value_heads, cfg.num_attention_heads // cfg.num_key_value_heads
+        self.Hkv = getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
+        self.G = cfg.num_attention_heads // self.Hkv
         mod = __import__(type(self.m).__module__, fromlist=["apply_rotary_pos_emb"])
         self.rope = mod.apply_rotary_pos_emb
         self.mrope = "mrope_section" in (getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {})
@@ -339,13 +340,15 @@ class Runner:
                 caches[i] = c
             else:
                 FG = foveakv_gpu()
+                if FG.D != self.hd:
+                    raise ValueError(f"read {scheme!r}: FoveaKV width {FG.D} does not match model width {self.hd}")
                 if FG.G != self.G:          # a FoveaKV checkout without the GQA-group option reads G = 4 only
                     raise ValueError(f"read {scheme!r}: the FoveaKV kernels are built for GQA group {FG.G}, the model has {self.G}")
                 # SpeCache-style: its exact 16-bit copy IS the shared store (same values, same head-major layout);
                 # positions >= T are rewritten by this arm before it reads them
                 FG.SHARED_EXACT = (st.k, st.v)
                 try:
-                    c = make_cache(scheme, self.Hkv, snap["cap"])
+                    c = make_cache(scheme, self.Hkv, snap["cap"], head_dim=self.hd, group_size=self.G)
                 finally:
                     FG.SHARED_EXACT = None
                 c.prefill(st.k[:, :snap["T"]].transpose(0, 1), st.v[:, :snap["T"]].transpose(0, 1))

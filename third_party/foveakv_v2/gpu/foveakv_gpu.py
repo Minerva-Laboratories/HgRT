@@ -1,6 +1,6 @@
 """GPU KV-cache schemes for batch-1 decode with custom CUDA kernels (gpu/kernels.cu).
 
-Every cache stores one attention layer: Hkv KV heads, head_dim D (256, or 128 with FOVEAKV_HEAD_DIM=128), GQA group G in 4..8
+Every cache stores one attention layer: Hkv KV heads, head_dim D (256, or 128 with FOVEAKV_HEAD_DIM=128), GQA group G in 1..8
 (G = FOVEAKV_GQA_GROUP, default 4; kernels compiled per (D, G); for G > 4 the
 kernels pad the group to 8 zero-query virtual heads internally, every buffer here keeps the real G). Keys are post-RoPE.
 Common interface:  prefill(k, v) ; append(k, v) ; attend(q) -> (Hq, D) fp32 ; read_bits() ; reference(q)
@@ -21,7 +21,7 @@ from foveakv.rotate import rht_matrix
 
 D = int(os.environ.get("FOVEAKV_HEAD_DIM", 256))       # one head size per process; kernels are compiled for it
 G = int(os.environ.get("FOVEAKV_GQA_GROUP", 4))   # query heads per KV head; kernels are compiled for it
-assert 4 <= G <= 8, f"kernels support GQA group 4..8 (got {G})"
+assert 1 <= G <= 8, f"kernels support GQA group 1..8 (got {G})"
 BLK, W = 128, 128
 _EXT = None
 

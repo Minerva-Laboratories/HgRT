@@ -5,7 +5,7 @@
 //   window2:   the exact part (first BLK tokens + last W tokens; FoveaKV v2's exact regions) as split partials;
 //   lse2:      combine the window partials, the log-normalizer over pass A + window (selection score);
 //   merge2v:   (acc @ R) of the compressed segment merged with the window -> output.
-// GQA group G = V2_G (4..8), head_dim D = V2_D (128 / 256), compiled per (D, G).
+// GQA group G = V2_G (1..8), head_dim D = V2_D (128 / 256), compiled per (D, G).
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -19,7 +19,7 @@
 #endif
 constexpr int D = V2_D, G = V2_G, LD = D / 32;
 static_assert(D == 128 || D == 256, "head_dim 128 or 256");
-static_assert(G >= 4 && G <= 8, "GQA group 4..8");
+static_assert(G >= 1 && G <= 8, "GQA group 1..8");
 constexpr int BLK = 128, W = 128, NWIN = BLK + W, WARPS = 4;
 
 // cnt (int32): 0 n (tokens after this append), 1 raw0 (first raw row), 2 nr (compressed tokens read: [BLK, n - W)),

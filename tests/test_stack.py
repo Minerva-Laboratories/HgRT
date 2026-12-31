@@ -3,7 +3,7 @@ kernel path against the reference (marked gpu)."""
 import pytest
 import torch
 
-from hgrt.stack import BLK, D, V2, StackCache, fg, make_stack
+from hgrt.stack import BLK, D, G, V2, StackCache, fg, make_stack
 
 H = 2
 
@@ -13,11 +13,11 @@ def _kv(T, dev="cpu", seed=0):
     nt = -(-T // 512)
     mu = torch.randn(nt, 1, H, D, generator=g) * 0.8
     K = mu.expand(nt, 512, H, D).reshape(-1, H, D)[:T] + 0.6 * torch.randn(T, H, D, generator=g)
-    return K.to(dev), torch.randn(T, H, D, generator=g).to(dev), (1.5 * torch.randn(H * 4, D, generator=g)).to(dev)
+    return K.to(dev), torch.randn(T, H, D, generator=g).to(dev), (1.5 * torch.randn(H * G, D, generator=g)).to(dev)
 
 
 def _dense_over(c, q, K, V):
-    qh = (q.float() * c.scale).view(H, 4, D)
+    qh = (q.float() * c.scale).view(H, G, D)
     return torch.cat([torch.softmax(qh[h] @ K[:, h].T, -1) @ V[:, h] for h in range(H)])
 
 
