@@ -21,7 +21,7 @@ def test_progressive_cuda():
             for mem in (False, True):
                 def cache():
                     c = make_paged_attention(h, t*2, cluster_win=0, incremental=inc, seed_policy="shared_v1",
-                                             head_dim=D, group_size=G, fine_fraction=fraction, mem=mem,
+                                             head_dim=D, group_size=G, fine_fraction=None if fraction == .05 else fraction, mem=mem,
                                              **({} if inc else {"exact_read": 0}))
                     if inc:
                         kvstore.append_rows(c, k[:t].transpose(0, 1), v[:t].transpose(0, 1))
@@ -93,7 +93,7 @@ def test_policy_defaults_and_validation():
     from hgrt.moe.engine import MoeConfig
 
     assert PagePolicy.from_config(MoeConfig()) == PagePolicy()
-    for options in (dict(fine_fraction=.05, kv_mem=True, kv_tier="nvme"),
+    for options in (dict(fine_fraction=.05, levels=3),
                     dict(fine_fraction=.05, foveakv=False),
                     dict(cluster_win=129), dict(native_stage_pages=2)):
         with pytest.raises(ValueError) as e:

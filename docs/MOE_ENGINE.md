@@ -69,7 +69,9 @@ The aim is about 6 GB of host memory in all, so other programs keep their share.
 | `--cpu-kernel`, `--cpu-threads` | `ggml`, 4 | CPU experts: ggml's kernels or the VNNI kernel (falls back to ggml on CPUs without AVX-512 VNNI or for other quant types) |
 | `--keep`, `--exact-read` | 0.2, 1024 | fraction of KV pages read per step; exact attention up to this context |
 | `--page-read`, `--summary-bits` | `glance`, 32 | page selection (`stack` = the earlier read); summaries fp32 or 4-bit |
-| `--kv-mem`, `--mem-cache` | off, 1.5 | Retired KV in host memory. The cache multiplier applies to the FoveaKV page cache. |
+| `--kv-mem`, `--mem-cache` | off, 1.5 | Retired KV in host memory. The cache multiplier applies only with `--whole-pages`. |
+| `--kv-bits`, `--levels`, `--level-bits` | 4, 2, 2+2 | [Nested shape precision](shared-attention.md) and incremental widths |
+| `--refine-fractions`, `--level-placement` | 0.05, gpu/host | Context budgets and storage per level. Memory mode defaults to host/host. |
 | `--native-reuse-pages` | 0 | Device replicas per head per native layer with `--no-foveakv --kv-mem` |
 | `--mtp-ordered` | off | Use ordinary per-row arithmetic with an MTP head |
 | `--no-foveakv`, `--native-stage-pages` | off, 0 | Use native bf16 KV and size the optional shared staging buffer |

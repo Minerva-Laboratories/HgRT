@@ -88,7 +88,7 @@ class MoeConfig:
     graph: bool = True
     stream_fp32: bool = True         # residual stream in fp32 (sublayers in bf16)
     sparsepage: bool = True          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
-    foveakv: bool = PagePolicy.foveakv  # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
+    foveakv: bool = PagePolicy.foveakv  # decode reads: progressive FoveaKV codes instead of 16-bit K/V
     keep: float = PagePolicy.keep
     page_read: str = PagePolicy.page_read  # page selection: "glance" = the final read (glance_stack: rank 8, sigma 1,
                                      # 'sum' rule, clustered pages); "stack" = the older public SparsePage read (A/B)
@@ -99,8 +99,7 @@ class MoeConfig:
     kv_mem: bool = PagePolicy.kv_mem  # retired native pages or FoveaKV code planes in pinned memory
     mem_cache: float = PagePolicy.mem_cache  # memory mode: cache slots per KV head = mem_cache x the kept pages
     kv_offload: bool = PagePolicy.kv_offload  # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
-    kv_tier: str = PagePolicy.kv_tier  # memory mode storage tier: "" off | "nvme" = code planes as page records in a file,
-                                     # LRU cache of them in pinned host memory (hgrt.kvtier; exact, option)
+    kv_tier: str = PagePolicy.kv_tier  # file backing for all levels, or legacy whole records
     tier_dir: str = PagePolicy.tier_dir  # tier: directory of the record file ("" = HGRT_KV_TIER_DIR or the temp dir)
     tier_host: float = PagePolicy.tier_host  # tier: host cache pages per KV head = this x the kept pages
     tier_margin: float = PagePolicy.tier_margin  # tier: prefetch the pages of a keep x (1 + margin) selection (0 = no prefetch)
@@ -127,6 +126,12 @@ class MoeConfig:
     native_reuse_pages: int = PagePolicy.native_reuse_pages  # optional replicas per KV head in each native layer
 
     summary_seed: str = PagePolicy.summary_seed  # shared_v1 for a basis independent of prefill chunking
+    precision: int | None = PagePolicy.precision
+    levels: int | None = PagePolicy.levels
+    level_bits: tuple | None = PagePolicy.level_bits
+    refine_fractions: tuple | None = PagePolicy.refine_fractions
+    level_placement: tuple | None = PagePolicy.level_placement
+    whole_pages: bool = PagePolicy.whole_pages
     fine_fraction: float | None = PagePolicy.fine_fraction  # full-context fraction refined within selected pages
     legacy_scores: bool = PagePolicy.legacy_scores  # reproduce existing full-capacity score reductions when resuming
 
@@ -140,22 +145,33 @@ class MoeConfig:
     def kv_read(self):
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
         rho = int(round(self.keep * 100))
-        if self.sparsepage and self.foveakv:
+        if self.foveakv:
             if self.page_read == "glance":
                 name = f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}"
-                if self.fine_fraction is not None:
-                    name += f"-fine{100 * self.fine_fraction:g}"
+                if not self.sparsepage:
+                    name = "fovea"
+                plan = PagePolicy.from_config(self).refinement()
+                if plan is None:
+                    name += "-whole"
+                elif plan.bits != (2, 2) or self.level_placement is not None or self.kv_tier:
+                    name += "-bits" + ",".join(map(str, plan.bits))
+                    name += "-refine" + ",".join(f"{100*f:g}" for f in plan.fractions)
+                    name += "-at" + ",".join(plan.placement)
+                elif self.fine_fraction is not None or self.refine_fractions is not None:
+                    name += f"-fine{100 * plan.fractions[0]:g}"
                 if self.kv_offload:
                     name += "-off"
                 if self.kv_mem:
                     name += f"-mem{self.mem_cache:g}"
-                if self.kv_tier:
+                if self.kv_tier and self.whole_pages:
                     name += f"-{self.kv_tier}{self.tier_host:g}"
                 return name
-            return f"stack{rho}" + ("-off" if self.kv_offload else "")
+            if self.sparsepage:
+                return f"stack{rho}" + ("-off" if self.kv_offload else "")
+            return "dyn5"
         if self.sparsepage:
             return f"sparsepage{rho}" + ("-final" if self.page_read == "glance" else "") + ("-mem" if self.kv_mem else "")
-        return "dyn5" if self.foveakv else "bf16"
+        return "bf16"
 
 
 def _prefill_groups(layers, attn_ids, staged):
@@ -326,7 +342,11 @@ class MoeRunner(Runner):
         self._graphs_ga = None                        # its graphs read the caches being replaced
         self._kv_pcie = self._kv_host = None
         if name != "bf16" and cap > self.mc.exact_read:
-            if name.startswith(("sparsepage", "glance")):
+            if name.startswith("fovea"):
+                from ..fovea import standalone
+                policy = PagePolicy.from_config(self.mc)
+                self.comp = {i: standalone(policy, self.Hkv, cap, DEV, self.hd, self.G) for i in self.attn_ids}
+            elif name.startswith(("sparsepage", "glance")):
                 policy = PagePolicy.from_config(self.mc)
                 self.comp = policy.layers(self.attn_ids, self.Hkv, cap, self.hd, self.G, DEV, incremental=True)
                 if not policy.foveakv:
@@ -335,7 +355,7 @@ class MoeRunner(Runner):
             else:
                 self.comp = {i: make_cache(name, self.Hkv, cap, head_dim=self.hd, group_size=self.G)
                              for i in self.attn_ids}
-            if self.mc.kv_mem and self.mc.fine_fraction is None:
+            if self.mc.kv_mem and self.mc.whole_pages:
                 self._kv_pcie = torch.zeros(len(self.comp), 4, device=DEV, dtype=torch.int64)
                 self._kv_host = torch.empty_like(self._kv_pcie, device="cpu", pin_memory=True)
                 for j, c in enumerate(self.comp.values()):

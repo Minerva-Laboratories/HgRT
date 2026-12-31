@@ -6,18 +6,33 @@ Native SparsePage uses the same bf16 reader in both runners. In compute mode the
 
 ## Progressive FoveaKV
 
-For a page keep fraction of 0.2 and a refinement budget of 0.05, use the following settings.
+The final reader and standalone FoveaKV use progressive decode by default. The default split adds two bits to a two-bit prefix for up to 5% of the live context. It preserves the earlier explicit `-fine5` setting. This is a starting configuration, with no claim of optimality.
 
-| Placement | Dense cache name | MoE options with SparsePage and FoveaKV enabled |
+| Run | Dense cache name | MoE options |
 |---|---|---|
-| Compute | `glance20-fine5` | `--keep 0.2 --fine-fraction 0.05` |
-| Memory | `glance20-fine5-mem` | `--keep 0.2 --fine-fraction 0.05 --kv-mem` |
+| Compute | `glance20` | `--keep 0.2` |
+| Memory | `glance20-mem` | `--keep 0.2 --kv-mem` |
+| Six bits over three tiers | `glance20-bits2,2,2-refine10,3-atgpu,host,nvme` | `--level-bits 2,2,2 --refine-fractions .10,.03 --level-placement gpu,host,nvme` |
+| Host and file | `glance20-mem-bits4,2-refine5-athost,nvme` | `--kv-mem --level-bits 4,2 --refine-fractions .05 --level-placement host,nvme` |
+| Standalone | `fovea-precision6-levels3` | `--no-sparsepage --kv-bits 6 --levels 3` |
 
-SparsePage ranks pages using their summaries. The codec reads coarse keys only for selected pages. For each query head it normalizes the coarse logits together with the exact first page and recent window. The highest log probability across the group scores each candidate token. The refinement budget is the ceiling of the requested fraction times the live context length, capped at the number of selected tokens per KV head. This follows the codec's dynamic budget convention.
+Set `HGRT_KV_TIER_DIR` or `--tier-dir` to a directory on the intended device. File levels use temporary shared file mappings. Operating system caching and read-ahead affect physical I/O. The default temporary directory may be RAM-backed. The setting `--kv-tier nvme` puts all memory-mode code levels in files. Gains and means remain on the host in memory mode.
 
-The indexed pass reads fine codes for the chosen tokens and marks their coarse logits as excluded. The coarse value pass uses the saved logits of the remaining tokens. The partial softmax merge counts each token once. The GPU reads pinned planes directly from the host. In compute mode only low bits are pinned. In memory mode all code planes, gains and block means are pinned. Both modes keep the summaries and exact tokens on the GPU. The kernels use temporary logits and partial sums. The indexed pass rereads high bits for hot keys. This implementation uses separate CUDA passes and supports graph replay.
+### Method and settings
 
-The progressive option applies to decode. Existing compressed prefill still reads four-bit codes. Omitting the fine fraction keeps the previous full-page reader for reproducibility. Its optional LRU and NVMe tiers transfer whole records. Progressive mode rejects the whole-record file tier. A fine fraction of zero explicitly selects coarse precision for all coded tokens.
+SparsePage ranks pages from summaries. FoveaKV reads coarse keys only for selected pages, or for all compressed tokens when run alone. Each token receives the maximum log probability across its query heads. Every normalizer includes the exact first page and recent window. At each refinement, rank only the surviving candidates and fetch just their next bits. Recompute their logits and leave the other logits intact. The final softmax counts each token once at its selected precision.
+
+Each budget is a fraction of the live context, rounded up and capped by the previous candidate count per KV head. A three-level plan with 10% and 3% promotes at most 10% of the context to the second level and 3% to the last. Budget defaults decrease by five percentage points per stage and end at 5%. Zero explicitly disables further promotion. The dense name uses percentages and the Python and MoE interfaces use fractions.
+
+`PagePolicy.precision` and `--kv-bits` specify the total shape bits per K or V coordinate. The log gain, block mean and page summary have independent formats. `level_bits` gives incremental widths and implies both level count and total precision. Without a split, distribute the total evenly with any extra bits in earlier levels. Without a total, use two bits per level up to the reader's eight-bit capacity. The finest Gaussian Lloyd–Max grid determines all prefixes by merging adjacent cells. Each prefix has its own conditional means and shrinkage correction. Only the incremental bits are stored.
+
+Compute mode defaults to GPU coarse codes and host refinements. Memory mode keeps every code level off GPU. Both keep exact tokens and summaries on GPU. The placement list runs from coarse to finest. The effective settings are available on each cache as `plan`.
+
+### Backend limits
+
+The general reader uses byte indices, so it accepts two through eight total bits split across at least two nonempty levels. Nonstandard splits and file-backed levels use eager indexed gathers and transient decoded buffers. Only the 2+2 GPU or mapped-host path uses the existing CUDA passes. The combined 2+2 reader also supports graph replay within its current geometry and keep bounds. Its indexed pass rereads high bits for hot keys and excludes their coarse logits before merging. Neither path uses a subtractive correction.
+
+Compressed prefill decodes the finest configured precision. The progressive budgets govern decode. The separate historical `stack` reader and named codec experiments retain their old semantics. Use `-whole` or `--whole-pages` for the legacy four-bit full-page comparison and its optional record LRU. Restore snapshots only with matching budgets, widths and placement.
 
 ## Scheduling and compatibility
 
@@ -25,6 +40,6 @@ Whole-prompt prefill can collect query statistics per window. Incremental prefil
 
 Use `-shared` or `--summary-seed shared_v1` to initialize the basis independently of page batch position. The default eager reduction uses live pages in both runners. Use `-legacy_scores` or `--legacy-scores` to reproduce the older full-capacity reduction. Compare implementations with matching prefill boundaries, seeds and scores.
 
-Run `tests/test_shared_attention.py` and `tests/test_progressive.py` in a fresh process per codec geometry. The CUDA tests compare eager reads and graph replay to a direct softmax over decoded tokens. The snapshot checks cover restoration and budget mismatches.
+Run `tests/test_shared_attention.py` and `tests/test_progressive.py` plus `tests/test_levels.py` in a fresh process per codec geometry. The CUDA tests compare eager reads and graph replay to a direct softmax over decoded tokens. The snapshot checks cover restoration and budget mismatches.
 
 Progressive mode ranks equal page scores by ascending physical page ID and reads the selected pages in stable score order. Both schedules finalize a ready cluster when the exact tail advances. The mapped read has no PCIe byte counter, so `mem_stats()` returns `None`. Archive sizes describe placement and do not measure bus traffic.

@@ -190,7 +190,7 @@ def _pair(tmp_path, cluster_win=1024, T=2600, cap=4096, rho=0.2):
     _ext()
     out = []
     for tier in ("", "nvme"):
-        c = GlanceStack(Hkv, cap, device="cpu", rho=rho, cluster_win=cluster_win, tier=tier, tier_host=1.0,
+        c = GlanceStack(Hkv, cap, device="cpu", rho=rho, cluster_win=cluster_win, whole_pages=True, tier=tier, tier_host=1.0,
                         tier_dir=str(tmp_path))
         k, v = _keys(T)
         g = torch.Generator().manual_seed(9)

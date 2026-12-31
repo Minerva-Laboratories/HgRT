@@ -2,7 +2,7 @@
 
 Exact rows kept: the cache's first 128-token page, its tail (128..255 tokens: the page being filled and the block
 before it) and, outside the cache, the engine's store of the first `exact_read` positions (reads are exact while the
-context is that short).  A prefill chunk past that reads the older pages decoded from the 4-bit codes, a slice at a
+context is that short).  A prefill chunk past that reads the older pages decoded at the configured maximum precision, a slice at a
 time, so its memory does not grow with the context."""
 import torch
 
@@ -75,9 +75,12 @@ def load(c, s):
 
 
 def decode(c, name, a, b):
-    """tokens [a, b) (multiples of 128) of the codes at 4 bits, fp32 (Hkv, b - a, D) in the cache's rotated domain"""
+    """tokens [a, b) (multiples of 128) of the codes at maximum precision, fp32 (Hkv, b - a, D) in the cache's rotated domain"""
     Hkv = c.Hkv
     dev = c.kraw.device                                      # memory mode / offload: planes in pinned host memory
+    if getattr(c, "custom_levels", False):
+        from .refinement import decode as full
+        return full(c, name, torch.arange(Hkv, device=dev)[:, None], torch.arange(a, b, device=dev)[None])
     hi = getattr(c, name + "hi")[:, a:b].to(dev, non_blocking=True)
     lo = getattr(c, name + "lo")[:, a:b].to(dev, non_blocking=True)
     sh = torch.arange(0, 8, 2, device=hi.device, dtype=torch.uint8)
@@ -138,8 +141,11 @@ def attend_chunk(c, q, k, v):
 
 
 def decode_tok(c, name, h, tok):
-    """tokens tok ((n,) long, any order) of KV head h at 4 bits -> fp32 (n, D) in the cache's rotated domain: the rows
+    """tokens tok ((n,) long, any order) of KV head h at maximum precision -> fp32 (n, D) in the cache's rotated domain: the rows
     decode() gives for them (same expression), gathered instead of a contiguous range"""
+    if getattr(c, "custom_levels", False):
+        from .refinement import decode as full
+        return full(c, name, torch.as_tensor(h, device=c.dev), tok.to(c.dev))
     hi_t = getattr(c, name + "hi")
     dev = c.kraw.device
     t_src = tok.to(hi_t.device)
@@ -324,6 +330,8 @@ def restore(c, d):
         raise ValueError("incompatible FoveaKV refinement budget")
     if getattr(c, "fine_fraction", None) is not None and d.get("mem") != c.mem:
         raise ValueError("incompatible progressive cache placement")
+    if d.get("plan_key") != getattr(c, "plan_key", None):
+        raise ValueError("incompatible FoveaKV level plan")
     for k, v in d.items():
         if k == "_tier":
             assert getattr(c, "tier", None) is not None, "restore: a dump with a storage tier into a cache without one"

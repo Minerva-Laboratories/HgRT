@@ -67,6 +67,12 @@ class PagePolicy:
     summary_seed: str = "legacy"
     legacy_scores: bool = False
     fine_fraction: float | None = None
+    precision: int | None = None
+    levels: int | None = None
+    level_bits: tuple | None = None
+    refine_fractions: tuple | None = None
+    level_placement: tuple | None = None
+    whole_pages: bool = False
     kv_mem: bool = False
     kv_offload: bool = False
     mem_cache: float = 1.5
@@ -84,10 +90,15 @@ class PagePolicy:
         return cls(**{f.name: getattr(config, f.name) for f in fields(cls)})
 
     def validate(self, *, sparsepage=True):
-        if self.fine_fraction is not None and not (
-                sparsepage and self.foveakv and self.page_read == "glance" and not self.kv_tier
-                and type(self.fine_fraction) in (int, float) and 0 <= self.fine_fraction <= 1):
-            raise ValueError("fine_fraction requires SparsePage + FoveaKV in RAM and a fraction in [0,1]")
+        if not sparsepage and self.whole_pages:
+            raise ValueError("whole_pages requires SparsePage")
+        if self.foveakv and self.page_read == "glance":
+            plan = self.refinement()
+            if plan and self.kv_offload and plan.placement[-1] == "gpu":
+                raise ValueError("kv_offload conflicts with GPU placement for the last level")
+        elif self.whole_pages or any(v is not None for v in (self.fine_fraction, self.precision, self.levels,
+                self.level_bits, self.refine_fractions, self.level_placement)):
+            raise ValueError("fine_fraction and level settings require the FoveaKV page reader")
         if self.page_read not in ("glance", "stack"):
             raise ValueError("page_read must be glance or stack")
         if self.native_policy not in ("legacy", "shared_v1") or (self.native_policy != "legacy" and
@@ -114,10 +125,15 @@ class PagePolicy:
         if sparsepage and not self.foveakv:
             if self.kv_offload or self.kv_tier:
                 raise ValueError("native SparsePage has no residual code planes or file tier")
-        if self.kv_mem and (not sparsepage or self.page_read != "glance"):
+        if self.kv_mem and (not (sparsepage or self.foveakv) or self.page_read != "glance"):
             raise ValueError("kv_mem requires the final SparsePage reader")
         if self.kv_tier and (not self.kv_mem or self.kv_offload):
             raise ValueError("NVMe pages require kv_mem and no residual offload")
+
+    def refinement(self):
+        from .refinement import resolve
+        return resolve(self.kv_mem, self.kv_tier, self.fine_fraction, self.level_bits,
+                       self.refine_fractions, self.level_placement, self.levels, self.whole_pages, self.precision)
 
     def _stage(self, Hkv, cap, head_dim, device):
         if self.native_reuse_pages >= (cap + 127) // 128:
@@ -162,7 +178,7 @@ class PagePolicy:
         from .glance_stack import make_paged_attention
         return make_paged_attention(
             Hkv, cap, device, head_dim=head_dim, group_size=group_size, incremental=incremental,
-            legacy_scores=self.legacy_scores, seed_policy=self.summary_seed, fine_fraction=self.fine_fraction,
+            legacy_scores=self.legacy_scores, seed_policy=self.summary_seed, plan=self.refinement(), whole_pages=self.whole_pages,
             rho=self.keep, heads=self.glance_heads, cluster_win=self.cluster_win, offload=self.kv_offload,
             sbits=self.summary_bits, mem=self.kv_mem, mem_cache=self.mem_cache, tier=self.kv_tier,
             tier_dir=self.tier_dir or None, tier_host=self.tier_host, tier_margin=self.tier_margin,
@@ -179,7 +195,7 @@ class PagePolicy:
 def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None):
     if isinstance(name, PagePolicy):
         return name.layers([0], Hkv, Tmax, head_dim, group_size, device)[0]
-    if name.startswith("glance"):
+    if name == "fovea" or name.startswith(("glance", "fovea-")):
         from .glance_stack import make_glance
         return make_glance(name, Hkv, Tmax, device, head_dim=head_dim, group_size=group_size)
     if name.startswith(("stack", "sparsepage")):

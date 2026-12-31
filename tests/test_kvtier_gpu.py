@@ -38,7 +38,7 @@ def _keys(T, seed=0):
 def _run(tier, margin, T=12000, steps=400, cap=16384, rho=0.2, tmp=None):
     from hgrt.moe import kvstore
     from hgrt.moe.glance_stack import GlanceStack
-    c = GlanceStack(Hkv, cap, device="cuda", rho=rho, cluster_win=4096, mem=True, mem_cache=1.5, sbits=4, tier=tier,
+    c = GlanceStack(Hkv, cap, device="cuda", rho=rho, cluster_win=4096, mem=True, mem_cache=1.5, sbits=4, whole_pages=True, tier=tier,
                     tier_host=1.0, tier_margin=margin, tier_dir=tmp)
     k, v = _keys(T + steps)
     g = torch.Generator(device="cuda").manual_seed(3)

@@ -3,6 +3,8 @@
 Status: implemented for the GQA SparsePage + FoveaKV cache (`hgrt.moe.glance_stack`, memory mode). CPU tests pass
 (`tests/test_kvtier.py`). The GPU check `tests/test_kvtier_gpu.py` has not been run yet. Off by default.
 
+This document covers the legacy `--whole-pages` reader. For progressive levels see [shared attention](shared-attention.md).
+
 ## What it does
 
 Memory mode already keeps every FoveaKV code plane in pinned host memory. The GPU holds the SparsePage summaries, the

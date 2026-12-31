@@ -88,7 +88,7 @@ def test_base_is_the_exact_part_lse():
 
 def test_all_candidates_open_equals_attention_over_4bit_pages_and_exact_parts():
     K, V, q = _kv(9 * BLK + 60)
-    c = _cache(len(K), rho=1.0, exact_read=0)
+    c = _cache(len(K), rho=1.0, exact_read=0, fine_fraction=1.0)
     c.prefill(K, V)
     r0 = c._raw0()
     assert r0 == 8 * BLK and c._npg() == 8 and c.n_open() == 7

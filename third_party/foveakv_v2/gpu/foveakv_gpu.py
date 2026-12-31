@@ -330,7 +330,7 @@ class GainShape(Base):
     rotated = True
 
     def __init__(self, Hkv, Tmax, device="cuda", mode="gs", bits=4, block_mean=True, gain_mode=None, seed=0, shrink=None,
-                 offload=False, residual=None, host_archive=False):
+                 offload=False, residual=None, host_archive=False, code_writer=None):
         # FOVEAKV_LEGACY_LAYOUT=1: the earlier streaming layout (diagnostics of stored results only)
         self.layout = "legacy" if os.environ.get("FOVEAKV_LEGACY_LAYOUT", "0") == "1" else ("fovea" if mode == "gs" else "none")
         super().__init__(Hkv, Tmax, device)
@@ -358,14 +358,16 @@ class GainShape(Base):
             if host_archive:
                 return torch.zeros(shape, device="cpu", pin_memory=True, dtype=dtype)
             return torch.zeros(shape, device=device, dtype=dtype)
-        self.khi, self.vhi = plane(Hkv, cap, D // 4), plane(Hkv, cap, D // 4)
-        if not self.residual:
-            self.klo = self.vlo = torch.zeros(1, 1, D // 4, dtype=torch.uint8, device=device)   # never read
-        elif offload:
-            hz = lambda *s: torch.zeros(s, dtype=torch.uint8, device="cpu", pin_memory=True)
-            self.klo, self.vlo = hz(Hkv, cap, D // 4), hz(Hkv, cap, D // 4)
-        else:
-            self.klo, self.vlo = z8(Hkv, cap, D // 4), z8(Hkv, cap, D // 4)
+        self.code_writer = code_writer
+        if code_writer is None:
+            self.khi, self.vhi = plane(Hkv, cap, D // 4), plane(Hkv, cap, D // 4)
+            if not self.residual:
+                self.klo = self.vlo = torch.zeros(1, 1, D // 4, dtype=torch.uint8, device=device)   # never read
+            elif offload:
+                hz = lambda *s: torch.zeros(s, dtype=torch.uint8, device="cpu", pin_memory=True)
+                self.klo, self.vlo = hz(Hkv, cap, D // 4), hz(Hkv, cap, D // 4)
+            else:
+                self.klo, self.vlo = z8(Hkv, cap, D // 4), z8(Hkv, cap, D // 4)
         self.k3 = self.v3 = None                                       # 3-bit TurboQuant: reference path only
         if mode == "tq":
             self.kg16 = torch.zeros(Hkv, cap, dtype=torch.float16, device=device)
@@ -456,6 +458,9 @@ class GainShape(Base):
             else:
                 gc = self._gain_code(name, g)
                 (self.kg8 if name == "k" else self.vg8)[:, a:b] = gc.t()
+                if self.code_writer is not None:
+                    self.code_writer(self, name, a, b, torch.bucketize(z, self.code_bounds))
+                    continue
                 c = torch.bucketize(z, self.bnd16)
                 hi, lo = c >> 2, c & 3
             (self.khi if name == "k" else self.vhi)[:, a:b] = pack2(hi).transpose(0, 1)

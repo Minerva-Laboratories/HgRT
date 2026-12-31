@@ -451,6 +451,13 @@ def main(argv=None):
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
     ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
     ap.add_argument("--summary-seed", choices=["legacy", "shared_v1"], default="legacy")
+    ap.add_argument("--kv-bits", type=int, choices=range(2, 9), help="total FoveaKV shape precision per coordinate")
+    ap.add_argument("--levels", type=int, choices=range(2, 9), help="number of nested code levels")
+    ap.add_argument("--level-bits", type=lambda s: tuple(map(int, s.split(","))), help="bit split, e.g. 2,1,1")
+    ap.add_argument("--refine-fractions", type=lambda s: tuple(map(float, s.split(","))),
+                    help="context fractions after page selection, e.g. 0.10,0.05")
+    ap.add_argument("--level-placement", type=lambda s: tuple(s.split(",")), help="e.g. gpu,host,nvme")
+    ap.add_argument("--whole-pages", action="store_true", help="legacy full-page comparison")
     ap.add_argument("--fine-fraction", type=float, help="fraction of context refined inside selected pages")
     ap.add_argument("--legacy-scores", dest="live_page_scores", action="store_false")
     ap.add_argument("--live-page-scores", action="store_true", default=True, help="use live pages for eager score reductions")
@@ -463,9 +470,9 @@ def main(argv=None):
                     help="GPU replicas per KV head per layer in native memory mode (default 0)")
     ap.add_argument("--native-stage-pages", type=int, default=0,
                     help="pages per KV head in the shared native staging buffer, 0 for automatic sizing")
-    ap.add_argument("--mem-cache", type=float, default=1.5, help="memory mode: VRAM page cache = this x the kept pages")
+    ap.add_argument("--mem-cache", type=float, default=1.5, help="legacy --whole-pages: VRAM page cache = this x the kept pages")
     ap.add_argument("--kv-tier", choices=["", "nvme"], default="",
-                    help="memory mode storage tier: nvme = KV code pages in a file, LRU host cache (default off)")
+                    help="file backing for all memory-mode levels, or whole records with --whole-pages")
     ap.add_argument("--tier-dir", default="", help="kv tier: directory of the record file (default HGRT_KV_TIER_DIR "
                                                    "or the temp dir; put it on the NVMe drive)")
     ap.add_argument("--tier-host", type=float, default=6.0, help="kv tier: host cache = this x the kept pages")
@@ -496,12 +503,15 @@ def main(argv=None):
     mc.native_policy, mc.native_stage_pages = a.native_policy, a.native_stage_pages
     mc.native_reuse_pages = a.native_reuse_pages
     mc.fine_fraction = a.fine_fraction
+    mc.precision = a.kv_bits
+    mc.levels, mc.level_bits, mc.whole_pages = a.levels, a.level_bits, a.whole_pages
+    mc.refine_fractions, mc.level_placement = a.refine_fractions, a.level_placement
     mc.summary_seed, mc.legacy_scores = a.summary_seed, not a.live_page_scores
     mc.prefill_chunk, mc.summary_bits, mc.page_read = a.prefill_chunk, a.summary_bits, a.page_read
     mc.kv_mem, mc.mem_cache = a.kv_mem, a.mem_cache
     mc.kv_tier, mc.tier_dir, mc.tier_host, mc.tier_margin = a.kv_tier, a.tier_dir, a.tier_host, a.tier_margin
     if mc.kv_tier and not mc.kv_mem:
-        ap.error("--kv-tier needs --kv-mem (the tier sits under memory mode's VRAM page cache)")
+        ap.error("--kv-tier needs --kv-mem")
     mc.host_floor_gb = a.host_floor_gb
     be = MoeBackend(a.model, a.name, a.ctx, mc, a.log, preserve_thinking=not a.no_preserve_thinking, mtp=a.mtp,
                     mtp_k=a.mtp_k if a.mtp_k == "auto" else int(a.mtp_k), constrain=not a.no_constrain,

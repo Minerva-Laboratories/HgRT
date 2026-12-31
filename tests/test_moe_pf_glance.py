@@ -31,10 +31,10 @@ def _keys(T, seed=0):
     return k.transpose(0, 1).contiguous(), v.transpose(0, 1).contiguous()          # (Hkv, T, D)
 
 
-def _cache(rho, heads="sum", cluster_win=0, sbits=32, T=2600):
+def _cache(rho, heads="sum", cluster_win=0, sbits=32, T=2600, **kwargs):
     from hgrt.moe import kvstore
     from hgrt.moe.glance_stack import GlanceStack
-    c = GlanceStack(Hkv, 4096, device="cpu", rho=rho, heads=heads, cluster_win=cluster_win, sbits=sbits)
+    c = GlanceStack(Hkv, 4096, device="cpu", rho=rho, heads=heads, cluster_win=cluster_win, sbits=sbits, **kwargs)
     k, v = _keys(T)
     if cluster_win:
         q = torch.randn(Hkv * G, T, D)
@@ -116,9 +116,9 @@ def test_glance_equals_per_row_reference(heads, cluster_win, sbits):
     assert st["kept_tokens"] < st["cand_tokens"] and st["union_tokens"] >= st["kept_tokens"]
 
 
-def test_one_row_equals_decode_read():
+def test_one_row_equals_full_precision_decode_read():
     from hgrt.moe import kvstore
-    c = _cache(0.2, T=2600)
+    c = _cache(0.2, T=2600, fine_fraction=1.0)
     q, k, v = _chunk(1, seed=3)
     raw0 = c.raw0
     got = kvstore.attend_chunk_glance(c, q, k, v)

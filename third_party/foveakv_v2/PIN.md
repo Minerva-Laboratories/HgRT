@@ -15,3 +15,5 @@ The `third_party/foveakv` (v1) submodule stays at its v1 commit: FoveaKV's `unif
 `gpu/`, so moving the submodule there would turn the v1 selection into v2.
 
 HgRT also adds the optional `host_archive` argument to `GainShape`. Progressive memory mode allocates both code planes, gains and block means directly in pinned host memory. This changes allocation only. The quantization tables and CUDA pass ABI are unchanged.
+
+HgRT supplies an optional code writer for the general nested reader. It takes indices quantized with the configured finest grid and writes each level directly to its target storage. The standard two-plane reader keeps its existing storage and CUDA ABI.

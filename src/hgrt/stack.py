@@ -39,12 +39,14 @@ V2 = getattr(fg, "CODEC", "v1") == "v2"
 
 
 class StackCache(fg.GainShape):
-    def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG, offload=False, *, host_archive=False):
+    def __init__(self, Hkv, Tmax, device="cuda", rho=0.1, cov=True, bound=True, sig=SIG, offload=False, *, host_archive=False, code_writer=None):
         if type(rho) not in (float, int) or not 0 < rho <= 1:
             raise ValueError("SparsePage keep must be in (0, 1]")
         # offload: the residual (lo) planes in pinned host memory, read by the pass kernel over PCIe (FoveaKV's own
         # offload: about half the code bytes leave the GPU; the coarse planes, gains, means and summaries stay)
         options = {"host_archive": True} if host_archive else {}
+        if code_writer is not None:
+            options["code_writer"] = code_writer
         super().__init__(Hkv, Tmax, device, mode="gs", bits=4, block_mean=True, residual=True, offload=offload,
                          **options)
         self.rho, self.cov, self.bound, self.sig = rho, cov, bound, sig
