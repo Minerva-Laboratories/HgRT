@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hgrt"
-version = "0.3.1"
+version = "0.4.0rc1"
 description = "The Mercurius runtime and long-context stack: decode engines for Mercurius-0.5 (Q4_0 / Q8_0 packed checkpoints, FoveaKV 4-bit KV cache, batched prefill) and Mercurius-1-4B (exact NF4), CUDA graphs, lossless MTP speculative decoding, and DepthSkip prefill, FoveaKV 2+2-bit KV pages, SparsePage page selection, OpenDecider decisions."
 readme = "README.md"
 authors = [{ name = "Minerva Laboratories" }]
@@ -30,14 +30,13 @@ Homepage = "https://github.com/Minerva-Laboratories/HgRT"
 Repository = "https://github.com/Minerva-Laboratories/HgRT"
 
 [project.optional-dependencies]
-stack = ["sparsepage", "depthskip"]
+stack = ["sparsepage==0.3.0rc1", "depthskip"]
 test = ["pytest"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
 [tool.setuptools.package-data]
-hgrt = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "moe/csrc/*.cpp", "assets/*.png"]
+"hgrt._foveakv_v2" = ["LICENSE", "NOTICE", "PIN.md"]
+"hgrt._foveakv_v2.gpu" = ["*.cu"]
+hgrt = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "moe/csrc/*.cpp", "assets/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

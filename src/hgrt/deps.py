@@ -24,7 +24,13 @@ def codec_requested():
 
 
 def foveakv_root():
-    return os.environ.get("HGRT_FOVEAKV") or os.path.join(ROOT, "third_party", CODECS[codec_requested()])
+    if os.environ.get("HGRT_FOVEAKV"):
+        return os.environ["HGRT_FOVEAKV"]
+    codec = codec_requested()
+    bundled = os.path.join(os.path.dirname(__file__), "_foveakv_v2")
+    if codec == "v2" and os.path.isfile(os.path.join(bundled, "gpu", "kernels.cu")):
+        return bundled
+    return os.path.join(ROOT, "third_party", CODECS[codec])
 
 
 def sparsepage_path():
