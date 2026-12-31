@@ -42,3 +42,25 @@ def test_auto_config():
     MoeConfig(prefetch="auto").validate_read()
     with pytest.raises(ValueError):
         MoeConfig(prefetch="fast").validate_read()
+
+
+def test_persistent_profile(tmp_path):
+    path = tmp_path / "prefetch.json"
+    tuner = PrefetchTuner(8, warmup=0, block=1)
+    tuner.bind_profile(path, "first")
+    for _ in tuner.schedule:
+        tuner.observe(0.01 if tuner.width == 6 else 0.1)
+    assert tuner.width == 6 and tuner.done
+    other = PrefetchTuner(8)
+    other.bind_profile(path, "different")
+    assert not other.done
+    other.bind_profile(path, "first")
+    assert other.done and other.width == 6
+    assert "0.01" not in path.read_text()
+
+
+def test_explicit_profile_needs_auto():
+    from hgrt.moe.engine import MoeConfig
+    MoeConfig(prefetch="auto", prefetch_profile="result.json").validate_read()
+    with pytest.raises(ValueError, match="automatic"):
+        MoeConfig(prefetch=4, prefetch_profile="result.json").validate_read()

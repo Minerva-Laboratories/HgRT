@@ -137,7 +137,11 @@ class MoeConfig:
     fine_fraction: float | None = PagePolicy.fine_fraction  # full-context fraction refined within selected pages
     legacy_scores: bool = PagePolicy.legacy_scores  # reproduce existing full-capacity score reductions when resuming
 
+    prefetch_profile: str | None = None
+
     def validate_read(self):
+        if self.prefetch_profile is not None and self.prefetch != "auto":
+            raise ValueError("prefetch_profile requires automatic expert prefetch")
         PagePolicy.from_config(self).validate(sparsepage=self.sparsepage)
         if self.prefetch != "auto" and (type(self.prefetch) is not int or self.prefetch < 0):
             raise ValueError("prefetch must be auto or a nonnegative integer")
@@ -286,13 +290,16 @@ class MoeRunner(Runner):
         self.G = cfg.num_attention_heads // self.Hkv
         self.topk = cfg.num_experts_per_tok
         self.prefetch_tuner = None
+        self._prefetch_profile = self.mc.prefetch_profile
         if self.mc.prefetch == "auto":
             from dataclasses import replace
             from .tuning import PrefetchTuner
             self.prefetch_tuner = PrefetchTuner(self.topk)
+            if self.mc.prefetch_profile is not None:
+                self._model_stat = os.stat(path)
             # Keep graph predictions enabled at a fixed shape. Verification
             # paths use a numeric width, independent of the single-token trials.
-            self.mc = replace(self.mc, prefetch=self.prefetch_tuner.width)
+            self.mc = replace(self.mc, prefetch=self.prefetch_tuner.width, prefetch_profile=None)
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_rotary_pos_emb
         self.rope, self.mrope, self.l4 = apply_rotary_pos_emb, True, None
         self.emb = Embedding(self.g)
@@ -892,6 +899,11 @@ class MoeRunner(Runner):
         stream = torch.cuda.current_stream()
         tm = self.timing
         tuner = self.prefetch_tuner
+        if tuner is not None and self._prefetch_profile is not None and tuner.profile is None:
+            from .tuning import profile_key
+            key = profile_key(self._model_stat, self.mc, self.topk, tiers.host[0].capacity, tiers.n_slots, pos)
+            tuner.bind_profile(self._prefetch_profile, key)
+            tiers.n_prefetch = tuner.width
         t = started = time.perf_counter()
         if self.ga:
             for c in self.comp.values():

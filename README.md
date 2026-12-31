@@ -249,6 +249,12 @@ attention settings and precision. Use a number for a fixed width, including
 zero to disable read-ahead. The default remains four. Speculative verification
 uses its separate fixed-width policy.
 
+Add `--prefetch-profile prefetch.json` to reuse a completed choice on later
+launches. The file stores a choice index and a digest of the model file
+metadata, runtime settings, GPU, cache capacities and starting context length
+bucket. A mismatch starts a new calibration. Use a separate file per workload
+or omit this option to measure each run.
+
 ## Environment variables
 
 | variable | default | meaning |
@@ -453,3 +459,21 @@ HgRT holds the engines, the cache glue, the servers and the CLI. The submodules 
 
 Apache-2.0 ([LICENSE](https://github.com/Minerva-Laboratories/HgRT/blob/main/LICENSE), [NOTICE](https://github.com/Minerva-Laboratories/HgRT/blob/main/NOTICE)). The components in `third_party/` are git submodules under their own
 licenses. Model weights (Qwen3.5, Mercurius-1-4B, Mercurius-0.5) are not part of this repository and keep their own terms.
+
+### Calibrating native SparsePage reads
+
+On a native CUDA compute cache, call the tuner after prefill with a representative
+query and before CUDA graph capture. It benchmarks two query tile sizes with
+both key load layouts on the same selected pages. Each candidate must match
+the reference partials and attention output bit for bit.
+
+```python
+from hgrt.reader_tuning import tune_reader
+
+layout, times_us = tune_reader(cache, query, profile="reader.json")
+```
+
+The chosen layout applies to that cache. The optional profile stores one shape
+and hardware configuration and rechecks correctness on reuse. Omit the profile
+to time every call. Timings cover the selected-page read alone. They exclude
+selection, host staging and the rest of the model.

@@ -5,7 +5,7 @@ from statistics import median
 class PrefetchTuner:
     """Time ordinary decode tokens in short blocks, balancing trial order.
 
-    This is local to one runner. No prompt data, outputs or timings go to disk.
+    An optional profile stores only a configuration digest and choice index.
     Only the number of speculative I/O requests changes. Routing stays fixed.
     """
     def __init__(self, topk, *, warmup=16, block=4, candidates=None):
@@ -27,6 +27,17 @@ class PrefetchTuner:
         self._block_times = []
         self._index = 0
         self.done = False
+        self.profile = None
+
+    def bind_profile(self, path, fingerprint):
+        """Restore one matching choice or save it once calibration finishes."""
+        from ..tuning_profile import read_choice
+        choices = list(self.samples)
+        self.profile = (path, fingerprint, choices)
+        width = read_choice(*self.profile)
+        if width is not None:
+            self.width = width
+            self.done = True
 
     def observe(self, seconds):
         if self.done:
@@ -45,5 +56,28 @@ class PrefetchTuner:
         if self._index == len(self.schedule):
             self.width = min(self.samples, key=lambda w: (median(self.samples[w]), w))
             self.done = True
+            if self.profile is not None:
+                from ..tuning_profile import write_choice
+                try:
+                    write_choice(*self.profile, self.width)
+                except OSError as exc:
+                    import warnings
+                    warnings.warn(f"Could not save prefetch profile: {exc}", RuntimeWarning)
         else:
             self.width = self.schedule[self._index]
+
+
+def profile_key(model_stat, config, topk, host_slots, vram_slots, position):
+    """Identify the model file and hardware without recording the prompt or path."""
+    import hashlib
+    import platform
+    import torch
+    from .. import __version__
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    parts = (1, __version__, torch.__version__, torch.version.cuda,
+             props.name, props.major, props.minor, props.total_memory, props.multi_processor_count,
+             platform.release(), platform.machine(), model_stat.st_dev, model_stat.st_ino,
+             model_stat.st_size, model_stat.st_mtime_ns, config, topk, host_slots, vram_slots,
+             int(position).bit_length())
+    return hashlib.sha256(repr(parts).encode()).hexdigest()

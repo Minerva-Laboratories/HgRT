@@ -449,6 +449,7 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=None, help="--chat")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
+    ap.add_argument("--prefetch-profile", help="reuse a matching automatic prefetch choice from this JSON file")
     ap.add_argument("--prefetch", type=lambda x: x if x == "auto" else int(x), default=MoeConfig.prefetch,
                     help="experts per layer, auto calibrates on decode tokens, zero disables prefetch")
     ap.add_argument("--no-graph-selection", action="store_true", help="disable captured page ranking")
@@ -500,7 +501,8 @@ def main(argv=None):
                 setattr(a, k, v)
         if "--host-slots" in given and "--host-floor-gb" not in given:
             a.host_floor_gb = 0.0                      # an explicit size is a fixed size
-    mc = MoeConfig(prefetch=a.prefetch, graph_selection=not a.no_graph_selection,
+    mc = MoeConfig(prefetch=a.prefetch, prefetch_profile=a.prefetch_profile,
+                   graph_selection=not a.no_graph_selection,
                    host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
