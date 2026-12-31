@@ -23,8 +23,9 @@ from ..generic.adapters import Dense16, LinCache, Runner, Store
 from ..generic.config import configure
 from ..generic.gguf_load import tensors as gguf_tensors
 from ..generic.weights import W8Q
-from ..caches import make_cache
-from . import gpu, kvstore
+from ..caches import PagePolicy, make_cache
+from .. import kvstore
+from . import gpu
 from .gguf_index import GGUF, ExpertTable
 from .reader import ExpertReader
 from .tiers import Tiers
@@ -126,9 +127,14 @@ class MoeConfig:
     native_reuse_pages: int = 0      # optional replicas per KV head in each native layer
 
     summary_seed: str = "legacy"     # shared_v1 for a basis independent of prefill chunking
-    legacy_scores: bool = True       # reproduce existing full-capacity score reductions when resuming
+    fine_fraction: float | None = None    # full-context fraction refined within selected pages
+    legacy_scores: bool = False       # reproduce existing full-capacity score reductions when resuming
 
     def validate_read(self):
+        if self.fine_fraction is not None and not (
+                self.sparsepage and self.foveakv and self.page_read == "glance" and not self.kv_tier
+                and type(self.fine_fraction) in (int, float) and 0 <= self.fine_fraction <= 1):
+            raise ValueError("fine_fraction requires SparsePage + FoveaKV in RAM and a fraction in [0,1]")
         if self.page_read not in ("glance", "stack"):
             raise ValueError("page_read must be glance or stack")
         if self.native_policy not in ("legacy", "shared_v1") or (self.native_policy != "legacy" and
@@ -167,7 +173,7 @@ class MoeConfig:
         rho = int(round(self.keep * 100))
         if self.sparsepage and self.foveakv:
             if self.page_read == "glance":
-                return f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}" + ("-off" if self.kv_offload else "") + \
+                return f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}" + (f"-fine{100*self.fine_fraction:g}" if self.fine_fraction is not None else "") + ("-off" if self.kv_offload else "") + \
                     (f"-mem{self.mem_cache:g}" if self.kv_mem else "") + \
                     (f"-{self.kv_tier}{self.tier_host:g}" if self.kv_tier else "")
             return f"stack{rho}" + ("-off" if self.kv_offload else "")
@@ -344,48 +350,16 @@ class MoeRunner(Runner):
         self._graphs_ga = None                        # its graphs read the caches being replaced
         self._kv_pcie = self._kv_host = None
         if name != "bf16" and cap > self.mc.exact_read:
-            if name.startswith("sparsepage"):
-                if self.mc.native_reuse_pages >= (cap + 127) // 128:
-                    raise ValueError("native_reuse_pages exceeds the non-sink page capacity")
-                stage, caches = None, {}
-                if self.mc.native_stage_pages:
-                    from ..deps import sparsepage_path
-                    sparsepage_path()
-                    import sparsepage
-                    if not hasattr(sparsepage, "PageStage"):
-                        raise ValueError("native memory mode needs SparsePage host-page support")
-                    # Check the largest selected set before allocating the cache or admitting a write.
-                    import math
-                    from fractions import Fraction
-                    keep = Fraction(str(self.mc.keep)) if self.mc.native_policy == "shared_v1" else self.mc.keep
-                    pages = max(0, (cap - 128) // 128)
-                    selected = math.ceil(keep * pages)
-                    need = min(selected, sparsepage.tokens_per_block(selected * 128, self.Hkv) // 128)
-                    if self.mc.native_stage_pages < need:
-                        raise ValueError(f"native stage needs at least {need} pages for a complete read block")
-                    stage = sparsepage.PageStage(self.Hkv, self.hd, self.mc.native_stage_pages, DEV)
-                for i in self.attn_ids:
-                    c = kvstore.NativePages(self.Hkv, cap, self.hd, self.G, self.mc, DEV, stage=stage)
-                    caches[i] = c
-                    if c.host is not None:
-                        stage = c.host.stage             # one workspace for layers on this stream
-                self.comp = self.stores = caches
-                return
-            if name.startswith("glance"):
-                from ..glance_stack import make_paged_attention
-                mk = lambda: make_paged_attention(
-                    self.Hkv, cap, head_dim=self.hd, group_size=self.G, incremental=True,
-                    legacy_scores=self.mc.legacy_scores, seed_policy=self.mc.summary_seed,
-                    rho=self.mc.keep, heads=self.mc.glance_heads,
-                    cluster_win=self.mc.cluster_win, offload=self.mc.kv_offload,
-                    sbits=self.mc.summary_bits, mem=self.mc.kv_mem,
-                    mem_cache=self.mc.mem_cache, tier=self.mc.kv_tier,
-                    tier_dir=self.mc.tier_dir or None, tier_host=self.mc.tier_host,
-                    tier_margin=self.mc.tier_margin, tier_threads=self.mc.tier_threads)
+            if name.startswith(("sparsepage", "glance")):
+                policy = PagePolicy.from_config(self.mc)
+                self.comp = policy.layers(self.attn_ids, self.Hkv, cap, self.hd, self.G, DEV, incremental=True)
+                if not policy.foveakv:
+                    self.stores = self.comp
+                    return
             else:
-                mk = lambda: make_cache(name, self.Hkv, cap, head_dim=self.hd, group_size=self.G)
-            self.comp = {i: mk() for i in self.attn_ids}
-            if self.mc.kv_mem:
+                self.comp = {i: make_cache(name, self.Hkv, cap, head_dim=self.hd, group_size=self.G)
+                             for i in self.attn_ids}
+            if self.mc.kv_mem and self.mc.fine_fraction is None:
                 self._kv_pcie = torch.zeros(len(self.comp), 4, device=DEV, dtype=torch.int64)
                 self._kv_host = torch.empty_like(self._kv_pcie, device="cpu", pin_memory=True)
                 for j, c in enumerate(self.comp.values()):

@@ -16,7 +16,9 @@ os.environ.setdefault("FOVEAKV_GQA_GROUP", "8")
 os.environ.setdefault("FOVEAKV_HEAD_DIM", "256")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "third_party", "sparsepage", "src"))
 
-Hkv, G, D = 2, 8, 256
+from hgrt.stack import D, G
+
+Hkv = 2
 
 
 def _keys(T, seed=0):

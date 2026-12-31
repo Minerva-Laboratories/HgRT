@@ -140,7 +140,12 @@ class GlanceStack(StackCache):
     def __init__(self, Hkv, Tmax, device="cuda", rho=KEEP, heads="sum", cluster_win=CLUSTER_WIN, offload=False,
                  sbits=SBITS, exact_read=EXACT_READ, *, mem=False, mem_cache=1.5, tier="", tier_dir=None,
                  tier_host=6.0, tier_margin=0.5, tier_threads=4, tier_direct=True, tier_budget=0,
-                 legacy_scores=False, fixed_graph=False, seed_policy="legacy"):
+                 legacy_scores=False, fixed_graph=False, seed_policy="legacy", fine_fraction=None):
+        if fine_fraction is not None:
+            if not V2 or tier or type(fine_fraction) not in (int, float) or not 0 <= fine_fraction <= 1:
+                raise ValueError("progressive refinement requires codec v2, RAM backing and fine_fraction in [0,1]")
+            offload = torch.device(device).type == "cuda"
+        self.fine_fraction = fine_fraction
         if seed_policy not in ("legacy", "shared_v1"):
             raise ValueError("seed_policy must be legacy or shared_v1")
         self.seed_policy = seed_policy
@@ -187,6 +192,11 @@ class GlanceStack(StackCache):
                 setattr(self, nm, self.tier.plane(nm))
             if pinned:
                 torch.cuda.empty_cache()
+        elif mem and fine_fraction is not None:
+            for nm in self.PLANES:
+                t = getattr(self, nm)
+                if t.is_cuda:
+                    setattr(self, nm, torch.zeros(t.shape, dtype=t.dtype, device="cpu", pin_memory=True))
         elif mem:                         # memory mode: every code plane in pinned host memory (written by _encode)
             pin = lambda t: torch.zeros(t.shape, dtype=t.dtype).pin_memory()
             for nm in ("khi", "vhi", "klo", "vlo", "kg8", "vg8"):
@@ -423,7 +433,7 @@ class GlanceStack(StackCache):
             self.keep_contig.add(n // self.cluster_win)
 
     # ---------------------------------------------------------------------------------------- scores
-    def _psc(self, q, npg_live, base_fn, P=None):
+    def _psc(self, q, npg_live, base_fn, P=None, *, with_base=False):
         """q (Hq, D) post-RoPE unscaled -> page scores of pages [0, P) (default: the capacity) into self._scores[:, :P]
         (-inf past npg_live and at page 0)"""
         npg_cap = self._scores.shape[1] if self.legacy_scores else (P or self._scores.shape[1])
@@ -434,9 +444,10 @@ class GlanceStack(StackCache):
         valid = torch.arange(npg_cap, device=self.dev)[None, None] < npg_live
         valid = valid & (torch.arange(npg_cap, device=self.dev) > 0)[None, None]
         est = torch.where(valid, est, torch.full_like(est, -math.inf))
-        sc = aggregate_heads(est, self.heads, base_fn(qs) if self.heads == "sum" else None)
+        base = base_fn(qs) if self.heads == "sum" or self.fine_fraction is not None else None
+        sc = aggregate_heads(est, self.heads, base if self.heads == "sum" else None)
         self._scores[:, :npg_cap].copy_(torch.where(valid[:, 0], sc, torch.full_like(sc, -math.inf)))
-        return self._scores
+        return (self._scores, base) if with_base else self._scores
 
     def _summ(self, P=None):
         """(mu, U) of pages [0, P) as read by the score: fp32, or the s4 codes dequantised"""
@@ -497,13 +508,18 @@ class GlanceStack(StackCache):
         if self.legacy_scores:
             # Preserve the legacy fp32 scale round trip at the streaming eager boundary.
             q = qs.view(self.Hkv * G, D) / self.scale
-        self._psc(q, npg, self._base_eager, npg)
+        _, base_lse = self._psc(q, npg, self._base_eager, npg, with_base=True)
         re.select(self._scores, npg, m, self._sel, None, 0.0, None)
         n_tok = m * BLK
         tpb = fg.tpb_for(n_tok, self.Hkv)
         nb1 = -(-n_tok // tpb)
-        p1 = self._partials(nb1)
-        self._read_selected(qr, n_tok, tpb, p1)
+        if self.fine_fraction is None:
+            p1 = self._partials(nb1)
+            self._read_selected(qr, n_tok, tpb, p1)
+        else:
+            from .progressive import refine
+            p1 = refine(self, qr, self._sel, n_tok, tpb, base_lse)
+            nb1 = p1[0].shape[0]
         kw, vw = self._window()
         nw = kw.shape[1]
         nb2 = -(-nw // 64)
@@ -518,6 +534,9 @@ class GlanceStack(StackCache):
     def attend_ref(self, q):
         sel = torch.topk(self.page_scores(q), self.n_open(), dim=-1).indices
         self.last_sel = sel
+        if self.fine_fraction is not None:
+            from .progressive import reference
+            return reference(self, q, sel)
         K, V = self.dequant()                                            # (n_comp, Hkv, D), original domain
         kt, vt = self._exact()
         qh = (q.float() * self.scale).view(self.Hkv, G, D)
@@ -539,6 +558,10 @@ class GlanceStack(StackCache):
         page_bits = BLK * D * (4 + 8 / D) + 16 * D
         summ = (RK + 1) * (32 * D if self.sbits == 32 else 4 * D + 16) + 32 * (RK + 1)
         per_kv_head = self.n_open() * 2 * page_bits + (npg - 1) * summ
+        if self.fine_fraction is not None:
+            selected = self.n_open() * BLK
+            hot = min(selected, math.ceil(self.fine_fraction * self.n))
+            per_kv_head -= 2 * (selected - hot) * 2 * D
         return (per_kv_head / (2 * D) + 16 * nw) / self.n
 
     # ---------------------------------------------------------------------------------------- graph mode (hgrt.engine)
@@ -554,7 +577,7 @@ class GlanceStack(StackCache):
     @_fp32
     def graph_setup(self, ns_win=4):
         super().graph_setup(ns_win)
-        if self.mem and not hasattr(self, "slot"):
+        if self.mem and self.fine_fraction is None and not hasattr(self, "slot"):
             self._mem_setup()
         self._gP = self.cap // BLK if self.fixed_graph else self._bucket()
         self._scores.fill_(-math.inf)                    # pages past the bucket are never written: never selected
@@ -603,14 +626,20 @@ class GlanceStack(StackCache):
             l0 = torch.einsum("hgd,thd->hgt", qs, self.kfirst.float())
             return torch.logsumexp(torch.cat([l0, lw], -1), -1)
 
-        self._psc(q, self.npg_dev, base, self._gP)
+        _, base_lse = self._psc(q, self.npg_dev, base, self._gP, with_base=True)
         re.select(self._scores, npg_cap, self.m_max, self._sel, self.npg_dev, float(self.rho), self.ntok_dev)
-        self._read_selected(qr, self.m_max * BLK, self.tpb_g, self.p1_g, self.ntok_dev)
+        if self.fine_fraction is None:
+            p1 = self.p1_g
+            self._read_selected(qr, self.m_max * BLK, self.tpb_g, p1, self.ntok_dev)
+        else:
+            from .progressive import refine
+            p1 = refine(self, qr, self._sel, self.m_max * BLK, self.tpb_g, base_lse,
+                        self.ntok_dev, pos + 1)
         ops().dense_attn(q, self.kraw, self.vraw, pos, self.ncomp_dev, *(p[:ns] for p in self.p2_g), None, True,
                          self.scale)
         ops().dense_attn(q, self.kfirst, self.vfirst, self.pos_first, None, *(p[ns:] for p in self.p2_g), None, True,
                          self.scale)
-        re.combine(*self.p1_g, self.nb1_g, *self.p2_g, 2 * ns, self.R, self.out_g)
+        re.combine(*p1, p1[0].shape[0], *self.p2_g, 2 * ns, self.R, self.out_g)
         return self.out_g
 
 
@@ -735,7 +764,7 @@ class StreamingGlanceStack(GlanceStack):
 
     def __init__(self, Hkv, Tmax, device="cuda", rho=KEEP, heads="sum", cluster_win=CLUSTER_WIN,
                  offload=False, sbits=SBITS, mem=False, mem_cache=1.5, tier="", tier_dir=None, tier_host=6.0,
-                 tier_margin=0.5, tier_threads=4, tier_direct=True, tier_budget=0, *, legacy_scores=True, seed_policy="legacy"):
+                 tier_margin=0.5, tier_threads=4, tier_direct=True, tier_budget=0, *, legacy_scores=True, seed_policy="legacy", fine_fraction=None):
         if not V2:
             raise ValueError("incremental prefill needs FoveaKV codec v2")
         # The incremental engine owns the exact short-prompt store.
@@ -743,7 +772,7 @@ class StreamingGlanceStack(GlanceStack):
                          mem=mem, mem_cache=mem_cache, tier=tier, tier_dir=tier_dir, tier_host=tier_host,
                          tier_margin=tier_margin, tier_threads=tier_threads, tier_direct=tier_direct,
                          tier_budget=tier_budget,
-                         legacy_scores=legacy_scores, fixed_graph=True, seed_policy=seed_policy)
+                         legacy_scores=legacy_scores, fixed_graph=True, seed_policy=seed_policy, fine_fraction=fine_fraction)
         self.reset_glance()
 
     def _retain(self, a, b, kx, vx):
@@ -867,22 +896,29 @@ def make_glance(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=Non
     """glance<keep%>[-sum|-max][-c<cluster_win>][-s<summary bits>][-x<exact_read>][-off][-shared][-legacy_scores], e.g. glance20 (the final
     read: keep 0.2, 'sum' rule, clustered windows of 16384, fp32 summaries, exact to 1024 tokens), glance20-s4,
     glance20-c0 (contiguous pages), glance20-max. Also reads the MoE engine's names (glance20-sum-c16384-s32)."""
+    from .caches import PagePolicy
+
     parts = name.split("-")
-    rho = int(parts[0][len("glance"):] or round(KEEP * 100)) / 100
-    kw = dict(heads="sum", cluster_win=CLUSTER_WIN, sbits=SBITS, exact_read=EXACT_READ, offload=False)
+    kw = dict(keep=float(parts[0][len("glance"):] or round(KEEP * 100)) / 100)
     for p in parts[1:]:
         if p in ("sum", "max"):
-            kw["heads"] = p
+            kw["glance_heads"] = p
         elif p == "shared":
-            kw["seed_policy"] = "shared_v1"
+            kw["summary_seed"] = "shared_v1"
         elif p == "legacy_scores":
             kw["legacy_scores"] = True
+        elif p.startswith("mem"):
+            kw["kv_mem"] = True
+            if p[3:]:
+                kw["mem_cache"] = float(p[3:])
+        elif p.startswith("fine"):
+            kw["fine_fraction"] = float(p[4:]) / 100
         elif p == "off":
-            kw["offload"] = True
+            kw["kv_offload"] = True
         elif p[:1] in "csx" and p[1:].isdigit():
-            kw[{"c": "cluster_win", "s": "sbits", "x": "exact_read"}[p[0]]] = int(p[1:])
+            kw[{"c": "cluster_win", "s": "summary_bits", "x": "exact_read"}[p[0]]] = int(p[1:])
         else:
             raise ValueError(f"glance cache name {name!r}: unknown part {p!r}")
-    c = make_paged_attention(Hkv, Tmax, device, head_dim=head_dim, group_size=group_size, rho=rho, **kw)
+    c = PagePolicy(**kw).build(Hkv, Tmax, head_dim, group_size, device)
     c.use_kernel = os.environ.get("HGRT_STACK_KERNEL", "1") == "1"
     return c

@@ -13,6 +13,9 @@ SPW = os.environ.get("SPARSEPAGE_WORK", "") + "/src/sparsepage/summaries.py"    
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "third_party", "sparsepage", "src"))
 
 
+from hgrt.stack import D, G
+
+
 def _reference():
     import importlib.util
     spec = importlib.util.spec_from_file_location("spw_summaries", SPW)
@@ -35,29 +38,29 @@ def test_summaries_and_max_rule_match_reference():
     ref = _reference()
     from hgrt.moe.glance_stack import summarize
     torch.manual_seed(0)
-    k = torch.randn(6 * 128, 2, 256)
+    k = torch.randn(6 * 128, 2, D)
     mu, U, lr = summarize(k)
     s = ref.summarize(k, rk=8, bounds=False, gs=True)
     assert torch.allclose(mu, s["mu"], atol=1e-5) and torch.allclose(lr, s["lamres"], rtol=1e-4, atol=1e-5)
     c = _cache(heads="max", cluster_win=0)
     c.smu[:, :6], c.U[:, :6], c.lamres[:, :6] = mu, U, lr
-    q = torch.randn(16, 256)
+    q = torch.randn(2 * G, D)
     sc = c._psc(q, 6, None)[:, :6]
-    want = ref.final_scores((q * 256 ** -0.5).view(2, 8, 256), mu, U, lr, heads="max")
+    want = ref.final_scores((q * D ** -0.5).view(2, G, D), mu, U, lr, heads="max")
     assert torch.allclose(sc[:, 1:], want[:, 1:], rtol=1e-4, atol=1e-4) and torch.isinf(sc[:, 0]).all()
 
 
 def test_sum_rule_formula():
     from hgrt.moe.glance_stack import summarize
     torch.manual_seed(1)
-    k = torch.randn(6 * 128, 2, 256)
+    k = torch.randn(6 * 128, 2, D)
     mu, U, lr = summarize(k)
     c = _cache(heads="sum", cluster_win=0)
     c.smu[:, :6], c.U[:, :6], c.lamres[:, :6] = mu, U, lr
-    q = torch.randn(16, 256)
-    base = torch.randn(2, 8)
+    q = torch.randn(2 * G, D)
+    base = torch.randn(2, G)
     sc = c._psc(q, 6, lambda qs: base)[:, :6]
-    qs = (q * 256 ** -0.5).view(2, 8, 256).double()
+    qs = (q * D ** -0.5).view(2, G, D).double()
     y = torch.einsum("hgd,hprd->hgpr", qs, U.double())
     est = torch.einsum("hgd,hpd->hgp", qs, mu.double()) + 0.5 * ((lr[..., :8].double()[:, None] * y * y).sum(-1)
                                                                + lr[..., 8].double()[:, None] * ((qs * qs).sum(-1)[..., None] - (y * y).sum(-1)))
@@ -73,9 +76,9 @@ def test_cluster_segments():
     torch.manual_seed(2)
     c = _cache(heads="sum", cluster_win=1024)
     T = 2048
-    k = torch.randn(T, 2, 256).bfloat16().float()             # the engine's keys are bf16
-    v = torch.randn(T, 2, 256).bfloat16().float()
-    c.observe_q(torch.randn(16, T, 256), 0)
+    k = torch.randn(T, 2, D).bfloat16().float()             # the engine's keys are bf16
+    v = torch.randn(T, 2, D).bfloat16().float()
+    c.observe_q(torch.randn(2 * G, T, D), 0)
     c.pin_contiguous(1536)
     for a in range(0, T, 128):
         c.raw0 = c.n_comp = max(0, a - 128)
@@ -87,7 +90,7 @@ def test_cluster_segments():
     assert c.segs == [(128, 1152), (1152, 1536), (1536, 1920)]
     perm = c.perm[128]
     assert sorted(perm[0].tolist()) == list(range(1024))
-    mu_ref = k[128:1152, 0][perm[0]].view(-1, 128, 256).mean(1)
+    mu_ref = k[128:1152, 0][perm[0]].view(-1, 128, D).mean(1)
     mu, _ = c._summ()
     assert torch.allclose(mu[0, 1:9], mu_ref, atol=1e-5)
     assert c.rollback_ok(1152) and c.rollback_ok(1536) and not c.rollback_ok(500) and c.rollback_ok(2000)
@@ -100,9 +103,9 @@ def test_short_prompt_is_clustered():
     torch.manual_seed(3)
     c = _cache(heads="sum", cluster_win=16384)
     T = 1024
-    k = torch.randn(T, 2, 256).bfloat16().float()
-    v = torch.randn(T, 2, 256).bfloat16().float()
-    c.observe_q(torch.randn(16, T, 256), 0)
+    k = torch.randn(T, 2, D).bfloat16().float()
+    v = torch.randn(T, 2, D).bfloat16().float()
+    c.observe_q(torch.randn(2 * G, T, D), 0)
     for a in range(0, T, 128):
         c.raw0 = c.n_comp = max(0, a - 128)
         c._encode(a, a + 128, k[a:a + 128], v[a:a + 128])
@@ -117,7 +120,7 @@ def test_s4_summaries_are_glance_qsym():
     from hgrt import glance_mla as gm
     from hgrt.moe.glance_stack import summarize
     torch.manual_seed(3)
-    k = torch.randn(4 * 128, 2, 256)
+    k = torch.randn(4 * 128, 2, D)
     c4 = _cache(heads="sum", cluster_win=0, sbits=4)
     c4._encode(0, 512, k, k, hold=False)
     mu, U = c4._summ()
@@ -128,8 +131,8 @@ def test_s4_summaries_are_glance_qsym():
     assert torch.allclose(got, want, atol=1e-6)
     c32 = _cache(heads="sum", cluster_win=0)
     c32._encode(0, 512, k, k, hold=False)
-    q = torch.randn(16, 256)
-    b = torch.zeros(2, 8)
+    q = torch.randn(2 * G, D)
+    b = torch.zeros(2, G)
     s4, s32 = c4._psc(q, 4, lambda qs: b)[:, 1:4], c32._psc(q, 4, lambda qs: b)[:, 1:4]
     assert (s4 - s32).abs().max() < 0.05
 
@@ -141,9 +144,9 @@ def test_dump_restore_keeps_segments():
     torch.manual_seed(4)
     a, b = _cache(heads="sum", cluster_win=512), _cache(heads="sum", cluster_win=512)
     T = 1536
-    k = torch.randn(T, 2, 256).bfloat16().float()
-    v = torch.randn(T, 2, 256).bfloat16().float()
-    a.observe_q(torch.randn(16, T, 256), 0)
+    k = torch.randn(T, 2, D).bfloat16().float()
+    v = torch.randn(T, 2, D).bfloat16().float()
+    a.observe_q(torch.randn(2 * G, T, D), 0)
     for s in range(0, T, 128):
         a.raw0 = a.n_comp = max(0, s - 128)
         a._encode(s, s + 128, k[s:s + 128], v[s:s + 128])
@@ -165,9 +168,9 @@ def test_dump_restore_then_decode_is_bit_exact():
     import io
 
     def keys(T, g):
-        mu = torch.randn(-(-T // 128), 1, 2, 256, generator=g) * 0.8
-        return (torch.randn(mu.shape[0], 128, 2, 256, generator=g) + mu).reshape(-1, 2, 256)[:T].transpose(0, 1), \
-            torch.randn(2, T, 256, generator=g)
+        mu = torch.randn(-(-T // 128), 1, 2, D, generator=g) * 0.8
+        return (torch.randn(mu.shape[0], 128, 2, D, generator=g) + mu).reshape(-1, 2, D)[:T].transpose(0, 1), \
+            torch.randn(2, T, D, generator=g)
 
     def state(c):
         return {n: (x.clone() if isinstance(x, torch.Tensor) else x) for n, x in vars(c).items()
@@ -183,14 +186,14 @@ def test_dump_restore_then_decode_is_bit_exact():
     c = GlanceStack(2, 8192, device="cpu", rho=0.2, cluster_win=1024)
     k, v = keys(3000, g)
     for a, b in ((0, 1100), (1100, 3000)):
-        c.observe_q(torch.randn(16, b - a, 256, generator=g), a)
+        c.observe_q(torch.randn(2 * G, b - a, D, generator=g), a)
         kvstore.append_rows(c, k[:, a:b], v[:, a:b])
         c.end_prefill()
     assert c.segs and c.held
     buf = io.BytesIO()
     torch.save(kvstore.dump(c), buf)
     s0 = state(c)
-    steps = [(torch.randn(16, 256, generator=g), torch.randn(1, 2, 256, generator=g), torch.randn(1, 2, 256, generator=g))
+    steps = [(torch.randn(2 * G, D, generator=g), torch.randn(1, 2, D, generator=g), torch.randn(1, 2, D, generator=g))
              for _ in range(300)]
 
     def run(c):
@@ -216,9 +219,9 @@ def test_rollback_cuts_held_at_compressed_length():
     torch.manual_seed(5)
     c = _cache(heads="sum", cluster_win=16384)
     T = 1536
-    k = torch.randn(T, 2, 256).bfloat16().float()
-    v = torch.randn(T, 2, 256).bfloat16().float()
-    c.observe_q(torch.randn(16, T, 256), 0)
+    k = torch.randn(T, 2, D).bfloat16().float()
+    v = torch.randn(T, 2, D).bfloat16().float()
+    c.observe_q(torch.randn(2 * G, T, D), 0)
 
     def enc(a0, a1):
         for a in range(a0, a1, 128):

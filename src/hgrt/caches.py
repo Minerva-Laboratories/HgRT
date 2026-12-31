@@ -3,6 +3,8 @@ stack* (hgrt.stack: the older SparsePage read, kept for A/B), dyn<k>-graph (Fove
 hgrt.dyn; dyn<k>-gread: the same with attend() replaying the graph read),
 sparsepage<keep%>-final (native bf16, rank 8), sparsepage<keep%> (legacy OLD_READ), anything else a FoveaKV scheme
 (bf16, bf16-kernel, gs2, gs4, dyn5, dyn10, quest5, kivi2, ...; see FoveaKV gpu/foveakv_gpu.make)."""
+from dataclasses import dataclass, fields
+
 from .deps import foveakv_gpu, sparsepage_path
 
 
@@ -51,7 +53,96 @@ def make_native_pages(Hkv, Tmax, device, head_dim, group_size, keep, *, final=Tr
     return SparsePageCache(Hkv, Tmax, head_dim=head_dim, rho=keep, device=device, **kw)
 
 
+@dataclass(frozen=True)
+class PagePolicy:
+    """One storage and read policy for whole prompts and appendable sessions."""
+
+    keep: float = 0.2
+    foveakv: bool = True
+    page_read: str = "glance"
+    glance_heads: str = "sum"
+    summary_bits: int = 32
+    cluster_win: int = 16384
+    exact_read: int = 1024
+    summary_seed: str = "legacy"
+    legacy_scores: bool = False
+    fine_fraction: float | None = None
+    kv_mem: bool = False
+    kv_offload: bool = False
+    mem_cache: float = 1.5
+    native_policy: str = "legacy"
+    native_stage_pages: int = 0
+    native_reuse_pages: int = 0
+    kv_tier: str = ""
+    tier_dir: str = ""
+    tier_host: float = 6.0
+    tier_margin: float = 0.5
+    tier_threads: int = 4
+
+    @classmethod
+    def from_config(cls, config):
+        return cls(**{f.name: getattr(config, f.name) for f in fields(cls)})
+
+    def _stage(self, Hkv, cap, head_dim, device):
+        if self.native_reuse_pages >= (cap + 127) // 128:
+            raise ValueError("native_reuse_pages exceeds the non-sink page capacity")
+        stage = None
+        if self.native_stage_pages:
+            from .deps import sparsepage_path
+            sparsepage_path()
+            import sparsepage
+            if not hasattr(sparsepage, "PageStage"):
+                raise ValueError("native memory mode needs SparsePage host-page support")
+            # Check the largest selected set before allocating the cache or admitting a write.
+            import math
+            from fractions import Fraction
+            keep = Fraction(str(self.keep)) if self.native_policy == "shared_v1" else self.keep
+            pages = max(0, (cap - 128) // 128)
+            selected = math.ceil(keep * pages)
+            need = min(selected, sparsepage.tokens_per_block(selected * 128, Hkv) // 128)
+            if self.native_stage_pages < need:
+                raise ValueError(f"native stage needs at least {need} pages for a complete read block")
+            stage = sparsepage.PageStage(Hkv, head_dim, self.native_stage_pages, device)
+        return stage
+
+    def layers(self, ids, Hkv, cap, head_dim, group_size, device, *, incremental=False):
+        stage = None if self.foveakv else self._stage(Hkv, cap, head_dim, device)
+        layers = {}
+        for i in ids:
+            c = self.build(Hkv, cap, head_dim, group_size, device, incremental=incremental, stage=stage)
+            layers[i] = c
+            if self.kv_mem and not self.foveakv:
+                stage = (c.host if incremental else c._host).stage
+        return layers
+
+    def build(self, Hkv, cap, head_dim, group_size, device, *, incremental=False, stage=None):
+        if not self.foveakv:
+            if self.fine_fraction is not None or self.kv_offload or self.kv_tier:
+                raise ValueError("native pages have no FoveaKV planes")
+            if incremental:
+                from .native import NativePages
+                return NativePages(Hkv, cap, head_dim, group_size, self, device, stage=stage)
+            return self.native(Hkv, cap, head_dim, group_size, device, stage)
+        from .glance_stack import make_paged_attention
+        return make_paged_attention(
+            Hkv, cap, device, head_dim=head_dim, group_size=group_size, incremental=incremental,
+            legacy_scores=self.legacy_scores, seed_policy=self.summary_seed, fine_fraction=self.fine_fraction,
+            rho=self.keep, heads=self.glance_heads, cluster_win=self.cluster_win, offload=self.kv_offload,
+            sbits=self.summary_bits, mem=self.kv_mem, mem_cache=self.mem_cache, tier=self.kv_tier,
+            tier_dir=self.tier_dir or None, tier_host=self.tier_host, tier_margin=self.tier_margin,
+            tier_threads=self.tier_threads, **({} if incremental else {"exact_read": self.exact_read}))
+
+    def native(self, Hkv, cap, head_dim, group_size, device, stage=None):
+        return make_native_pages(
+            Hkv, cap, device, head_dim, group_size, self.keep, final=self.page_read == "glance",
+            heads=self.glance_heads, summary_bits=self.summary_bits, cluster_win=self.cluster_win,
+            exact_read=self.exact_read, policy=self.native_policy, memory=self.kv_mem,
+            stage=stage, reuse_pages=self.native_reuse_pages)
+
+
 def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None):
+    if isinstance(name, PagePolicy):
+        return name.layers([0], Hkv, Tmax, head_dim, group_size, device)[0]
     if name.startswith("glance"):
         from .glance_stack import make_glance
         return make_glance(name, Hkv, Tmax, device, head_dim=head_dim, group_size=group_size)
@@ -69,6 +160,9 @@ def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None
             fg = foveakv_gpu()
             head_dim = fg.D if head_dim is None else head_dim
             group_size = fg.G if group_size is None else group_size
+        if var in ("final", "final-mem"):
+            policy = PagePolicy(keep=int(base[len("sparsepage"):]) / 100, foveakv=False, kv_mem=var.endswith("-mem"))
+            return policy.build(Hkv, Tmax, head_dim, group_size, device)
         return make_native_pages(Hkv, Tmax, device, head_dim, group_size, int(base[len("sparsepage"):]) / 100,
                                  final=var == "final", variant=var)
     return foveakv_gpu().make(name, Hkv, Tmax)
