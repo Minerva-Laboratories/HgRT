@@ -11,6 +11,9 @@ def test_nested_graph():
     torch.manual_seed(317)
     n = 2045
     k, v = torch.randn(2, n+8, 2, D, device="cuda", dtype=torch.bfloat16)
+    # Distinguish block means even when selected pages change order.
+    offsets = torch.arange(n+8, device="cuda") // 128
+    v.add_((offsets[:, None, None] % 5 - 2).to(v.dtype))
     q = torch.randn(2*G, D, device="cuda")
     for inc, mem, bits, keep in [(False, True, (2,2,2), .2), (True, False, (4,2), .75),
                                  (True, True, (1,2,3,2), 1.), (False, False, (4,4), .2)]:

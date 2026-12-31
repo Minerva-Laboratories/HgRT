@@ -13,8 +13,24 @@ struct Stage {
     const float *grid, *lut, *q;
     Byte *prefix, *level;
     float *logits, *rows;
-    int n, slots, capacity, width, index, stride, group, staged;
+    short *selected_gain;
+    half *selected_mean;
+    int n, slots, capacity, width, index, stride, group, staged, compact;
 };
+
+// Both producers issue complete, page-aligned tiles (standalone can end
+// in a partial tile). Stage gains and means only for the live selection.
+// The scratch is shared across promotions and query heads for this read.
+__global__ void metadata(Stage p, int dim) {
+    const int start = blockIdx.x * 128;
+    const int n = min(128, (p.live ? *p.live : p.slots) - start);
+    if (n <= 0) return;
+    const int dst = blockIdx.y * p.slots + start;
+    const int src = blockIdx.y * p.capacity + p.ids[dst];
+    const int lane = threadIdx.x;
+    if (lane < n) p.selected_gain[dst+lane] = p.gain[src+lane];
+    p.selected_mean[size_t(dst/128)*dim+lane] = p.mean[size_t(src/128)*dim+lane];
+}
 
 template<int D, bool KEY>
 __global__ void promote(Stage p) {
@@ -28,6 +44,7 @@ __global__ void promote(Stage p) {
     int logical = h * p.slots + col;
     int token = p.ids[logical];
     int physical = h * p.capacity + token;
+    int meta = p.compact ? logical : physical;
     auto src = p.plane + size_t(p.staged ? rank : physical) * p.width * lanes + lane;
     auto dst = reinterpret_cast<uint2 *>(p.prefix + size_t(logical) * D) + lane;
     union { uint2 pair; Byte codes[8]; } data;
@@ -41,8 +58,8 @@ __global__ void promote(Stage p) {
     *dst = data.pair;
     if (p.rows) {
         // Match the two fp32 reconstruction operations before cuBLAS.
-        float g = p.grid[h * p.stride + p.gain[physical]];
-        const half *mu = p.mean + size_t(physical / 128) * D + lane * 8;
+        float g = p.grid[h * p.stride + p.gain[meta]];
+        const half *mu = p.mean + size_t(meta / 128) * D + lane * 8;
         float *row = p.rows + size_t(KEY ? rank : logical) * D + lane * 8;
         #pragma unroll
         for (int j=0; j<8; ++j)
@@ -53,8 +70,8 @@ __global__ void promote(Stage p) {
         if (!lane) p.level[logical] = p.index;
         return;
     }
-    float g = p.grid[h * p.stride + p.gain[physical]];
-    const half *mu = p.mean + size_t(physical / 128) * D + lane * 8;
+    float g = p.grid[h * p.stride + p.gain[meta]];
+    const half *mu = p.mean + size_t(meta / 128) * D + lane * 8;
     float key[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j)
@@ -78,32 +95,36 @@ template<int D>
 __global__ void values(Stage p, const float *weights, float *out) {
     constexpr int tile = 128;
     __shared__ float scale[tile], weight[tile];
-    __shared__ int page[tile], base[tile];
+    __shared__ int base[tile];
     int x = threadIdx.x, a = blockIdx.y, h = a / p.group;
     int start = blockIdx.x * tile;
     int n = min(tile, (p.live ? *p.live : p.slots) - start);
     int offset = h * p.slots + start;
+    int first = n <= 0 ? 0 : (p.compact ? offset : h*p.capacity+p.ids[offset]);
+    float mu = n <= 0 ? 0.f : __half2float(p.mean[size_t(first/128)*D+x]);
     if (x < n) {
-        int physical = h * p.capacity + p.ids[offset+x];
-        page[x] = physical / 128;
+        int meta = first + x;
         base[x] = int(p.level[offset+x]) * 256;
         weight[x] = weights[a * p.slots + start+x];
-        scale[x] = p.grid[h * p.stride + p.gain[physical]];
+        scale[x] = p.grid[h * p.stride + p.gain[meta]];
     }
     __syncthreads();
     float acc = 0;
     for (int j = 0; j < n; ++j) {
         int idx = p.prefix[size_t(offset+j) * D + x];
-        float v = fmaf(scale[j], p.lut[base[j]+idx], __half2float(p.mean[size_t(page[j])*D+x]));
+        float v = fmaf(scale[j], p.lut[base[j]+idx], mu);
         acc = fmaf(weight[j], v, acc);
     }
     out[(size_t(blockIdx.x) * gridDim.y + a)*D + x] = acc;
 }
 
-extern "C" int nested_launch(const Stage *p, int heads, int dim, int op,
+extern "C" int nested_launch_v2(const Stage *p, int heads, int dim, int op,
                               const float *weights, float *out, cudaStream_t s) {
     if (dim != 128 && dim != 256) return cudaErrorInvalidValue;
-    if (op == 2) {
+    if (op == 3) {
+        dim3 grid((p->slots+127)/128, heads);
+        metadata<<<grid,dim,0,s>>>(*p,dim);
+    } else if (op == 2) {
         dim3 grid((p->slots+127)/128, heads*p->group);
         if (dim == 128) values<128><<<grid,128,0,s>>>(*p,weights,out);
         else values<256><<<grid,256,0,s>>>(*p,weights,out);

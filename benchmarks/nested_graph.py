@@ -4,6 +4,7 @@ Pass cache names as separate arguments. A replay overwrites the same final
 position with the same KV. Report reproducibility and reference error separately.
 """
 import argparse
+import hashlib
 import json
 import statistics
 
@@ -66,6 +67,7 @@ def main(argv=None):
         assert torch.equal(out, direct)
         times = [a.elapsed_time(b)*1000 for a, b in zip(events, events[1:])]
         print(json.dumps(dict(scheme=scheme, context=n, heads=h, group=G, dim=D,
+                              graph_sha256=hashlib.sha256(out.cpu().numpy().tobytes()).hexdigest(),
                               bits=cache.plan.bits, fractions=cache.plan.fractions,
                               placement=cache.plan.placement, replays=args.replays,
                               median_us=statistics.median(times), fixed_exact=torch.equal(ref, fixed),

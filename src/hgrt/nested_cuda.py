@@ -9,8 +9,8 @@ import torch
 
 class Stage(ct.Structure):
     _fields_ = [(s, ct.c_void_p) for s in
-                "plane ids order live gain mean grid lut q prefix level logits rows".split()] + [
-                    (s, ct.c_int) for s in "n slots capacity width index stride group staged".split()]
+                "plane ids order live gain mean grid lut q prefix level logits rows selected_gain selected_mean".split()] + [
+                    (s, ct.c_int) for s in "n slots capacity width index stride group staged compact".split()]
 
 
 @lru_cache(None)
@@ -24,7 +24,7 @@ def extension():
                 build_directory=str(dst), is_python_module=False,
                 extra_cuda_cflags=["-O3", "-allow-unsupported-compiler"])
     lib = ct.CDLL(path)
-    fn = lib.nested_launch
+    fn = lib.nested_launch_v2
     fn.argtypes = [ct.POINTER(Stage), ct.c_int, ct.c_int, ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p]
     fn.restype = ct.c_int
     fn.archive = lib.nested_archive
@@ -63,6 +63,15 @@ def decode(c, qr, ids, exact_lse, live=None, length=None, window=None):
         if status:
             raise RuntimeError(f"nested CUDA pass {op} returned {status}")
 
+    # A padded graph may have more slots than live tokens. The metadata
+    # kernel checks the device count before dereferencing any page ID.
+    compact = window is None and not c.kg8.is_cuda and slots % 128 == 0
+    if compact:
+        gains = torch.empty((h, slots), device=device, dtype=torch.int16)
+        means = torch.empty((h, slots//128, D), device=device, dtype=torch.float16)
+        p.selected_gain, p.selected_mean = pointer(gains), pointer(means)
+        p.compact = 1
+
     def promote(name, i, active, count):
         plane = c.planes[name+str(i)]
         p.staged = c.plan.placement[i] == "nvme"
@@ -74,6 +83,10 @@ def decode(c, qr, ids, exact_lse, live=None, length=None, window=None):
         p.order, p.live = pointer(active), pointer(count)
         p.n = slots if active is None else active.size(1)
         p.gain, p.mean = pointer(getattr(c, name+"g8")), pointer(getattr(c, name+"mu"))
+        if compact:
+            if i == 0:
+                launch(3)
+            p.gain, p.mean = p.selected_gain, p.selected_mean
         p.grid, p.lut = pointer(c.glut[name]), pointer(c.level_luts[name+str(i)])
         launch(int(name == "v"))
 
