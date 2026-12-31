@@ -172,7 +172,10 @@ def test_forget_and_snapshot(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------- GlanceStack
-Hkv, G, D = 2, 8, 256
+# Other tests may have initialized the process-wide codec before this module.
+from hgrt.stack import D, G
+
+Hkv = 2
 
 
 def _keys(T, seed=0):
