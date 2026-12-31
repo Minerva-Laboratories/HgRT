@@ -74,7 +74,7 @@ class MoeConfig:
     host_max: int = 72
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "lfuh"        # default since the 2026-12-27 decode gate (32 host slots, 4 prompts, same tokens):
-    prefetch: int = 4                # predicted experts per layer
+    prefetch: int | str = 4                # predicted experts per layer
                                      # (next layer's predicted experts read ahead; 0 = off)
     host_decay: float = 0.99         # host_policy "lfuh" (LFU with history): decay per token
     cancel_prefetch: bool = True     # prefetches no token used are cancelled while still queued (never read)
@@ -139,8 +139,8 @@ class MoeConfig:
 
     def validate_read(self):
         PagePolicy.from_config(self).validate(sparsepage=self.sparsepage)
-        if type(self.prefetch) is not int or self.prefetch < 0:
-            raise ValueError("prefetch must be a nonnegative integer")
+        if self.prefetch != "auto" and (type(self.prefetch) is not int or self.prefetch < 0):
+            raise ValueError("prefetch must be auto or a nonnegative integer")
         if self.pf_reuse_bytes < 0:
             raise ValueError("negative prefill reuse budget")
         if min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
@@ -285,6 +285,14 @@ class MoeRunner(Runner):
         self.Hkv = getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
         self.G = cfg.num_attention_heads // self.Hkv
         self.topk = cfg.num_experts_per_tok
+        self.prefetch_tuner = None
+        if self.mc.prefetch == "auto":
+            from dataclasses import replace
+            from .tuning import PrefetchTuner
+            self.prefetch_tuner = PrefetchTuner(self.topk)
+            # Keep graph predictions enabled at a fixed shape. Verification
+            # paths use a numeric width, independent of the single-token trials.
+            self.mc = replace(self.mc, prefetch=self.prefetch_tuner.width)
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_rotary_pos_emb
         self.rope, self.mrope, self.l4 = apply_rotary_pos_emb, True, None
         self.emb = Embedding(self.g)
@@ -883,7 +891,8 @@ class MoeRunner(Runner):
         b["pos"].fill_(pos)
         stream = torch.cuda.current_stream()
         tm = self.timing
-        t = time.perf_counter()
+        tuner = self.prefetch_tuner
+        t = started = time.perf_counter()
         if self.ga:
             for c in self.comp.values():
                 c.pre_step()
@@ -907,6 +916,11 @@ class MoeRunner(Runner):
         t2 = time.perf_counter()
         tm["gpu_s"] += t1 - t
         tm["lm_s"] = tm.get("lm_s", 0.0) + t2 - t1
+        if tuner is not None and not tuner.done:
+            tuner.observe(t2 - started)
+            tiers.n_prefetch = tuner.width
+            if tuner.done:
+                print(f"HgRT selected expert prefetch {tuner.width}", file=sys.stderr)
         return lg
 
     def generate(self, snap, max_new=64, stops=(), logits=None):

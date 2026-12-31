@@ -449,8 +449,8 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=None, help="--chat")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
-    ap.add_argument("--prefetch", type=int, default=MoeConfig.prefetch,
-                    help="expert predictions per layer, zero disables prefetch")
+    ap.add_argument("--prefetch", type=lambda x: x if x == "auto" else int(x), default=MoeConfig.prefetch,
+                    help="experts per layer, auto calibrates on decode tokens, zero disables prefetch")
     ap.add_argument("--no-graph-selection", action="store_true", help="disable captured page ranking")
     ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
     ap.add_argument("--summary-seed", choices=["legacy", "shared_v1"], default="legacy")
