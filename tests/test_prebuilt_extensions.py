@@ -16,6 +16,8 @@ def test_prebuilt_only_rejects_stale_builds(tmp_path, monkeypatch, cause):
         so.write_text("")
     (tmp_path / "build.ninja").write_text("-O2" if cause == "flags" else "-O3")
     if cause == "lock":
+        from torch.utils import cpp_extension
+        monkeypatch.delattr(cpp_extension, "FileLock", raising=False)
         (tmp_path / "lock").touch()
     if cause == "newer":
         t = so.stat().st_mtime + 10
@@ -36,3 +38,16 @@ def test_prebuilt_only_loads_matching_extension(tmp_path, monkeypatch):
     module = object()
     monkeypatch.setitem(ext_load.sys.modules, "checked", module)
     assert ext_load.load("checked", [str(src)], str(tmp_path), extra_cuda_cflags=["-O3"]) is module
+
+
+def test_advisory_lock(tmp_path, monkeypatch):
+    import fcntl
+    from torch.utils import cpp_extension
+    monkeypatch.setattr(cpp_extension, "FileLock", object, raising=False)
+    path = tmp_path / "lock"
+    with path.open("wb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="busy"):
+            ext_load.check_build_lock("busy", tmp_path)
+    ext_load.check_build_lock("ready", tmp_path)
+    assert path.exists()

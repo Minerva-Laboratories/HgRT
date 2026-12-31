@@ -18,8 +18,6 @@ def extension():
     from .ext_load import load
     dst = Path(os.environ.get("HGRT_BUILD_DIR", "~/.cache/hgrt")).expanduser() / "nested"
     dst.mkdir(parents=True, exist_ok=True)
-    if (dst / "lock").exists():
-        raise RuntimeError(f"nested build lock in {dst}")
     path = load("hgrt_nested", [str(Path(__file__).parent / "csrc/nested.cu")],
                 build_directory=str(dst), is_python_module=False,
                 extra_cuda_cflags=["-O3", "-allow-unsupported-compiler"])

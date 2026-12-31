@@ -1,11 +1,4 @@
-"""Load a JIT-built CUDA/C++ extension without the JIT file baton when its .so is current.
-
-torch.utils.cpp_extension.load() takes a FileBaton (build_directory/lock) on every call, even when nothing needs
-building; a process killed while holding it leaves the lock and every later load waits on it forever (2026-12-27:
-a 32K job hung 78 min in file_baton.wait on build/w8/lock, the .so built hours before).  Here the .so is imported
-directly (importlib) when it is current: it exists, build.ninja exists and carries every requested extra flag, and the
-.so is newer than the sources and the headers next to them.  Otherwise (or HGRT_EXT_JIT=1) it falls back to load().
-"""
+"""Load current CUDA extensions directly and fail fast on occupied build locks."""
 import glob
 import importlib.util
 import os
@@ -36,11 +29,29 @@ def current(name, sources, build_directory, **kw):
     return all(f in text for f in flags)
 
 
+def check_build_lock(name, build_directory):
+    """Old PyTorch uses a sentinel. New Linux builds leave an advisory lock file."""
+    path = os.path.join(build_directory, "lock")
+    if not os.path.exists(path):
+        return
+    from torch.utils import cpp_extension
+    if hasattr(cpp_extension, "FileLock") and sys.platform == "linux":
+        import fcntl
+        try:
+            with open(path, "rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise RuntimeError(f"{name}: build lock unavailable in {build_directory}") from exc
+    raise RuntimeError(f"{name}: lock present in {build_directory}, verify the build before loading")
+
+
 def load(name, sources, build_directory, **kw):
     """HGRT_EXT_PREBUILT_ONLY=1 forbids building an extension during a model run."""
     strict = os.environ.get("HGRT_EXT_PREBUILT_ONLY") == "1"
-    if strict and os.path.exists(os.path.join(build_directory, "lock")):
-        raise RuntimeError(f"{name}: lock present in {build_directory}, verify the build before loading")
+    check_build_lock(name, build_directory)
     if os.environ.get("HGRT_EXT_JIT") != "1" and current(name, sources, build_directory, **kw):
         import torch  # noqa: F401  (the extension links against libtorch)
         so = os.path.join(build_directory, name + ".so")
