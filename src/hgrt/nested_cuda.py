@@ -9,7 +9,7 @@ import torch
 
 class Stage(ct.Structure):
     _fields_ = [(s, ct.c_void_p) for s in
-                "plane ids order live gain mean grid lut q prefix level logits".split()] + [
+                "plane ids order live gain mean grid lut q prefix level logits rows".split()] + [
                     (s, ct.c_int) for s in "n slots capacity width index stride group staged".split()]
 
 
@@ -41,7 +41,7 @@ def pointer(t):
     return t.data_ptr()
 
 
-def decode(c, qr, ids, exact_lse, live=None, length=None):
+def decode(c, qr, ids, exact_lse, live=None, length=None, window=None):
     """Keep addresses, lengths, and ranking on device across graph replays."""
     from .stack import D, G
     fn = extension()
@@ -77,33 +77,62 @@ def decode(c, qr, ids, exact_lse, live=None, length=None):
         p.grid, p.lut = pointer(c.glut[name]), pointer(c.level_luts[name+str(i)])
         launch(int(name == "v"))
 
+    if window is not None:
+        # Fixed extents let the CUDA GEMMs and the softmax follow the exact
+        # reference layout. K/V share the same transient row workspace.
+        if live is not None:
+            raise ValueError("fixed-size CUDA reduction requires concrete lengths")
+        exact, v = window
+        rows = qr.new_empty((h, slots, D))
+        p.rows = pointer(rows)
     active, count = None, live
     stages = []
     for i, size in enumerate(c.plan.counts(slots, c.cap if live is not None else c.n)):
         if not size:
             break
         if i:
-            lse = torch.logaddexp(exact_lse, logits.logsumexp(-1))
-            scores = (logits - lse[..., None]).amax(1)
+            if window is not None:
+                scores = torch.cat((logits, exact), -1).log_softmax(-1)[..., :slots].amax(1)
+            else:
+                lse = torch.logaddexp(exact_lse, logits.logsumexp(-1))
+                scores = (logits - lse[..., None]).amax(1)
             if active is not None:
                 scores = scores.gather(1, active.long())
                 if count is not None:
                     scores.masked_fill_(torch.arange(active.size(1), device=device) >= count, -torch.inf)
-            order = scores.topk(size, sorted=live is not None).indices
+            order = scores.topk(size, sorted=live is not None or window is not None).indices
             active = order.int() if active is None else active.gather(1, order)
             if live is not None:
                 budget = (length.double() * c.plan.fractions[i-1]).ceil().int()
                 count = torch.minimum(live, budget).contiguous()
         promote("k", i, active, count)
+        if window is not None:
+            keys = rows.view(-1)[:h*size*D].view(h,size,D)
+            updated = qr @ keys.transpose(1, 2)
+            if active is None:
+                logits = updated
+            else:
+                logits.scatter_(2, active.long()[:, None].expand(-1,G,-1), updated)
         stages.append((active, count))
 
     for i, (active, count) in enumerate(stages):
         promote("v", i, active, count)
+    if window is not None:
+        weights, tail = torch.cat((logits, exact), -1).softmax(-1).split((slots, exact.size(-1)), -1)
+        return ((weights @ rows) @ c.R + tail @ v.transpose(0,1).float()).flatten(0,1)
     p.lut, p.live = pointer(c.value_luts), pointer(live)
     weights = logits.softmax(-1)
     partial = qr.new_empty(((slots+127)//128, h, G, D))
     launch(2, weights, partial)
     return logits.logsumexp(-1), partial.sum(0)
+
+
+def fixed_pages(c, qs, qr, pages):
+    from .stack import BLK
+    ids = (pages[..., None] * BLK + torch.arange(BLK, device=qr.device, dtype=torch.int32)).flatten(1)
+    k, v = c._exact()
+    exact = qs @ k.float().permute(1, 2, 0)
+    return decode(c, qr, ids, None, window=(exact, v))
 
 
 def pages(c, qr, selected, slots, exact_lse, live, length):
@@ -128,13 +157,16 @@ def standalone(c, q, length=None):
         k = torch.cat((c.kfirst, c.kraw.index_select(0, idx)))
         v = torch.cat((c.vfirst, c.vraw.index_select(0, idx)))
     exact = qs @ k.float().permute(1, 2, 0)
+    if end <= start:
+        return (exact.softmax(-1) @ v.transpose(0, 1).float()).flatten(0, 1)
+    ids = torch.arange(start, end, device=q.device, dtype=torch.int32).expand(c.Hkv, -1).contiguous()
+    if length is None:
+        return decode(c, (qs @ c.Rt).contiguous(), ids, None, window=(exact, v))
     out = exact.softmax(-1) @ v.transpose(0, 1).float()
-    if end > start:
-        ids = torch.arange(start, end, device=q.device, dtype=torch.int32).expand(c.Hkv, -1).contiguous()
-        base = exact.logsumexp(-1)
-        lse, acc = decode(c, (qs @ c.Rt).contiguous(), ids, base, live, length)
-        total = torch.logaddexp(lse, base)
-        out = out * (base-total).exp()[..., None] + (acc @ c.R) * (lse-total).exp()[..., None]
+    base = exact.logsumexp(-1)
+    lse, acc = decode(c, (qs @ c.Rt).contiguous(), ids, base, live, length)
+    total = torch.logaddexp(lse, base)
+    out = out * (base-total).exp()[..., None] + (acc @ c.R) * (lse-total).exp()[..., None]
     return out.flatten(0, 1)
 
 

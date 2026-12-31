@@ -12,7 +12,7 @@ struct Stage {
     const half *mean;
     const float *grid, *lut, *q;
     Byte *prefix, *level;
-    float *logits;
+    float *logits, *rows;
     int n, slots, capacity, width, index, stride, group, staged;
 };
 
@@ -39,6 +39,16 @@ __global__ void promote(Stage p) {
             data.codes[j] = (data.codes[j] << 1) | ((x >> j) & 1);
     }
     *dst = data.pair;
+    if (p.rows) {
+        // Match the two fp32 reconstruction operations before cuBLAS.
+        float g = p.grid[h * p.stride + p.gain[physical]];
+        const half *mu = p.mean + size_t(physical / 128) * D + lane * 8;
+        float *row = p.rows + size_t(KEY ? rank : logical) * D + lane * 8;
+        #pragma unroll
+        for (int j=0; j<8; ++j)
+            row[j] = __fadd_rn(__fmul_rn(g, p.lut[data.codes[j]]), __half2float(mu[j]));
+        return;
+    }
     if (!KEY) {
         if (!lane) p.level[logical] = p.index;
         return;

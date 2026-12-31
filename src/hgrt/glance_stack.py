@@ -547,6 +547,9 @@ class GlanceStack(LevelDiagnostics, StackCache):
         _, base_lse = self._psc(q, npg, self._base_eager, npg, with_base=True)
         self._select_pages(re, npg, m)
         self.last_sel = self._sel[:, :m]
+        if self.custom_levels:
+            from .nested_cuda import fixed_pages
+            return fixed_pages(self, qs, qr, self.last_sel)
         n_tok = m * BLK
         tpb = fg.tpb_for(n_tok, self.Hkv)
         nb1 = -(-n_tok // tpb)

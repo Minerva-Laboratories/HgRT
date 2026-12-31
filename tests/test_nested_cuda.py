@@ -42,7 +42,9 @@ def test_nested_graph():
                 with torch.cuda.graph(graph):
                     out = b.graph_attend(q, key, value, pos)
             graph.replay()
-            torch.testing.assert_close(out, a.attend_ref(q), atol=2e-4, rtol=2e-3)
+            ref = a.attend_ref(q)
+            assert torch.equal(a.attend(q), ref)
+            torch.testing.assert_close(out, ref, atol=2e-4, rtol=2e-3)
 
 
 @pytest.mark.gpu
@@ -77,4 +79,5 @@ def test_standalone_graph():
             graph.replay()
             ids = torch.arange(*a.comp_range(), device=q.device).expand(2, -1)
             ref = attend_ids(a, q, ids, a.tail())
+            assert torch.equal(a.attend(q), ref)
             torch.testing.assert_close(out, ref, atol=2e-4, rtol=2e-3)
