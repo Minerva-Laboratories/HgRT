@@ -39,3 +39,27 @@ def test_calibrate(tmp_path, group):
     assert tune_reader(cache, q, profile=path) == (chosen, {})
     assert (cache.query_tile, cache.coalesced_keys) == chosen
     print(group, chosen, times)
+
+
+@pytest.mark.gpu
+def test_factory_reader(monkeypatch, tmp_path):
+    from hgrt.caches import PagePolicy
+    from hgrt.native_tuned import TunedPages
+    policy = PagePolicy(keep=0.2, foveakv=False)
+    monkeypatch.setenv("HGRT_TUNE_READER", "1")
+    monkeypatch.setenv("HGRT_READER_PROFILES", str(tmp_path))
+    q = torch.randn(8, 256, device="cuda")
+    k, v = torch.randn(2, 4096, 2, 256, device="cuda", dtype=torch.bfloat16)
+    layouts = []
+    for incremental in (False, True):
+        c = policy.build(2, 4608, 256, 4, "cuda", incremental=incremental)
+        cache = c.cache if incremental else c
+        assert isinstance(cache, TunedPages)
+        cache.prefill(k, v)
+        expected = cache.attend_kernel(q)
+        assert cache.reader_layout is None
+        actual = cache.attend(q)
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+        layouts.append(cache.reader_layout)
+    assert layouts[0] in _LAYOUTS and layouts[0] == layouts[1]
+    assert len(list(tmp_path.glob("*.json"))) == 1

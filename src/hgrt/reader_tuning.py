@@ -53,6 +53,13 @@ def _measure(cache, query, profile, rounds, repeats):
         ref = cache._partials(-(-n // block), group)
         out = tuple(torch.empty_like(t) for t in ref)
         e.pass_(*args, *ref)
+        # Freeze the selected page IDs. The legacy selector can emit the
+        # same set in a different order when its atomic counters race.
+        tail_start = cache.npg * PAGE
+        tail = cache.n - tail_start
+        tail_blocks = -(-tail // 64)
+        recent = cache._partials(max(1, tail_blocks), group)
+        combined = torch.empty(cache.Hkv * group, cache.D, device=query.device, dtype=torch.float32)
 
         def launch(layout):
             if layout == _LAYOUTS[0]:
@@ -65,7 +72,10 @@ def _measure(cache, query, profile, rounds, repeats):
             if not all(torch.equal(a.view(torch.int32), b.view(torch.int32)) for a, b in zip(ref, out)):
                 return False
             cache.query_tile, cache.coalesced_keys = layout
-            return torch.equal(expected.view(torch.int32), cache.attend_kernel(query).view(torch.int32))
+            if tail_blocks:
+                cache._read_pass(e, qs, tail_start, tail, None, 64, recent)
+            e.combine(*out, len(ref[0]), *recent, tail_blocks, None, combined)
+            return torch.equal(expected.view(torch.int32), cache._restore_heads(combined).view(torch.int32))
 
         if cached is not None and exact(cached):
             selected = cached

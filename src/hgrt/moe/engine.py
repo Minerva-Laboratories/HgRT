@@ -281,6 +281,8 @@ class MoeRunner(Runner):
         self.m = load_model(cfg, path)
         from ..generic.causal_conv import configure_causal_conv
         self.cuda_conv_layers = configure_causal_conv(self.m)
+        from ..generic.delta_dispatch import configure_delta_decode
+        self.cuda_delta_layers = configure_delta_decode(self.m)
         self.hybrid, self.types = True, list(cfg.layer_types)
         self.n_layers = cfg.num_hidden_layers
         self.attn_ids = [i for i, t in enumerate(self.types) if t == "full_attention"]

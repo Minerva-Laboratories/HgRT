@@ -64,7 +64,16 @@ def make_native_pages(Hkv, Tmax, device, head_dim, group_size, keep, *, final=Tr
             raise ValueError(f"unknown SparsePage variant {variant!r}")
         kw.update({k: v for k, v in OLD_READ.items() if k != "rho"})
         kw.update(cov=variant == "", bound=variant != "mean")
-    return SparsePageCache(Hkv, Tmax, head_dim=head_dim, rho=keep, device=device, **kw)
+    import os
+    if os.environ.get("HGRT_STABLE_CLUSTERS") == "1":
+        if "stable_clusters" not in inspect.signature(SparsePageCache).parameters:
+            raise ValueError("HGRT_STABLE_CLUSTERS requires a SparsePage build with stable_clusters")
+        kw.update(stable_clusters=True, stable_pages=True)
+    reader = SparsePageCache
+    if not memory and os.environ.get("HGRT_TUNE_READER") == "1":
+        from .native_tuned import TunedPages
+        reader = TunedPages
+    return reader(Hkv, Tmax, head_dim=head_dim, rho=keep, device=device, **kw)
 
 
 @dataclass(frozen=True)

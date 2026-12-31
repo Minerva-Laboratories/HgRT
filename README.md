@@ -477,3 +477,46 @@ The chosen layout applies to that cache. The optional profile stores one shape
 and hardware configuration and rechecks correctness on reuse. Omit the profile
 to time every call. Timings cover the selected-page read alone. They exclude
 selection, host staging and the rest of the model.
+
+Set `HGRT_TUNE_READER=1` to run calibration automatically on the first eligible
+native compute query outside graph capture. Both dense and incremental runtimes
+use the same factory. Set `HGRT_READER_PROFILES` to a writable directory to reuse
+choices across layers or sessions. Calibration adds startup work that short
+generations may never recover. The option leaves host staging and FoveaKV alone.
+
+For repeatability across independent prefills, `HGRT_STABLE_CLUSTERS=1` requests
+ordered centroid accumulation and stable page selection. This requires a SparsePage
+checkout exposing `stable_clusters`. Both operations can change the result relative
+to legacy clustering and selection. This setting is independent of calibration.
+
+### Experimental Gated DeltaNet decode
+
+`HGRT_DELTA_DECODE=1` enables a single-token CUDA path on the Qwen3.5 dense
+and MoE implementations with Transformers per-layer kernel dispatch. It fuses
+decay with the first product and the state correction with the second product.
+Both reductions use PyTorch's FP32 sum. The state remains FP32 and the input
+state is left intact. Prefill and speculative multi-token verification are
+unchanged. The path requires Triton and was tested with Transformers 5.27.1.
+Use the default path when running with a different linear-attention backend.
+
+### Reproducing the benchmarks
+
+Run the following from this checkout with its dependencies installed. Set
+`MODEL_DIR` to the quantized model directory and `PROMPT_FILE` to a local text.
+Use a fresh process per run and report the CUDA and PyTorch versions.
+
+```bash
+python benchmarks/native_reader.py --tokens 16384 65536 --groups 1 4 8 --rounds 24 --seed 107
+python benchmarks/hybrid_decode.py --model "$MODEL_DIR" --text "$PROMPT_FILE" --tokens 16384
+```
+
+The first command times CUDA graph replays with synthetic BF16 KV, two KV heads,
+256 channels, a keep fraction of 0.2 and clustered pages. It compares native
+SparsePage with dense PyTorch SDPA. Only default and tuned SparsePage must agree
+bit for bit. Dense attention reads a different set of tokens.
+
+The second command alternates four configurations on the same prefilled cache.
+It uses stable page selection in every arm and checks greedy token IDs. Reported
+latency excludes prefill, cache copying, graph capture and the warmup steps.
+Copying the cache requires additional VRAM. These timings describe steady-state
+decode and cannot predict time to first token.

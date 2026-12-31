@@ -196,6 +196,8 @@ class Runner:
         self.m = load_w8(d)
         from .causal_conv import configure_causal_conv
         self.cuda_conv_layers = configure_causal_conv(self.m)
+        from ..generic.delta_dispatch import configure_delta_decode
+        self.cuda_delta_layers = configure_delta_decode(self.m)
         self.tok = AutoTokenizer.from_pretrained(d)
         cfg = self.m.config
         self.hybrid = getattr(cfg, "layer_types", None) is not None and any(t == "linear_attention" for t in cfg.layer_types)
