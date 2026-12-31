@@ -75,7 +75,7 @@ def decode(c, qr, ids, exact_lse, live=None, length=None, window=None, *, slots=
 
     # A padded graph may have more slots than live tokens. The metadata
     # kernel checks the device count before dereferencing any page ID.
-    compact = window is None and not c.kg8.is_cuda and slots % 128 == 0
+    compact = (window is None or page_stride != 0) and not c.kg8.is_cuda and slots % BLK == 0
     if compact:
         gains = torch.empty((h, slots), device=device, dtype=torch.int16)
         means = torch.empty((h, slots//128, D), device=device, dtype=torch.float16)
@@ -155,10 +155,14 @@ def decode(c, qr, ids, exact_lse, live=None, length=None, window=None, *, slots=
 
 def fixed_pages(c, qs, qr, pages):
     from .stack import BLK
-    ids = (pages[..., None] * BLK + torch.arange(BLK, device=qr.device, dtype=torch.int32)).flatten(1)
     k, v = c._exact()
     exact = qs @ k.float().permute(1, 2, 0)
-    return decode(c, qr, ids, None, window=(exact, v))
+    if "nvme" in c.plan.placement:
+        ids = (pages[..., None] * BLK + torch.arange(BLK, device=qr.device, dtype=torch.int32)).flatten(1)
+        return decode(c, qr, ids.int(), None, window=(exact, v))
+    # Preserve live GEMM dimensions while addressing the selector directly.
+    return decode(c, qr, pages.int().contiguous(), None, window=(exact, v),
+                  slots=pages.size(1) * BLK)
 
 
 def pages(c, qr, selected, slots, exact_lse, live, length):
@@ -183,8 +187,11 @@ def standalone(c, q, length=None):
     if end <= start:
         return (exact.softmax(-1) @ v.transpose(0, 1).float()).flatten(0, 1)
     if length is None:
-        ids = torch.arange(start, end, device=q.device, dtype=torch.int32).expand(c.Hkv, -1).contiguous()
-        return decode(c, (qs @ c.Rt).contiguous(), ids, None, window=(exact, v))
+        qr = (qs @ c.Rt).contiguous()
+        if "nvme" in c.plan.placement:
+            ids = torch.arange(start, end, device=q.device, dtype=torch.int32).expand(c.Hkv, -1).contiguous()
+            return decode(c, qr, ids, None, window=(exact, v))
+        return decode(c, qr, None, None, window=(exact, v), slots=end-start, start=start)
     out = exact.softmax(-1) @ v.transpose(0, 1).float()
     base = exact.logsumexp(-1)
     lse, acc = decode(c, (qs @ c.Rt).contiguous(), None, base, live, length, slots=end-start, start=start)

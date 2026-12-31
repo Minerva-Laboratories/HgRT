@@ -62,11 +62,11 @@ installed as well.
 
 ### Installing the paired CUDA wheels
 
-For the 0.4.0rc1 long-context runtime, install both wheels together in a Python 3.12+
+For the 0.4.0rc2 long-context runtime, install both wheels together in a Python 3.12+
 environment with CUDA PyTorch, a matching CUDA toolkit, a C++ compiler and Ninja.
 
 ```bash
-python -m pip install ./sparsepage-0.3.0rc1-py3-none-any.whl ./hgrt-0.4.0rc1-py3-none-any.whl
+python -m pip install ./sparsepage-0.3.0rc1-py3-none-any.whl ./hgrt-0.4.0rc2-py3-none-any.whl
 python -c "from hgrt import deps; from sparsepage import PageStage; print(deps.foveakv_gpu().CODEC)"
 ```
 
@@ -83,6 +83,15 @@ The optional Triton convolution for supported Qwen3.5 DeltaNet layers uses
 `HGRT_HYBRID_CONV=1`. For compressed Glance prefill, `MoeConfig.pf_reuse_bytes`
 limits temporary storage for decoded key and value pairs within a chunk. Zero
 disables reuse. Both options default to off.
+
+### CUDA graph precision
+
+Standalone nested FoveaKV and the general multilevel paged reader run CUDA
+attention between captured model segments. They compute a joint softmax over
+selected tokens and the exact window at the live length. The low-level
+capacity-padded graph reduces the two regions separately and can differ in
+fp32. It remains available for diagnostics. The specialized paged 2+2 reader
+has a separate implementation and is outside this parity guarantee.
 
 ## Quickstart
 

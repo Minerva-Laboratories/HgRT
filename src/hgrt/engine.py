@@ -15,6 +15,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .caches import can_fuse_attention
 from .deps import foveakv_gpu
 from .kernels import W4Linear, W8Linear, ext as gemv_ext, ops
 
@@ -449,7 +450,7 @@ class Engine:
             return False
         if not self._cache_graph_ready:
             for c in self.caches.values():
-                if not hasattr(c, "graph_attend") or (hasattr(c, "graph_ready") and not c.graph_ready()):
+                if not can_fuse_attention(c):
                     return False
             for c in self.caches.values():
                 if hasattr(c, "graph_setup"):

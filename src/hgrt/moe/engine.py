@@ -23,7 +23,7 @@ from ..generic.adapters import Dense16, LinCache, Runner, Store
 from ..generic.config import configure
 from ..generic.gguf_load import tensors as gguf_tensors
 from ..generic.weights import W8Q
-from ..caches import PagePolicy, make_cache
+from ..caches import PagePolicy, can_fuse_attention, make_cache
 from .. import kvstore
 from . import gpu
 from .gguf_index import GGUF, ExpertTable
@@ -817,8 +817,7 @@ class MoeRunner(Runner):
         if first:
             self._graphs = self._capture()
         self.ga = bool(self.mc.graph and self.mc.graph_attend and self.comp and snap["T"] > self.mc.exact_read
-                       and all(hasattr(c, "graph_attend") and
-                               (not hasattr(c, "graph_ready") or c.graph_ready()) for c in self.comp.values()))
+                       and all(can_fuse_attention(c) for c in self.comp.values()))
         if self.ga:
             for c in self.comp.values():
                 if not hasattr(c, "npg_dev"):

@@ -8,6 +8,20 @@ from dataclasses import dataclass, fields
 from .deps import foveakv_gpu, sparsepage_path
 
 
+def can_fuse_attention(cache):
+    """Can the model use a single CUDA graph across changing decode lengths?
+
+    The nested reader uses live GEMM dimensions and one joint softmax for
+    bitwise parity. Its capacity-padded graph reduces the archive and exact
+    window separately. Keep these reads between captured model segments.
+    """
+    if getattr(cache, "custom_levels", False):
+        return False
+    return hasattr(cache, "graph_attend") and (
+        not hasattr(cache, "graph_ready") or cache.graph_ready()
+    )
+
+
 def make_native_pages(Hkv, Tmax, device, head_dim, group_size, keep, *, final=True, heads="sum", summary_bits=32,
                       cluster_win=16384, exact_read=1024, variant="", policy="legacy", memory=False, stage=None,
                       reuse_pages=0):

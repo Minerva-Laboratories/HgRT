@@ -109,6 +109,9 @@ def test_delayed_graph_setup(monkeypatch):
     c.raw0, c.rho = 256, 0.75
     assert not e._prepare_cache_graph() and not launched
     c.rho = 0.2
+    c.custom_levels = True
+    assert not e._prepare_cache_graph() and not launched
+    c.custom_levels = False
     assert e._prepare_cache_graph() and e._prepare_cache_graph() and launched == [256]
 
 

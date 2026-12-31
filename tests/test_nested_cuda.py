@@ -111,3 +111,48 @@ def test_nested_addresses():
             actual = decode(c, qr, table, exact, slots=expanded.size(1), start=start)
             for a, b in zip(actual, expected):
                 assert torch.equal(a, b)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("paged", [False, True])
+@pytest.mark.parametrize("memory", [False, True])
+def test_nested_segmented_decode(paged, memory):
+    """Replay the dense engine across a retirement with a different query each step."""
+    from hgrt.caches import PagePolicy, can_fuse_attention
+    from hgrt.engine import Engine
+    from hgrt.refinement import attend_ids
+    from hgrt.stack import D, G
+
+    n = 2045
+    torch.manual_seed(141)
+    k, v = torch.randn(2, n+8, 2, D, dtype=torch.bfloat16, device="cuda")
+    cfg = PagePolicy(sparsepage=paged, kv_mem=memory, level_bits=(2, 2, 2), cluster_win=0)
+    c = cfg.build(2, n+1027, D, G, "cuda")
+    c.prefill(k[:n].float(), v[:n].float())
+    if paged:
+        c.after_prefill()
+    assert not can_fuse_attention(c)
+    e = Engine.__new__(Engine)
+    e.mode, e.attn_ids, e.caches = "compressed", [0], {0: c}
+    e.cache_graph, e._cache_graph_ready = True, False
+    q = torch.randn(2*G, D, device="cuda")
+    e.qbuf, e.obuf = torch.empty_like(q), torch.empty_like(q)
+    e.kbuf, e.vbuf = k[n:n+1].float(), v[n:n+1].float()
+    out = torch.empty_like(q)
+    e.graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+    with torch.cuda.graph(e.graphs[0]):
+        e.qbuf.copy_(q)
+    with torch.cuda.graph(e.graphs[1]):
+        out.copy_(e.obuf)
+    for i in range(n, n+8):
+        q.normal_()
+        e.kbuf.copy_(k[i:i+1])
+        e.vbuf.copy_(v[i:i+1])
+        e.step()
+        assert c.n == i+1
+        if paged:
+            ref = c.attend_ref(q)
+        else:
+            ids = torch.arange(*c.comp_range(), device=q.device).expand(2, -1)
+            ref = attend_ids(c, q, ids, c.tail())
+        assert torch.equal(out, ref)
