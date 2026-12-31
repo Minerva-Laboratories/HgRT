@@ -1,0 +1,29 @@
+name: Prepare downloadable installer
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the pinned pair
+        run: |
+          git submodule update --init -- third_party/sparsepage
+          python -m pip install build twine
+          python -m build --wheel --outdir "$PWD/dist" third_party/sparsepage
+          python -m build --wheel --outdir "$PWD/dist" .
+          python -m twine check dist/*.whl
+          python scripts/build_installer.py dist dist/hgrt-install.pyz
+          python dist/hgrt-install.pyz --verify-only
+          cd dist
+          sha256sum *.whl hgrt-install.pyz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hgrt-installer
+          path: dist/

@@ -52,6 +52,11 @@ def install(args, version, wheels):
     env.setdefault("MAX_JOBS", "1")
     cmd = ([uv, "pip", "install", "--python", str(python)] if uv else
            [str(python), "-m", "pip", "install"])
+    if uv and not args.offline and not args.no_deps and "UV_TORCH_BACKEND" not in env:
+        help_text = subprocess.run([uv, "pip", "install", "--help"], text=True,
+                                   check=True, capture_output=True).stdout
+        if "--torch-backend" in help_text:
+            cmd.append("--torch-backend=auto")
     if args.offline:
         cmd.append("--no-index")
     if args.no_deps:

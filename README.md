@@ -46,13 +46,14 @@ python3 hgrt-install.pyz
 ```
 
 The installer verifies both bundled wheels, creates an isolated environment under
-`~/.local/share/hgrt/0.4.0rc3`, installs Python dependencies and builds the core
+`~/.local/share/hgrt/0.4.0rc4`, installs Python dependencies and builds the core
 CUDA extensions. It uses uv when available and otherwise uses Python venv and pip.
-The first installation needs internet access for third-party dependencies.
+When supported, uv selects a PyTorch backend for the installed driver. Set
+`UV_TORCH_BACKEND` to override it. The first installation needs internet access for third-party dependencies.
 Model weights are separate. The MoE expert backend also requires [ggml](#qwen35--36-moe-engine).
 
 ```bash
-source ~/.local/share/hgrt/0.4.0rc3/bin/activate
+source ~/.local/share/hgrt/0.4.0rc4/bin/activate
 hgrt doctor
 hgrt generate --model /path/to/local-w8-model --prompt "Explain sparse attention."
 ```
@@ -232,6 +233,21 @@ python -m hgrt.serve.moe --model DIR --chat                      # terminal chat
 | `--preset lowmem` | - | about 6 GB of host memory in all, 2 CPU threads, 180K context |
 
 Further settings are fields of `hgrt.moe.engine.MoeConfig`. Design, measurements and limitations: `docs/MOE_ENGINE.md`.
+
+### Optional expert prefetch calibration
+
+Use `--prefetch auto` with the MoE server or `MoeConfig(prefetch="auto")` in
+Python to measure single-token decode on the current machine. With eight
+routed experts, the runner warms up for 16 steps and times widths 2, 4, 6
+and 8 over the next 64 steps in alternating four-token blocks. It keeps
+the lowest median block time for the lifetime of the runner. A tie favors
+fewer reads. Different blocks contain different tokens, so the result is
+an estimate for the observed load. Short runs can finish before calibration.
+
+This changes only expert read-ahead. The model still uses the requested
+attention settings and precision. Use a number for a fixed width, including
+zero to disable read-ahead. The default remains four. Speculative verification
+uses its separate fixed-width policy.
 
 ## Environment variables
 
