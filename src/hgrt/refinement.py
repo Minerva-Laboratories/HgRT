@@ -95,14 +95,23 @@ def allocate(c, dim, directory):
                     os.posix_fallocate(f.fileno(), 0, size)
                     plane = torch.from_file(f.name, shared=True, size=size, dtype=torch.uint8).view(shape)
             else:
-                plane = torch.zeros(shape, dtype=torch.uint8, device=c.dev if place == "gpu" else "cpu")
+                plane = torch.zeros(shape, dtype=torch.uint8, device=c.dev if place == "gpu" else "cpu",
+                                    pin_memory=place == "host" and torch.device(c.dev).type == "cuda")
             c.planes[key] = plane
             scale = (1 - mse) ** (-.5 if name == "k" else -1) if c.shrink else 1.
             c.level_luts[key] = centers * scale
+    if torch.device(c.dev).type == "cuda":
+        c.value_luts = torch.zeros(len(c.plan.bits), 256, device=c.dev, dtype=torch.float32)
+        for i in range(len(c.plan.bits)):
+            values = c.level_luts["v"+str(i)]
+            c.value_luts[i, :len(values)].copy_(values)
 
 
 def encode(c, name, a, b, codes):
     import torch
+    if codes.is_cuda:
+        from .nested_cuda import archive
+        return archive(c, name, a, b-a, codes=codes)
     shifts = torch.arange(8, device=codes.device, dtype=torch.uint8)
     x = codes.to(torch.uint8).transpose(0, 1).unflatten(-1, (-1, 8))
     shift = c.plan.precision

@@ -532,12 +532,10 @@ class GlanceStack(LevelDiagnostics, StackCache):
             return self._attend_exact(q)
         if self.n_open() == 0:
             return fg.Base._merge(self._window_stats_exact(q), None)
-        return self.attend_kernel(q) if q.is_cuda and self.use_kernel and not self.custom_levels else self.attend_ref(q)
+        return self.attend_kernel(q) if q.is_cuda and (self.custom_levels or self.use_kernel) else self.attend_ref(q)
 
     @_fp32
     def attend_kernel(self, q):
-        if self.custom_levels:
-            return self.attend_ref(q)
         from sparsepage.ext import ext as sparsepage_ext
         re = sparsepage_ext(D)
         npg, m = self._npg(), self.n_open()
@@ -548,6 +546,7 @@ class GlanceStack(LevelDiagnostics, StackCache):
             q = qs.view(self.Hkv * G, D) / self.scale
         _, base_lse = self._psc(q, npg, self._base_eager, npg, with_base=True)
         self._select_pages(re, npg, m)
+        self.last_sel = self._sel[:, :m]
         n_tok = m * BLK
         tpb = fg.tpb_for(n_tok, self.Hkv)
         nb1 = -(-n_tok // tpb)
@@ -616,12 +615,14 @@ class GlanceStack(LevelDiagnostics, StackCache):
         return min(npg_cap, max(256, 1 << math.ceil(math.log2(self._npg() + 64))))
 
     def graph_ready(self):
-        return not self.custom_levels and self._raw0() >= 2 * BLK and self.rho <= 0.5
+        if self._raw0() < 2 * BLK:
+            return False
+        return "nvme" not in self.plan.placement if self.plan else self.rho <= 0.5
 
     @_fp32
     def graph_setup(self, ns_win=4):
-        if self.custom_levels:
-            raise ValueError("custom level plans require eager attention")
+        if self.plan and "nvme" in self.plan.placement:
+            raise ValueError("file-backed planes require host I/O outside graph capture")
         super().graph_setup(ns_win)
         if self.mem and self.fine_fraction is None and not hasattr(self, "slot"):
             self._mem_setup()
@@ -985,8 +986,7 @@ def make_glance(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=Non
         else:
             raise ValueError(f"glance cache name {name!r}: unknown part {p!r}")
     if parts[0] == "fovea":
-        from .fovea import standalone
-        return standalone(PagePolicy(**kw), Hkv, Tmax, device, head_dim, group_size)
+        kw["sparsepage"] = False
     c = PagePolicy(**kw).build(Hkv, Tmax, head_dim, group_size, device)
     c.use_kernel = os.environ.get("HGRT_STACK_KERNEL", "1") == "1"
     return c

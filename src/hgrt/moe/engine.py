@@ -87,7 +87,7 @@ class MoeConfig:
     queue_depth: int = 16
     graph: bool = True
     stream_fp32: bool = True         # residual stream in fp32 (sublayers in bf16)
-    sparsepage: bool = True          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
+    sparsepage: bool = PagePolicy.sparsepage          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
     foveakv: bool = PagePolicy.foveakv  # decode reads: progressive FoveaKV codes instead of 16-bit K/V
     keep: float = PagePolicy.keep
     page_read: str = PagePolicy.page_read  # page selection: "glance" = the final read (glance_stack: rank 8, sigma 1,
@@ -337,22 +337,18 @@ class MoeRunner(Runner):
         """exact reads only: a 16-bit store of the whole context.  Compressed reads: the codes are the storage, and
         the 16-bit store holds the first exact_read positions."""
         self.mc.validate_read()
-        name = self.mc.kv_read()
+        policy = PagePolicy.from_config(self.mc)
         self.comp = None
         self._graphs_ga = None                        # its graphs read the caches being replaced
         self._kv_pcie = self._kv_host = None
-        if name != "bf16" and cap > self.mc.exact_read:
-            if name.startswith("fovea"):
-                from ..fovea import standalone
-                policy = PagePolicy.from_config(self.mc)
-                self.comp = {i: standalone(policy, self.Hkv, cap, DEV, self.hd, self.G) for i in self.attn_ids}
-            elif name.startswith(("sparsepage", "glance")):
-                policy = PagePolicy.from_config(self.mc)
+        if (policy.sparsepage or policy.foveakv) and cap > policy.exact_read:
+            if policy.page_read == "glance" or not policy.foveakv:
                 self.comp = policy.layers(self.attn_ids, self.Hkv, cap, self.hd, self.G, DEV, incremental=True)
                 if not policy.foveakv:
                     self.stores = self.comp
                     return
             else:
+                name = self.mc.kv_read()  # named historical comparison only
                 self.comp = {i: make_cache(name, self.Hkv, cap, head_dim=self.hd, group_size=self.G)
                              for i in self.attn_ids}
             if self.mc.kv_mem and self.mc.whole_pages:

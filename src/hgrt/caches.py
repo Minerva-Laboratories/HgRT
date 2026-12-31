@@ -84,12 +84,14 @@ class PagePolicy:
     tier_host: float = 6.0
     tier_margin: float = 0.5
     tier_threads: int = 4
+    sparsepage: bool = True
 
     @classmethod
     def from_config(cls, config):
         return cls(**{f.name: getattr(config, f.name) for f in fields(cls)})
 
-    def validate(self, *, sparsepage=True):
+    def validate(self, *, sparsepage=None):
+        sparsepage = self.sparsepage if sparsepage is None else sparsepage
         if not sparsepage and self.whole_pages:
             raise ValueError("whole_pages requires SparsePage")
         if self.foveakv and self.page_read == "glance":
@@ -170,6 +172,11 @@ class PagePolicy:
 
     def build(self, Hkv, cap, head_dim, group_size, device, *, incremental=False, stage=None):
         self.validate()
+        if not self.sparsepage:
+            if not self.foveakv:
+                raise ValueError("use the native exact cache when both methods are off")
+            from .fovea import standalone
+            return standalone(self, Hkv, cap, device, head_dim, group_size)
         if not self.foveakv:
             if incremental:
                 from .native import NativePages

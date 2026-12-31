@@ -79,6 +79,9 @@ def decode(c, name, a, b):
     Hkv = c.Hkv
     dev = c.kraw.device                                      # memory mode / offload: planes in pinned host memory
     if getattr(c, "custom_levels", False):
+        if c.kraw.is_cuda:
+            from .nested_cuda import archive
+            return archive(c, name, a, b-a)
         from .refinement import decode as full
         return full(c, name, torch.arange(Hkv, device=dev)[:, None], torch.arange(a, b, device=dev)[None])
     hi = getattr(c, name + "hi")[:, a:b].to(dev, non_blocking=True)
@@ -144,6 +147,9 @@ def decode_tok(c, name, h, tok):
     """tokens tok ((n,) long, any order) of KV head h at maximum precision -> fp32 (n, D) in the cache's rotated domain: the rows
     decode() gives for them (same expression), gathered instead of a contiguous range"""
     if getattr(c, "custom_levels", False):
+        if c.kraw.is_cuda:
+            from .nested_cuda import archive
+            return archive(c, name, 0, len(tok), head=h, ids=tok)
         from .refinement import decode as full
         return full(c, name, torch.as_tensor(h, device=c.dev), tok.to(c.dev))
     hi_t = getattr(c, name + "hi")

@@ -322,16 +322,22 @@ class Runner:
         return dict(stores=stores, lin=lin, T=T, cap=cap, last_logits=self.logits(h[-1:])[0])
 
     def build(self, scheme, snap, extra):
+        from hgrt.caches import PagePolicy
+        policy = scheme if isinstance(scheme, PagePolicy) else None
+        if policy:
+            policy.validate()
+        exact = scheme == "bf16" or (policy and not policy.foveakv and not policy.sparsepage)
+        native = not policy.foveakv if policy else scheme.startswith("sparsepage")
         assert snap["T"] + extra <= snap["cap"], "prefill extra too small for this item"
         caches = {}
         for i, st in snap["stores"].items():
             if i in self.window:
                 caches[i] = Window16(st, snap["T"], self.G, self.window[i])
-            elif scheme == "bf16" or (scheme.startswith("quest") and i in sorted(self.attn_ids)[:2]):
+            elif exact or (not policy and scheme.startswith("quest") and i in sorted(self.attn_ids)[:2]):
                 # Quest: full attention in the first two attention layers (Quest evaluation/quest_attention.py:
                 # `if q_len > 1 or self.layer_id < 2: return self.flash_forward(...)`)
                 caches[i] = Dense16(st, snap["T"], self.G)
-            elif scheme.startswith("sparsepage"):
+            elif native:
                 # A native reader is independent of the FoveaKV codec loaded in this process.
                 c = make_cache(scheme, self.Hkv, snap["cap"], str(st.k.device), head_dim=self.hd, group_size=self.G)
                 c.prefill(st.k[:, :snap["T"]].transpose(0, 1), st.v[:, :snap["T"]].transpose(0, 1))

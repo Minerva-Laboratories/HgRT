@@ -15,6 +15,9 @@ def refine(c, qr, pages, tokens, tpb, exact_lse, live=None, length=None):
     """
     from .stack import BLK, G, fg
 
+    if c.custom_levels:
+        from .nested_cuda import pages as nested_pages
+        return nested_pages(c, qr, pages, tokens, exact_lse, live, length)
     h = c.Hkv
     graph = live is not None
     nb = math.ceil(tokens / tpb)

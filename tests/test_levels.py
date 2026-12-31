@@ -59,7 +59,8 @@ def exercise(device, directory, incremental):
                         kv_mem=placement[0] != "gpu", tier_dir=str(directory))
         policy = PagePolicy.from_config(cfg)
         c = build(policy)
-        assert not c.graph_ready() and not hasattr(c, "khi")
+        assert c.graph_ready() == ("nvme" not in placement)
+        assert not hasattr(c, "khi")
         assert sum(x.numel() for x in c.planes.values()) == h*c.cap*D
         if device == "cuda":
             for i, place in enumerate(placement):

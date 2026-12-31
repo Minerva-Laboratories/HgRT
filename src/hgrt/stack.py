@@ -203,12 +203,14 @@ class StackCache(fg.GainShape):
         if V2:
             assert self.raw0 >= 2 * BLK, "stack v2 graph decode: prompt of at least 384 tokens (a candidate page)"
             # the select kernel's m = min(npg, ceil(rho npg)) must leave page 0 out: ceil(rho npg) < npg for npg >= 2
-            assert self.rho <= 0.5, "stack v2 graph decode: rho <= 0.5"
+            if not getattr(self, "plan", None):
+                assert self.rho <= 0.5, "stack v2 graph decode: rho <= 0.5"
             self.pos_first = torch.tensor([BLK - 1], dtype=torch.long, device=self.dev)
         i32 = lambda: torch.zeros(1, dtype=torch.int32, device=self.dev)
         self.npg_dev, self.ncomp_dev, self.ntok_dev = i32(), i32(), i32()
         self.out_g = torch.empty(self.Hkv * G, D, device=self.dev)
-        self.gs_g = self._gs_args(1, 1, self.k16, self.v16)
+        if not getattr(self, "custom_levels", False):
+            self.gs_g = self._gs_args(1, 1, self.k16, self.v16)
         self._sync_dev()
 
     def _sync_dev(self):
