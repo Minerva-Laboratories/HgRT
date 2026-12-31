@@ -84,3 +84,30 @@ def test_standalone_graph():
             ref = attend_ids(a, q, ids, a.tail())
             assert torch.equal(a.attend(q), ref)
             torch.testing.assert_close(out, ref, atol=2e-4, rtol=2e-3)
+
+
+@pytest.mark.gpu
+def test_nested_addresses():
+    """Check selector stride, per-head order and an incomplete standalone tile."""
+    from hgrt.stack import BLK, D, G
+    from hgrt.caches import PagePolicy
+    from hgrt.nested_cuda import decode
+
+    torch.manual_seed(711)
+    k, v = torch.randn(2, 4096, 2, D, device="cuda")
+    qr = torch.randn(2, G, D, device="cuda") / D**0.5
+    exact = torch.zeros(2, G, device="cuda")
+    pages = torch.tensor([[3, 1, 5, 0], [2, 4, 1, 0]], device="cuda", dtype=torch.int32)
+    offsets = torch.arange(BLK, device="cuda", dtype=torch.int32)
+    ids = (pages[:, :3, None] * BLK + offsets).flatten(1)
+    span = torch.arange(BLK, 4*BLK-11, device="cuda", dtype=torch.int32).repeat(2, 1)
+    for mem in (True, False):
+        cfg = PagePolicy(level_bits=(2, 2, 2), kv_mem=mem, cluster_win=0)
+        c = cfg.build(2, 4608, D, G, "cuda")
+        c.prefill(k, v)
+        c.after_prefill()
+        for table, expanded, start in [(pages, ids, 0), (None, span, BLK)]:
+            expected = decode(c, qr, expanded, exact)
+            actual = decode(c, qr, table, exact, slots=expanded.size(1), start=start)
+            for a, b in zip(actual, expected):
+                assert torch.equal(a, b)

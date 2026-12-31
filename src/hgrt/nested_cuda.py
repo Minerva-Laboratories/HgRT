@@ -10,7 +10,7 @@ import torch
 class Stage(ct.Structure):
     _fields_ = [(s, ct.c_void_p) for s in
                 "plane ids order live gain mean grid lut q prefix level logits rows selected_gain selected_mean".split()] + [
-                    (s, ct.c_int) for s in "n slots capacity width index stride group staged compact".split()]
+                    (s, ct.c_int) for s in "n slots capacity width index stride group staged compact page_stride start".split()]
 
 
 @lru_cache(None)
@@ -24,7 +24,7 @@ def extension():
                 build_directory=str(dst), is_python_module=False,
                 extra_cuda_cflags=["-O3", "-allow-unsupported-compiler"])
     lib = ct.CDLL(path)
-    fn = lib.nested_launch_v2
+    fn = lib.nested_launch_v3
     fn.argtypes = [ct.POINTER(Stage), ct.c_int, ct.c_int, ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p]
     fn.restype = ct.c_int
     fn.archive = lib.nested_archive
@@ -41,21 +41,31 @@ def pointer(t):
     return t.data_ptr()
 
 
-def decode(c, qr, ids, exact_lse, live=None, length=None, window=None):
+def decode(c, qr, ids, exact_lse, live=None, length=None, window=None, *, slots=None, start=0):
     """Keep addresses, lengths, and ranking on device across graph replays."""
-    from .stack import D, G
+    from .stack import BLK, D, G
     fn = extension()
-    h, slots = ids.shape
-    device = qr.device
-    if D not in (128, 256) or qr.shape != (c.Hkv, G, D) or h != c.Hkv or slots > c.cap:
+    h, device = c.Hkv, qr.device
+    page_stride = 0
+    if ids is not None and (ids.ndim != 2 or ids.size(0) != h or ids.device != device):
+        raise ValueError("invalid nested CUDA index table")
+    if slots is None:
+        slots = ids.size(1)
+    elif ids is not None:
+        if slots % BLK or slots > ids.size(1)*BLK:
+            raise ValueError("invalid selected page extent")
+        page_stride = ids.size(1)
+    elif start < 0 or start % BLK or start + slots > c.cap:
+        raise ValueError("invalid standalone span")
+    if D not in (128, 256) or qr.shape != (c.Hkv, G, D) or not 0 < slots <= c.cap:
         raise ValueError("invalid nested CUDA geometry")
-    if qr.dtype != torch.float32 or ids.dtype != torch.int32 or (live is not None and live.dtype != torch.int32):
+    if qr.dtype != torch.float32 or (ids is not None and ids.dtype != torch.int32) or (live is not None and live.dtype != torch.int32):
         raise TypeError("nested CUDA expects fp32 queries and int32 indices")
     stream = torch.cuda.current_stream(device).cuda_stream
     logits = qr.new_full((h, G, slots), -torch.inf)
     prefix = torch.empty((h, slots, D), dtype=torch.uint8, device=device)
-    level = torch.empty_like(ids, dtype=torch.uint8)
-    p = Stage(ids=pointer(ids), q=pointer(qr), prefix=pointer(prefix), level=pointer(level),
+    level = torch.empty((h, slots), device=device, dtype=torch.uint8)
+    p = Stage(page_stride=page_stride, start=start, ids=pointer(ids), q=pointer(qr), prefix=pointer(prefix), level=pointer(level),
               logits=pointer(logits), slots=slots, capacity=c.cap, stride=c.glut_stride, group=G)
 
     def launch(op, weights=None, out=None):
@@ -77,6 +87,8 @@ def decode(c, qr, ids, exact_lse, live=None, length=None, window=None):
         p.staged = c.plan.placement[i] == "nvme"
         if p.staged:
             # Sparse file access is host I/O. Transfer only requested packed rows.
+            if page_stride or ids is None:
+                raise ValueError("file staging needs explicit token indices")
             selected = ids if active is None else ids.gather(1, active.long())
             plane = plane[torch.arange(h)[:, None], selected.cpu().long()].to(device)
         p.plane, p.width, p.index = pointer(plane), c.plan.bits[i], i
@@ -149,10 +161,7 @@ def fixed_pages(c, qs, qr, pages):
 
 
 def pages(c, qr, selected, slots, exact_lse, live, length):
-    from .stack import BLK
-    offset = torch.arange(BLK, device=qr.device, dtype=torch.int32)
-    ids = (selected[:, :slots//BLK, None] * BLK + offset).flatten(1)
-    lse, acc = decode(c, qr, ids, exact_lse, live, length)
+    lse, acc = decode(c, qr, selected, exact_lse, live, length, slots=slots)
     return lse[None], torch.ones_like(lse)[None], acc[None]
 
 
@@ -172,12 +181,12 @@ def standalone(c, q, length=None):
     exact = qs @ k.float().permute(1, 2, 0)
     if end <= start:
         return (exact.softmax(-1) @ v.transpose(0, 1).float()).flatten(0, 1)
-    ids = torch.arange(start, end, device=q.device, dtype=torch.int32).expand(c.Hkv, -1).contiguous()
     if length is None:
+        ids = torch.arange(start, end, device=q.device, dtype=torch.int32).expand(c.Hkv, -1).contiguous()
         return decode(c, (qs @ c.Rt).contiguous(), ids, None, window=(exact, v))
     out = exact.softmax(-1) @ v.transpose(0, 1).float()
     base = exact.logsumexp(-1)
-    lse, acc = decode(c, (qs @ c.Rt).contiguous(), ids, base, live, length)
+    lse, acc = decode(c, (qs @ c.Rt).contiguous(), None, base, live, length, slots=end-start, start=start)
     total = torch.logaddexp(lse, base)
     out = out * (base-total).exp()[..., None] + (acc @ c.R) * (lse-total).exp()[..., None]
     return out.flatten(0, 1)

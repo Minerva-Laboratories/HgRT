@@ -15,8 +15,16 @@ struct Stage {
     float *logits, *rows;
     short *selected_gain;
     half *selected_mean;
-    int n, slots, capacity, width, index, stride, group, staged, compact;
+    int n, slots, capacity, width, index, stride, group, staged, compact, page_stride, start;
 };
+
+// Fixed reads may carry explicit token IDs for file staging. During graph
+// replay consume the selector's table directly or use the standalone span.
+__device__ __forceinline__ int token_id(const Stage& p, int h, int col) {
+    if (p.page_stride)
+        return p.ids[h * p.page_stride + col / 128] * 128 + col % 128;
+    return p.ids ? p.ids[h * p.slots + col] : p.start + col;
+}
 
 // Both producers issue complete, page-aligned tiles (standalone can end
 // in a partial tile). Stage gains and means only for the live selection.
@@ -26,7 +34,7 @@ __global__ void metadata(Stage p, int dim) {
     const int n = min(128, (p.live ? *p.live : p.slots) - start);
     if (n <= 0) return;
     const int dst = blockIdx.y * p.slots + start;
-    const int src = blockIdx.y * p.capacity + p.ids[dst];
+    const int src = blockIdx.y * p.capacity + token_id(p, blockIdx.y, start);
     const int lane = threadIdx.x;
     if (lane < n) p.selected_gain[dst+lane] = p.gain[src+lane];
     p.selected_mean[size_t(dst/128)*dim+lane] = p.mean[size_t(src/128)*dim+lane];
@@ -42,7 +50,7 @@ __global__ void promote(Stage p) {
     int rank = h * p.n + row;
     int col = p.order ? p.order[rank] : row;
     int logical = h * p.slots + col;
-    int token = p.ids[logical];
+    int token = token_id(p, h, col);
     int physical = h * p.capacity + token;
     int meta = p.compact ? logical : physical;
     auto src = p.plane + size_t(p.staged ? rank : physical) * p.width * lanes + lane;
@@ -100,7 +108,7 @@ __global__ void values(Stage p, const float *weights, float *out) {
     int start = blockIdx.x * tile;
     int n = min(tile, (p.live ? *p.live : p.slots) - start);
     int offset = h * p.slots + start;
-    int first = n <= 0 ? 0 : (p.compact ? offset : h*p.capacity+p.ids[offset]);
+    int first = n <= 0 ? 0 : (p.compact ? offset : h*p.capacity+token_id(p, h, start));
     float mu = n <= 0 ? 0.f : __half2float(p.mean[size_t(first/128)*D+x]);
     if (x < n) {
         int meta = first + x;
@@ -118,7 +126,7 @@ __global__ void values(Stage p, const float *weights, float *out) {
     out[(size_t(blockIdx.x) * gridDim.y + a)*D + x] = acc;
 }
 
-extern "C" int nested_launch_v2(const Stage *p, int heads, int dim, int op,
+extern "C" int nested_launch_v3(const Stage *p, int heads, int dim, int op,
                               const float *weights, float *out, cudaStream_t s) {
     if (dim != 128 && dim != 256) return cudaErrorInvalidValue;
     if (op == 3) {
