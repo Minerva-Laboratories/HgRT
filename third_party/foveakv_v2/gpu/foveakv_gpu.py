@@ -36,7 +36,12 @@ def ext():
         if "TORCH_CUDA_ARCH_LIST" not in os.environ:          # build for the GPU in this machine
             major, minor = torch.cuda.get_device_capability()
             os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
-        bd = os.path.join(ROOT, "gpu", "build")
+        # Installed wheels can live in read-only site-packages.
+        if os.path.basename(ROOT) == "_foveakv_v2":
+            cache = os.environ.get("HGRT_BUILD_DIR", os.path.expanduser("~/.cache/hgrt"))
+            bd = os.path.join(cache, "foveakv_v2")
+        else:
+            bd = os.path.join(ROOT, "gpu", "build")
         os.makedirs(bd, exist_ok=True)
         name = ("foveakv_kernels" if D == 256 else f"foveakv_kernels_d{D}") + ("" if G == 4 else f"_g{G}")
         bd = os.path.join(bd, name)
