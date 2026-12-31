@@ -132,6 +132,8 @@ def test_nested_segmented_decode(paged, memory):
     if paged:
         c.after_prefill()
     assert not can_fuse_attention(c)
+    if paged:
+        c.graph_selection = True
     e = Engine.__new__(Engine)
     e.mode, e.attn_ids, e.caches = "compressed", [0], {0: c}
     e.cache_graph, e._cache_graph_ready = True, False
