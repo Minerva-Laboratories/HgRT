@@ -1,0 +1,3 @@
+include scripts/build_installer.py scripts/install_bundle.py
+include docs/MOE_ENGINE.md
+include tests/conftest.py

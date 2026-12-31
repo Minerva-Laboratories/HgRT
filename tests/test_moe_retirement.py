@@ -49,4 +49,3 @@ def test_no_speculative_retirement_on_rejected_rows():
     assert _verify_room(r, c.n) == 1 and c.raw0 == 896
     StackCache._pre_step_v2(c)
     assert (c.n, c.raw0, int(c.npg_dev), int(c.kraw[0])) == (1152, 1024, 8, 1024)
-

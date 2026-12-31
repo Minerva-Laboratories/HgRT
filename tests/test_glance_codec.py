@@ -95,4 +95,3 @@ def test_packed_graph_keeps_its_levels_when_default_codec_changes():
         assert torch.equal(reference.view(torch.int32), again.view(torch.int32))
     finally:
         gm.set_luts("cuda", "cb4")
-

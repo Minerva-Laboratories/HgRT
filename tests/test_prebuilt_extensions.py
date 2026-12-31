@@ -36,4 +36,3 @@ def test_prebuilt_only_loads_matching_extension(tmp_path, monkeypatch):
     module = object()
     monkeypatch.setitem(ext_load.sys.modules, "checked", module)
     assert ext_load.load("checked", [str(src)], str(tmp_path), extra_cuda_cflags=["-O3"]) is module
-
