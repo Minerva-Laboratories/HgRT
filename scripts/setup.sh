@@ -1,9 +1,6 @@
-#!/bin/bash
-# One checkout, every component: submodules at the pinned commits, installed editable into the current Python env.
-# Needs torch with CUDA and nvcc matching torch's CUDA major (kernels compile on first use for the local GPU).
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
 cd "$(dirname "$0")/.."
-git submodule update --init --recursive
-pip install -e third_party/sparsepage -e third_party/depthskip -e third_party/opendecider -e ".[test]"
-pip install -r third_party/foveakv/requirements-gpu.txt
-python -m pytest -q -m "not gpu"
+git submodule update --init third_party/sparsepage
+python3 -m pip install -e third_party/sparsepage -e '.[test]'
+python3 -m hgrt doctor --build

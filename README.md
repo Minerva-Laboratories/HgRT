@@ -21,9 +21,7 @@ long-context KV reads, built for one small GPU (a 6 GB laptop GPU, Jetson AGX Or
 [**Performance**](#performance)
 
 [**FoveaKV**](https://github.com/Minerva-Laboratories/FoveaKV) ·
-[**SparsePage**](https://github.com/Minerva-Laboratories/SparsePage) ·
-[**DepthSkip**](https://github.com/Minerva-Laboratories/DepthSkip) ·
-[**OpenDecider**](https://github.com/Minerva-Laboratories/OpenDecider)
+[**SparsePage**](https://github.com/Minerva-Laboratories/SparsePage)
 
 </div>
 
@@ -35,44 +33,35 @@ HgRT (Python package `hgrt`) is the runtime that serves Minerva Laboratories' mo
 |---|---|---|
 | Mercurius-0.5 (`hgrt.mercurius_packed`) | Mercurius-0.5-4B-Preview, Q4_0 / Q8_0 weights as stored | `python -m hgrt.serve.server` |
 | Qwen3.5 / 3.6 MoE (`hgrt.moe`) | experts streamed from NVMe (e.g. Qwen3.6-35B-A3B on 6 GB) | `python -m hgrt.serve.moe` |
-| Long-context stack (`hgrt.pipeline`) | Qwen3.5: DepthSkip prompt pass, FoveaKV + Glance decode, OpenDecider | `python -m hgrt` |
+| Long-context generation | Quantized models with chunked prefill and CUDA graph decode | `hgrt generate` |
 | Generic adapters (`hgrt.generic`) | dense, Qwen3.5 hybrid and sliding-window models | Python |
 | Mercurius-1-4B (`hgrt.mercurius_engine`) | exact NF4 weights, TurboQuant 4-bit KV cache | Python |
 
 ## Setup
 
-Requirements: Linux, an NVIDIA GPU with CUDA, Python ≥ 3.12, PyTorch ≥ 2.10 with CUDA, and transformers ≥ 5.2. Kernels
-are JIT-compiled with `torch.utils.cpp_extension` for the local GPU on first use, so **`ninja` must be on `PATH`** and
-**`nvcc` must match the CUDA major version of torch**. Build outputs are cached under `~/.cache/hgrt` (`HGRT_BUILD_DIR`).
+Download **hgrt-install.pyz** from the release assets and run one command on Linux with Python 3.12 or newer, an NVIDIA driver, the CUDA toolkit and a C++ compiler.
 
 ```bash
-git clone --recursive https://github.com/Minerva-Laboratories/HgRT.git && cd HgRT
-scripts/setup.sh                 # submodules at the pinned commits, editable installs, CPU-only tests
+python3 hgrt-install.pyz
 ```
 
-`scripts/setup.sh` runs `git submodule update --init --recursive`. It then installs `third_party/sparsepage`,
-`third_party/depthskip`, `third_party/opendecider` and HgRT itself (`.[test]`) in editable mode, installs FoveaKV's
-`requirements-gpu.txt`, and runs `pytest -m "not gpu"`. FoveaKV is not pip-installed. `hgrt.deps` puts
-the selected FoveaKV
-codec on `sys.path` (see [Long-context reads](#long-context-reads-foveakv-and-glance)).
-
-The Mercurius engines don't need the submodules, so a plain `pip install -e .` is enough to run them. Its dependencies
-are torch, transformers, numpy and safetensors. The long-context stack needs `.[stack]` (SparsePage and DepthSkip)
-installed as well.
-
-### Installing the paired CUDA wheels
-
-For the 0.4.0rc2 long-context runtime, install both wheels together in a Python 3.12+
-environment with CUDA PyTorch, a matching CUDA toolkit, a C++ compiler and Ninja.
+The installer verifies both bundled wheels, creates an isolated environment under
+`~/.local/share/hgrt/0.4.0rc3`, installs Python dependencies and builds the core
+CUDA extensions. It uses uv when available and otherwise uses Python venv and pip.
+The first installation needs internet access for third-party dependencies.
+Model weights are separate. The MoE expert backend also requires [ggml](#qwen35--36-moe-engine).
 
 ```bash
-python -m pip install ./sparsepage-0.3.0rc1-py3-none-any.whl ./hgrt-0.4.0rc2-py3-none-any.whl
-python -c "from hgrt import deps; from sparsepage import PageStage; print(deps.foveakv_gpu().CODEC)"
+source ~/.local/share/hgrt/0.4.0rc3/bin/activate
+hgrt doctor
+hgrt generate --model /path/to/local-w8-model --prompt "Explain sparse attention."
 ```
 
-The wheels include the default FoveaKV v2 codec and kernel sources. First use builds
-native extensions locally. Optional DepthSkip and OpenDecider components, model
-weights and external MoE backends are separate. See [MoE setup](docs/MOE_ENGINE.md).
+Use `--current` to install into an active environment or `--prefix DIR` to choose a location.
+Use `--skip-build` to defer compilation. Model-specific kernels compile on demand.
+Run `hgrt doctor --build` to retry compilation. Developers can run `bash scripts/setup.sh`
+in a checkout with its pinned SparsePage submodule. The release includes FoveaKV v2.
+
 
 SparsePage scores pages before FoveaKV refines tokens within the selection. In
 compute mode the coarse plane stays on the GPU. Memory mode moves the coarse
@@ -131,40 +120,24 @@ Chat server (OpenAI-compatible, one conversation at a time):
 python -m hgrt.serve.server --model /path/to/Mercurius-0.5-4B-Preview --port 8090    # --kv foveakv | exact, --no-glance, --kv-depth, --mtp 0..7
 ```
 
-### Long-context stack and OpenDecider
-
-```bash
-python -m hgrt generate --prompt "$(cat long_document.txt) Summarize:" --plan g512 --decode glance20
-python -m hgrt fit-maps --model Qwen/Qwen3.5-9B --cuts 16 24             # DepthSkip maps, cached in HGRT_MAPS_DIR
-python -m hgrt decide-fit --ckpt runs/x9b/model.pt --out maps_cut24.pt --cut 24 --calib states.jsonl
-python -m hgrt decide --ckpt runs/x9b/model.pt --maps maps_cut24.pt     # OpenDecider /v1/decide, DepthSkip state pass
-```
+### Quantized text generation
 
 ```python
 from hgrt.pipeline import Pipeline
 
-p = Pipeline("Qwen/Qwen3.5-9B")
-snap = p.prefill(ids, "g512")                       # DepthSkip prompt pass, handed off to the decode loop
-nll, stats = p.perplexity(snap, targets, "glance20")
-text = p.generate("... Summarize:", max_new=64, plan="g512", decode="glance20")
+model = Pipeline("/path/to/local-w8-model")
+print(model.generate("Explain sparse attention.", max_new=64, decode="glance20"))
 ```
 
-- **Prefill plans** (`hgrt.pipeline.PREFILLS`): `exact`, `full`, `cut24`, `cut16`, `cut16_tail32`, `g512`, `f64_g512`
-  (`f64_g512` also gives the first 64 tokens full depth).
-- **Decode caches**: any name from the table below (default `glance20`).
+The adapter processes every layer during chunked prefill. The decode cache controls which pages each subsequent token reads.
 
 ### Mercurius-1-4B engine
 
 The engine needs the deployed Mercurius-1-4B checkpoint, which is not distributed with this repository.
-`scripts/mercurius1_prepare.py` loads that checkpoint once through OpenDecider's deploy code, which takes about 8 min.
-It dumps the exact NF4 tensors, the prefill snapshots and the reference generations into `HGRT_MERCURIUS_DIR`.
+Use an existing NF4 export with its matching prefill snapshots and reference generations.
 
 ```bash
 export HGRT_MERCURIUS_DIR=/path/to/work           # weights.pt, snapshots, references
-export MERCURIUS_ROOT=/path/to/mercurius-checkpoint
-export HGRT_WIKITEXT=/path/to/text.txt            # any long text, for the long-context prompts
-export OPENDECIDER_ROOT=third_party/opendecider   # the default
-python scripts/mercurius1_prepare.py              # once
 python tests/test_mercurius.py                    # kernels, engine vs reference, graph == eager, lossless speculation
 ```
 
@@ -268,14 +241,10 @@ Further settings are fields of `hgrt.moe.engine.MoeConfig`. Design, measurements
 | `HGRT_FOVEAKV_CODEC`, `HGRT_FOVEAKV` | `v2`, unset | FoveaKV codec and checkout |
 | `HGRT_GGML_DIR`, `HGRT_GGML_INCLUDE` | `~/llama.cpp/build/bin`, `~/llama.cpp/ggml/include` | llama.cpp build for the MoE engine |
 | `HGRT_CUDA_SYNC` | `blocking` | how the host waits for the GPU |
-| `HGRT_MAPS_DIR` | `~/.cache/hgrt/maps` | fitted DepthSkip maps |
-| `HGRT_FIT_DATA` | unset | parquet of texts for map fitting (falls back to WikiText-2 windows) |
 | `HGRT_ENCODE_GRAPH`, `HGRT_STACK_KERNEL` | `1`, `1` | `0`: eager block encode / PyTorch reference read |
 | `HGRT_PREFILL_GEMM`, `HGRT_GDN_PREFILL`, `HGRT_GEMV_FMA` | `q4`, `chunk`, unset | Mercurius-0.5 kernel variants (see below) |
 | `HGRT_MERCURIUS_DIR` | `~/.cache/hgrt/mercurius` | Mercurius-1-4B work directory: `weights.pt`, snapshots, `prefill_extra.pt` |
-| `MERCURIUS_ROOT`, `HGRT_WIKITEXT` | unset | inputs of `scripts/mercurius1_prepare.py` |
 | `MERC_PREFILL_EXTRA` | `$HGRT_MERCURIUS_DIR/prefill_extra.pt` | expanded-form MLA maps for the Mercurius-1-4B prefill |
-| `OPENDECIDER_ROOT` | `third_party/opendecider` | OpenDecider checkout |
 
 Tests take their inputs from `HGRT_MERCURIUS05`, `HGRT_MOE_GGUF`, `HGRT_MOE_CFG`, `HGRT_GENERIC_TEST_MODEL`,
 `HGRT_TEST_PAYLOAD` and skip when unset.
@@ -343,22 +312,46 @@ Tests take their inputs from `HGRT_MERCURIUS05`, `HGRT_MOE_GGUF`, `HGRT_MOE_CFG`
 - *Native prefill.* The NF4 weights are dequantized to bf16 and run through cuBLAS GEMMs, with fla `chunk_gdn2` and a
   Triton flash kernel over the expanded MLA form. The MLA codes are written by the decode encode kernel.
 
-**Long-context stack** (`stack.py`, `pipeline.py`, `caches.py`, `engine.py`, `decide.py`).
+**Long-context stack** (`stack.py`, `pipeline.py`, `caches.py`, `engine.py`).
 
-- *DepthSkip prefill* (`pipeline.py`). The prompt, minus its last token, goes through `depthskip.segment_prefill` with
-  graded per-token depth. Closed-form ridge maps, fitted per model in minutes from unlabeled text, write the caches of
-  the skipped upper layers. The last token runs every layer and gives the first logits. The Hugging Face cache is then
-  handed off to the decode loop.
+- *Prefill* (`pipeline.py`). The generic adapter processes the prompt in chunks and records the queries used for clustering.
 - *Decode reads* (`glance_stack.py`, `stack.py`). Each attention layer stores FoveaKV codes and a bf16 recent window;
   page summaries are computed when a page is encoded, and each step scores the pages and reads the selected ones. There
   is no host sync, so the step can be captured in a CUDA graph.
 - *Qwen3.5 decode engine* (`engine.py`, `awq.py`, `kernels.py`, `csrc/gemv.cu`, `csrc/ops.cu`). Captured CUDA graphs run
   4-bit GEMVs (Q4_0-style, or AWQ int4 as stored) and fused DeltaNet / norm / RoPE ops. Caches that are
   graph-capturable, such as the stack, run inside one graph per token. Other caches run eagerly between graph segments.
-- *OpenDecider* (`decide.py`). The state is encoded once with a DepthSkip cut, using maps fitted on the decider's own
-  backbone. Every question then runs all layers on that cache. Cut 24 is the serving default.
 
 ## Performance
+
+### Preliminary measurements for 0.4.0rc3
+
+On a 6 GB RTX 4050 Laptop GPU, a quantized Qwen3.6-35B-A3B GGUF model
+processed one 16K prompt in 152.7 seconds. Decode used 28 GPU and 16 host
+expert slots per layer, two CPU threads, compute placement, 4-bit summaries,
+20% page selection and 2+2+2 refinement at 10% and 3% of the context.
+Each trial replayed the same 80 tokens. Times are medians after 16 warmup tokens.
+
+| Page ranking | Expert prefetch | Decode ms/token | Expert reads MB/token |
+|---|---:|---:|---:|
+| Uncaptured | 4 | 124.1–129.7 | 149–162 |
+| CUDA graph | 4 | 118.4–120.1 | 149–152 |
+| CUDA graph | 6 | 112.9–113.2 | 164–165 |
+| CUDA graph | 8 | 112.3 | 200 |
+
+The intervals span two trials. Width eight had one trial. All seven runs
+matched the 80 reference logit hashes from RC2. Caches warmed across trials.
+Page ranking uses a CUDA graph by default for supported multilevel MoE reads.
+Use `--prefetch 6` for the measured balance of latency and traffic or
+`--no-graph-selection` to disable captured ranking.
+
+A separate synthetic 128K **single-layer** memory-mode prefill test measured
+217.3 ms for 257 queries, down from 225.2 ms with expanded masks and the
+previous indexing. These medians cover 12 alternating trials per implementation.
+The layer used two KV heads, group eight, width 256, 20% page selection
+and three 2-bit levels. Full-model measurements at longer contexts and
+additional devices are planned.
+
 
 **Mercurius-0.5, RTX 4050 Laptop (6 GB).** Decode in ms per generated token with CUDA graphs, 160 tokens after a
 420-token prompt (measured with HgRT 0.3.0). The speculative runs emitted exactly the plain greedy tokens. MLA cache
@@ -390,16 +383,15 @@ src/hgrt/
   glance_mla.py           Glance read of the Mercurius-0.5 MLA cache
   moe/                    MoE engine: tiers, reader, CPU / GPU expert kernels, MTP, saved states
   generic/                adapters and graph decoder for standard models
-  pipeline.py, engine.py  long-context stack: DepthSkip prefill, Qwen3.5 decode engine (awq.py, kernels.py)
+  pipeline.py, engine.py  quantized generation and CUDA decode
   caches.py               KV read factory (glance_stack.py, stack.py, dyn.py)
   serve/                  OpenAI-compatible servers (Mercurius-0.5, MoE), sessions, tool calls
-  decide.py               OpenDecider /v1/decide with the DepthSkip state pass
   mercurius_engine.py     Mercurius-1-4B engine (mercurius_mtp.py, mercurius_prefill.py, mercurius_kernels.py)
   csrc/                   CUDA sources (MoE C++ sources in moe/csrc/)
 benchmarks/               Mercurius-0.5 engine and attention-kernel benchmarks
 scripts/                  setup, model preparation, logo generation
 tests/                    pytest suite (CPU and gpu-marked)
-third_party/              foveakv, foveakv_v2 (pinned copy), sparsepage, depthskip, opendecider
+third_party/              foveakv, foveakv_v2 (pinned copy), sparsepage
 ```
 
 ## Testing
@@ -438,8 +430,6 @@ With the checkpoint, it also runs the whole engine and checks:
 |---|---|---|
 | [FoveaKV](https://github.com/Minerva-Laboratories/FoveaKV) | KV-cache codecs: rotated gain-shape 2+2-bit pages, decode kernels with a page-list mode | `third_party/foveakv` (on `sys.path`) |
 | [SparsePage](https://github.com/Minerva-Laboratories/SparsePage) (`sparsepage`) | decode-time page selection: page summaries, score / select / combine kernels | `third_party/sparsepage` |
-| [DepthSkip](https://github.com/Minerva-Laboratories/DepthSkip) (`depthskip`) | prompt pass: layer skipping with ridge maps, graded per-token depth, part skips | `third_party/depthskip` |
-| [OpenDecider](https://github.com/Minerva-Laboratories/OpenDecider) (`opendecider`) | calibrated typed decisions on a frozen LM, no text generation | `third_party/opendecider` (installed by `scripts/setup.sh`) |
 
 HgRT holds the engines, the cache glue, the servers and the CLI. The submodules are pinned to specific commits, so update them with `git submodule update`.
 

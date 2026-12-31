@@ -544,8 +544,12 @@ class GlanceStack(LevelDiagnostics, StackCache):
         if self.legacy_scores:
             # Preserve the legacy fp32 scale round trip at the streaming eager boundary.
             q = qs.view(self.Hkv * G, D) / self.scale
-        _, base_lse = self._psc(q, npg, self._base_eager, npg, with_base=True)
-        self._select_pages(re, npg, m)
+        if self.custom_levels and getattr(self, "graph_selection", False):
+            from .page_graph import rank_pages
+            rank_pages(self, q, npg, m)
+        else:
+            _, base_lse = self._psc(q, npg, self._base_eager, npg, with_base=True)
+            self._select_pages(re, npg, m)
         self.last_sel = self._sel[:, :m]
         if self.custom_levels:
             from .nested_cuda import fixed_pages

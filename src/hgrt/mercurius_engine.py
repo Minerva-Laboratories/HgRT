@@ -9,7 +9,7 @@ Positions and tokens live on the GPU; no host synchronization inside a generatio
 
 Every kernel computes each of the M rows with the arithmetic of the single-token case, so the M-row verification pass
 produces bit-identical logits for the tokens it shares with plain decoding (tests/test_mercurius.py checks it).
-The weights come from scripts/mercurius1_prepare.py (one load of the deployed transformers model)."""
+The weights come from the prepared checkpoint export (one load of the deployed transformers model)."""
 import math
 
 import torch
@@ -395,7 +395,7 @@ class MercuriusEngine:
     # ------------------------------------------------------------------------------------------------ state hand-off
     @torch.no_grad()
     def load(self, snap):
-        """state after a prompt, from scripts/mercurius1_prepare.py snapshots (deployed transformers prefill)."""
+        """state after a prompt, from the prepared checkpoint export snapshots (deployed transformers prefill)."""
         T = int(snap["ids"].shape[0])
         assert T + 64 < self.Tmax
         for i in self.attn_ids:

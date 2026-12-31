@@ -449,6 +449,9 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=None, help="--chat")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="render history by the template's own rule (earlier reasoning dropped: the cache rolls back)")
+    ap.add_argument("--prefetch", type=int, default=MoeConfig.prefetch,
+                    help="expert predictions per layer, zero disables prefetch")
+    ap.add_argument("--no-graph-selection", action="store_true", help="disable captured page ranking")
     ap.add_argument("--prefill-chunk", type=int, default=512, help="tokens per expert pass in the prefill")
     ap.add_argument("--summary-seed", choices=["legacy", "shared_v1"], default="legacy")
     ap.add_argument("--kv-bits", type=int, choices=range(2, 9), help="total FoveaKV shape precision per coordinate")
@@ -497,7 +500,8 @@ def main(argv=None):
                 setattr(a, k, v)
         if "--host-slots" in given and "--host-floor-gb" not in given:
             a.host_floor_gb = 0.0                      # an explicit size is a fixed size
-    mc = MoeConfig(host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
+    mc = MoeConfig(prefetch=a.prefetch, graph_selection=not a.no_graph_selection,
+                   host_slots=a.host_slots, vram_slots=a.vram_slots, cpu_kernel=a.cpu_kernel, cpu_threads=a.cpu_threads,
                    sparsepage=not a.no_sparsepage, foveakv=not a.no_foveakv, keep=a.keep, exact_read=a.exact_read)
     mc.yarn = a.yarn
     mc.native_policy, mc.native_stage_pages = a.native_policy, a.native_stage_pages

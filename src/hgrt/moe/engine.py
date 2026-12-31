@@ -74,7 +74,7 @@ class MoeConfig:
     host_max: int = 72
     host_slots: int = 72             # experts per layer held in host memory (about 2 MB each: 5.5 GB)
     host_policy: str = "lfuh"        # default since the 2026-12-27 decode gate (32 host slots, 4 prompts, same tokens):
-    prefetch: int = 4                # plain 9.09 / k=2 spec 9.95 tok/s vs heat + prefetch 8: 7.19 / 7.07
+    prefetch: int = 4                # predicted experts per layer
                                      # (next layer's predicted experts read ahead; 0 = off)
     host_decay: float = 0.99         # host_policy "lfuh" (LFU with history): decay per token
     cancel_prefetch: bool = True     # prefetches no token used are cancelled while still queued (never read)
@@ -119,6 +119,7 @@ class MoeConfig:
     pf_rows: int = 128               # glance prefill: rows per block (one decoded page union per block and KV head)
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
+    graph_selection: bool = True     # capture page ranking separately when reductions need live dimensions
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
 
@@ -138,6 +139,8 @@ class MoeConfig:
 
     def validate_read(self):
         PagePolicy.from_config(self).validate(sparsepage=self.sparsepage)
+        if type(self.prefetch) is not int or self.prefetch < 0:
+            raise ValueError("prefetch must be a nonnegative integer")
         if self.pf_reuse_bytes < 0:
             raise ValueError("negative prefill reuse budget")
         if min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
@@ -818,6 +821,9 @@ class MoeRunner(Runner):
             self._graphs = self._capture()
         self.ga = bool(self.mc.graph and self.mc.graph_attend and self.comp and snap["T"] > self.mc.exact_read
                        and all(can_fuse_attention(c) for c in self.comp.values()))
+        for c in (self.comp or {}).values():
+            if getattr(c, "custom_levels", False) and hasattr(c, "_select_pages"):
+                c.graph_selection = self.mc.graph and self.mc.graph_selection
         if self.ga:
             for c in self.comp.values():
                 if not hasattr(c, "npg_dev"):

@@ -1,5 +1,4 @@
-"""Locate the components. SparsePage, DepthSkip and OpenDecider are installed packages (pip install -e third_party/<name>);
-FoveaKV's GPU caches are a module of its repository, put on sys.path here.
+"""Resolve SparsePage and the bundled FoveaKV codec.
 
 FoveaKV codec (one per process; both define the module `gpu.foveakv_gpu`):
   HGRT_FOVEAKV_CODEC=v2 (default): third_party/foveakv_v2, a pinned copy (see its PIN.md):

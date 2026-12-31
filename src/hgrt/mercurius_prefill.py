@@ -9,7 +9,7 @@ Layer-major over the whole prompt, token-chunked:
   * MLA: the chunk's TurboQuant codes written into the engine's cache by the decode encode kernel; the chunk's keys are
     decoded back from those codes (so prefill attends to exactly what decode will read) into per-group GQA keys
     in the expanded form, [rope(R0^T kr) | k_res | k_nope,g] * 1/rms_g (448 wide; k_up on the decoded latent) and values
-    W_v,g latent (256 wide), then a Triton flash kernel (OpenDecider's wide_attention: online softmax, no attention
+    W_v,g latent (256 wide), then a Triton flash kernel (online softmax, no attention
     matrix) for the chunk's queries (Q_EXP_h maps + RoPE) against all keys so far;
   * the last position's logits through the engine's NF4 head (as decode), the normed final hidden of every position
     returned for the MTP cache.
@@ -144,7 +144,7 @@ class Prefill:
         Kg = torch.empty(1, NG, T, 448, dtype=torch.bfloat16, device=DEV)
         Vg = torch.empty(1, NG, T, HD, dtype=torch.bfloat16, device=DEV)
         o_all = torch.empty(T, NH * HD, dtype=torch.bfloat16, device=DEV)
-        from opendecider.wide_attention import wide_attention
+        from .wide_attention import wide_attention
         import time
         pf = self.gprof if self.profile else None
 
