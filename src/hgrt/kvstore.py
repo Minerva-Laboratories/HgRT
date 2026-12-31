@@ -176,13 +176,18 @@ PF_STATS = dict(rows=0, cand_tokens=0, kept_tokens=0, union_tokens=0)   # glance
                                                                          # / decoded and multiplied (the union)
 
 
-def _segment(st, Q, K, V, j, mask=None):
+def _segment(st, Q, K, V, j, mask=None, *, page_mask=None):
     """online softmax: add keys K / values V (n, D) for queries Q (r, D) to partial sum j of st = [m, l, acc (2, r, D)].
     Rows whose keys are all masked in this segment add nothing (their running max is kept finite-safe)."""
     m, l, acc = st
     s = Q @ K.t()
     if mask is not None:
         s.masked_fill_(mask, -float("inf"))
+    if page_mask is not None:
+        # The CUDA fill broadcasts a single decision across all query heads and
+        # 128 tokens without materializing the token mask.
+        b, pages = page_mask.shape
+        s.view(-1, b, pages, BLK).masked_fill_(page_mask[None, :, :, None], -float("inf"))
     mn = torch.maximum(m, s.amax(-1))
     ms = torch.where(torch.isinf(mn), torch.zeros_like(mn), mn)      # all -inf so far: subtract 0 (no NaN)
     f = torch.exp(m - ms)
@@ -193,7 +198,7 @@ def _segment(st, Q, K, V, j, mask=None):
     acc[j].addmm_(p, V)
 
 
-def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
+def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512, *, reuse_bytes=0):
     """The final Glance read for a prefill chunk (MoeConfig.pf_read "glance"): attend_chunk's inputs and output, but
     each (row, KV head) reads only its kept pages, selected by the decode read's own rule (GlanceStack._psc: summaries,
     sigma, 'sum' / 'max' group rule with the row's exact base lse; m = the cache's n_open()).
@@ -207,6 +212,8 @@ def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
     from .glance_stack import RK, estimate_pages, aggregate_heads
     Hkv, M, D = k.shape
     G = q.shape[0] // Hkv
+    if slice_tok <= 0 or slice_tok % BLK or reuse_bytes < 0:
+        raise ValueError("prefill slices need whole pages and a nonnegative reuse budget")
     npg, mk = c._npg(), c.n_open()
     if mk == 0:
         return attend_chunk(c, q, k, v)
@@ -228,6 +235,10 @@ def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
         lam, nu = c.lamres[:, 1:npg, :RK], c.lamres[:, 1:npg, RK]
         out = torch.empty(Hkv, G, M, D, device=dev)
         st = PF_STATS
+        # Local to this chunk. Reuse only if the selected union covers all
+        # candidates, which fixes the same ascending order for every slice.
+        reuse = {} if (q.is_cuda and M > rows and
+                       2 * Hkv * P * BLK * D * 4 <= reuse_bytes) else None
         for r0 in range(0, M, rows):
             r1 = min(M, r0 + rows)
             b = r1 - r0
@@ -255,16 +266,29 @@ def attend_chunk_glance(c, q, k, v, rows=128, slice_tok=SLICE, page_slice=512):
                       torch.zeros(2, G * b, D, device=dev)]
                 used = sel[h].any(0)
                 upg = used.nonzero().view(-1)                                   # kept by some row (page - 1)
-                every = bool(sel[h].all())
+                every = mk == P
                 tok = ((upg[:, None] + 1) * BLK + torch.arange(BLK, device=dev)).reshape(-1)
                 st["union_tokens"] += b * len(tok)
+                cacheable = reuse is not None and upg.numel() == P
+                if c.kraw.is_cuda and getattr(c, "custom_levels", False):
+                    tok = tok.int()  # both archive gathers consume int32
                 for a in range(0, len(tok), slice_tok):
                     t = tok[a:a + slice_tok]
-                    mask = None
+                    mask = page_mask = None
                     if not every:
                         pi = upg[a // BLK:(a + len(t)) // BLK]
-                        mask = (~sel[h][:, pi]).repeat_interleave(BLK, -1).repeat(G, 1)   # (G * b, len(t))
-                    _segment(s_, qr, decode_tok(c, "k", h, t), decode_tok(c, "v", h, t), 0, mask)
+                        dropped = ~sel[h][:, pi]
+                        if q.is_cuda:
+                            page_mask = dropped
+                        else:
+                            mask = dropped.repeat_interleave(BLK, -1).repeat(G, 1)
+                    pair = reuse.get((h, a)) if cacheable else None
+                    if pair is None:
+                        pair = (decode_tok(c, "k", h, t), decode_tok(c, "v", h, t))
+                        if cacheable and r1 < M:
+                            reuse[h, a] = pair
+                    _segment(s_, qr, *pair, 0, mask, page_mask=page_mask)
+                    del pair
                 _segment(s_, qh, kx[h], vx[h], 1, cmask)
                 o = s_[2][1] + s_[2][0] @ c.R
                 out[h, :, r0:r1] = (o / s_[1][:, None]).view(G, b, D)

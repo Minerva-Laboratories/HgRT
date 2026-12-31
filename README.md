@@ -60,6 +60,30 @@ The Mercurius engines don't need the submodules, so a plain `pip install -e .` i
 are torch, transformers, numpy and safetensors. The long-context stack needs `.[stack]` (SparsePage and DepthSkip)
 installed as well.
 
+### Installing the paired CUDA wheels
+
+For the 0.4.0rc1 long-context runtime, install both wheels together in a Python 3.12+
+environment with CUDA PyTorch, a matching CUDA toolkit, a C++ compiler and Ninja.
+
+```bash
+python -m pip install ./sparsepage-0.3.0rc1-py3-none-any.whl ./hgrt-0.4.0rc1-py3-none-any.whl
+python -c "from hgrt import deps; from sparsepage import PageStage; print(deps.foveakv_gpu().CODEC)"
+```
+
+The wheels include the default FoveaKV v2 codec and kernel sources. First use builds
+native extensions locally. Optional DepthSkip and OpenDecider components, model
+weights and external MoE backends are separate. See [MoE setup](docs/MOE_ENGINE.md).
+
+SparsePage scores pages before FoveaKV refines tokens within the selection. In
+compute mode the coarse plane stays on the GPU. Memory mode moves the coarse
+plane off the GPU too. Summaries and exact windows remain resident. With FoveaKV
+disabled, memory mode stages native keys and values for the selected pages.
+
+The optional Triton convolution for supported Qwen3.5 DeltaNet layers uses
+`HGRT_HYBRID_CONV=1`. For compressed Glance prefill, `MoeConfig.pf_reuse_bytes`
+limits temporary storage for decoded key and value pairs within a chunk. Zero
+disables reuse. Both options default to off.
+
 ## Quickstart
 
 ### Mercurius-0.5 engine

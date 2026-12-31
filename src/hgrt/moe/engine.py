@@ -115,6 +115,7 @@ class MoeConfig:
                                      # once for the span, so the experts are streamed once per span instead of once per
                                      # chunk (NVMe / PCIe bytes / span-over-chunk). Costs the span's residual stream and
                                      # shared-expert output on the GPU (2 x span x H x 4 B). 0 = chunk-major (before).
+    pf_reuse_bytes: int = 0         # temporary decoded K/V within one CUDA prefill chunk
     pf_rows: int = 128               # glance prefill: rows per block (one decoded page union per block and KV head)
     yarn: float = 0.0                # > 0: static YaRN with this factor (model card: past 262,144 positions; factor 2
                                      # for ~524K, 4 for ~1M; affects short texts too, so only when needed)
@@ -137,6 +138,8 @@ class MoeConfig:
 
     def validate_read(self):
         PagePolicy.from_config(self).validate(sparsepage=self.sparsepage)
+        if self.pf_reuse_bytes < 0:
+            raise ValueError("negative prefill reuse budget")
         if min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
             raise ValueError("prefill work sizes must be positive")
         if self.sparsepage and not self.foveakv and self.pf_read != "dense":
@@ -269,6 +272,8 @@ class MoeRunner(Runner):
         self.cfg = cfg
         self.tok = Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
         self.m = load_model(cfg, path)
+        from ..generic.causal_conv import configure_causal_conv
+        self.cuda_conv_layers = configure_causal_conv(self.m)
         self.hybrid, self.types = True, list(cfg.layer_types)
         self.n_layers = cfg.num_hidden_layers
         self.attn_ids = [i for i, t in enumerate(self.types) if t == "full_attention"]
@@ -411,7 +416,8 @@ class MoeRunner(Runner):
         if self.mc.pf_read == "glance":
             if not hasattr(c, "_psc"):
                 raise ValueError(f"pf_read glance needs the glance page read, got {c.name!r}")
-            return kvstore.attend_chunk_glance(c, q, k, v, rows=self.mc.pf_rows)
+            return kvstore.attend_chunk_glance(c, q, k, v, rows=self.mc.pf_rows,
+                                                reuse_bytes=self.mc.pf_reuse_bytes)
         if self.mc.pf_read != "dense":
             raise ValueError(f"pf_read: dense | glance, got {self.mc.pf_read!r}")
         return kvstore.attend_chunk(c, q, k, v)
