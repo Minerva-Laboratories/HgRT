@@ -126,10 +126,27 @@ __global__ void values(Stage p, const float *weights, float *out) {
     out[(size_t(blockIdx.x) * gridDim.y + a)*D + x] = acc;
 }
 
-extern "C" int nested_launch_v3(const Stage *p, int heads, int dim, int op,
+// Reuse the exact log normalizers and reduce across all queries sharing
+// this KV head. Adjacent threads read adjacent slots for every query.
+__global__ void rank_scores(Stage p, const float *lse, float *scores) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= p.slots) return;
+    int head = blockIdx.y * p.group;
+    float best = p.logits[size_t(head) * p.slots + col] - lse[head];
+    for (int j = 1; j < p.group; ++j) {
+        float x = p.logits[size_t(head+j) * p.slots + col] - lse[head+j];
+        if (x > best || isnan(x)) best = x;
+    }
+    scores[size_t(blockIdx.y) * p.slots + col] = best;
+}
+
+extern "C" int nested_launch_v4(const Stage *p, int heads, int dim, int op,
                               const float *weights, float *out, cudaStream_t s) {
     if (dim != 128 && dim != 256) return cudaErrorInvalidValue;
-    if (op == 3) {
+    if (op == 4) {
+        dim3 grid((p->slots+127)/128, heads);
+        rank_scores<<<grid,128,0,s>>>(*p,weights,out);
+    } else if (op == 3) {
         dim3 grid((p->slots+127)/128, heads);
         metadata<<<grid,dim,0,s>>>(*p,dim);
     } else if (op == 2) {

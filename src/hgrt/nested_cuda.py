@@ -24,7 +24,7 @@ def extension():
                 build_directory=str(dst), is_python_module=False,
                 extra_cuda_cflags=["-O3", "-allow-unsupported-compiler"])
     lib = ct.CDLL(path)
-    fn = lib.nested_launch_v3
+    fn = lib.nested_launch_v4
     fn.argtypes = [ct.POINTER(Stage), ct.c_int, ct.c_int, ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p]
     fn.restype = ct.c_int
     fn.archive = lib.nested_archive
@@ -120,7 +120,8 @@ def decode(c, qr, ids, exact_lse, live=None, length=None, window=None, *, slots=
                 scores = torch.cat((logits, exact), -1).log_softmax(-1)[..., :slots].amax(1)
             else:
                 lse = torch.logaddexp(exact_lse, logits.logsumexp(-1))
-                scores = (logits - lse[..., None]).amax(1)
+                scores = qr.new_empty((h, slots))
+                launch(4, lse.contiguous(), scores)
             if active is not None:
                 scores = scores.gather(1, active.long())
                 if count is not None:
