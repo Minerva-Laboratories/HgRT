@@ -74,6 +74,7 @@ def test_shared_policy():
     for key in ("rho", "heads", "sbits", "cluster_win", "mem", "legacy_scores", "seed_policy", "fine_fraction"):
         assert getattr(dense, key) == getattr(session, key)
     assert session.attend_kernel.__func__ is dense.attend_kernel.__func__
+    assert session.mem_stats() is None
     with pytest.raises(ValueError, match="budget"):
         kvstore.restore(session, {"fine_fraction": .1})
     with pytest.raises(ValueError, match="placement"):
@@ -85,3 +86,60 @@ def test_invalid_fraction(value):
     from hgrt.caches import PagePolicy
     with pytest.raises(ValueError, match="fine_fraction"):
         PagePolicy(fine_fraction=value).build(1, 1024, None, None, "cpu")
+
+
+def test_policy_defaults_and_validation():
+    from hgrt.caches import PagePolicy
+    from hgrt.moe.engine import MoeConfig
+
+    assert PagePolicy.from_config(MoeConfig()) == PagePolicy()
+    for options in (dict(fine_fraction=.05, kv_mem=True, kv_tier="nvme"),
+                    dict(fine_fraction=.05, foveakv=False),
+                    dict(cluster_win=129), dict(native_stage_pages=2)):
+        with pytest.raises(ValueError) as e:
+            PagePolicy(**options).validate()
+        with pytest.raises(ValueError) as f:
+            MoeConfig(**options).validate_read()
+        assert str(e.value) == str(f.value)
+
+
+def test_rank_order_and_ties():
+    from hgrt.glance_stack import GlanceStack
+    scores = torch.tensor([[9., 1., 3., 2., 3., 2.], [9., 1., 1., 1., 1., 1.]])
+    assert GlanceStack._rank_pages(scores, 3).tolist() == [[2, 4, 3], [1, 2, 3]]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_cluster_when_exact_tail_retires(incremental):
+    from hgrt.glance_stack import make_paged_attention
+    from hgrt.stack import D
+    from hgrt import kvstore
+
+    # Whole-prompt windows start at zero. Incremental windows skip the exact sink.
+    end = 1024 + (128 if incremental else 0)
+    t = end + 127
+    k, v = torch.randn(2, t + 1, 1, D, dtype=torch.bfloat16,
+                       generator=torch.Generator().manual_seed(92))
+    def build():
+        c = make_paged_attention(1, 2048, "cpu", cluster_win=1024, incremental=incremental,
+                                 fine_fraction=.05)
+        if incremental:
+            kvstore.append_rows(c, k[:t].transpose(0, 1), v[:t].transpose(0, 1))
+        else:
+            c.prefill(k[:t].float(), v[:t].float())
+            c.after_prefill()
+        return c
+
+    eager, replay = build(), build()
+    assert eager.raw0 == replay.raw0 == end - 128
+    eager.append(k[t:].float(), v[t:].float())
+    replay.graph_setup()
+    replay.pre_step()
+    assert eager.raw0 == replay.raw0 == end
+    if incremental:
+        assert eager.cl_start == replay.cl_start == end
+    else:
+        assert eager.cl_end == replay.cl_end == end
+    for plane in eager.PLANES:
+        stop = end // 128 if plane.endswith("mu") else end
+        assert torch.equal(getattr(eager, plane)[:, :stop], getattr(replay, plane)[:, :stop])

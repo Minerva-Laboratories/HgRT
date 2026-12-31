@@ -13,3 +13,5 @@ License: Apache-2.0, the same as FoveaKV (`LICENSE` and `NOTICE` beside this fil
 
 The `third_party/foveakv` (v1) submodule stays at its v1 commit: FoveaKV's `unified` branch carries codec v2 in
 `gpu/`, so moving the submodule there would turn the v1 selection into v2.
+
+HgRT also adds the optional `host_archive` argument to `GainShape`. Progressive memory mode allocates both code planes, gains and block means directly in pinned host memory. This changes allocation only. The quantization tables and CUDA pass ABI are unchanged.

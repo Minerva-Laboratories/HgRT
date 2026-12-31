@@ -83,6 +83,42 @@ class PagePolicy:
     def from_config(cls, config):
         return cls(**{f.name: getattr(config, f.name) for f in fields(cls)})
 
+    def validate(self, *, sparsepage=True):
+        if self.fine_fraction is not None and not (
+                sparsepage and self.foveakv and self.page_read == "glance" and not self.kv_tier
+                and type(self.fine_fraction) in (int, float) and 0 <= self.fine_fraction <= 1):
+            raise ValueError("fine_fraction requires SparsePage + FoveaKV in RAM and a fraction in [0,1]")
+        if self.page_read not in ("glance", "stack"):
+            raise ValueError("page_read must be glance or stack")
+        if self.native_policy not in ("legacy", "shared_v1") or (self.native_policy != "legacy" and
+                (not sparsepage or self.foveakv or self.page_read != "glance")):
+            raise ValueError("shared_v1 requires the native final SparsePage reader")
+        if sparsepage and (type(self.keep) not in (int, float) or not 0 < self.keep <= 1):
+            raise ValueError("SparsePage keep must be in (0, 1]")
+        if self.summary_seed not in ("legacy", "shared_v1"):
+            raise ValueError("summary_seed must be legacy or shared_v1")
+        if self.glance_heads not in ("sum", "max") or self.summary_bits not in (4, 32):
+            raise ValueError("SparsePage needs heads sum or max and 4- or 32-bit summaries")
+        if type(self.cluster_win) is not int or self.cluster_win < 0 or self.cluster_win % 128:
+            raise ValueError("cluster_win must be zero or a positive multiple of 128")
+        if self.exact_read < 0:
+            raise ValueError("exact_read must be nonnegative")
+        if type(self.native_stage_pages) is not int or self.native_stage_pages < 0:
+            raise ValueError("native_stage_pages must be a nonnegative integer")
+        if self.native_stage_pages and not (self.kv_mem and sparsepage and not self.foveakv):
+            raise ValueError("native_stage_pages requires native memory mode")
+        if type(self.native_reuse_pages) is not int or self.native_reuse_pages < 0:
+            raise ValueError("native_reuse_pages must be a nonnegative integer")
+        if self.native_reuse_pages and not (self.kv_mem and sparsepage and not self.foveakv):
+            raise ValueError("native_reuse_pages requires native memory mode")
+        if sparsepage and not self.foveakv:
+            if self.kv_offload or self.kv_tier:
+                raise ValueError("native SparsePage has no residual code planes or file tier")
+        if self.kv_mem and (not sparsepage or self.page_read != "glance"):
+            raise ValueError("kv_mem requires the final SparsePage reader")
+        if self.kv_tier and (not self.kv_mem or self.kv_offload):
+            raise ValueError("NVMe pages require kv_mem and no residual offload")
+
     def _stage(self, Hkv, cap, head_dim, device):
         if self.native_reuse_pages >= (cap + 127) // 128:
             raise ValueError("native_reuse_pages exceeds the non-sink page capacity")
@@ -106,6 +142,7 @@ class PagePolicy:
         return stage
 
     def layers(self, ids, Hkv, cap, head_dim, group_size, device, *, incremental=False):
+        self.validate()
         stage = None if self.foveakv else self._stage(Hkv, cap, head_dim, device)
         layers = {}
         for i in ids:
@@ -116,9 +153,8 @@ class PagePolicy:
         return layers
 
     def build(self, Hkv, cap, head_dim, group_size, device, *, incremental=False, stage=None):
+        self.validate()
         if not self.foveakv:
-            if self.fine_fraction is not None or self.kv_offload or self.kv_tier:
-                raise ValueError("native pages have no FoveaKV planes")
             if incremental:
                 from .native import NativePages
                 return NativePages(Hkv, cap, head_dim, group_size, self, device, stage=stage)

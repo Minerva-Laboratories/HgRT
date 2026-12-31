@@ -88,24 +88,24 @@ class MoeConfig:
     graph: bool = True
     stream_fp32: bool = True         # residual stream in fp32 (sublayers in bf16)
     sparsepage: bool = True          # decode reads: only the top `keep` of the 128-token pages (+ the recent window)
-    foveakv: bool = True             # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
-    keep: float = 0.2
-    page_read: str = "glance"        # page selection: "glance" = the final read (glance_stack: rank 8, sigma 1,
+    foveakv: bool = PagePolicy.foveakv  # decode reads: 4-bit (2+2) FoveaKV codes instead of 16-bit K/V
+    keep: float = PagePolicy.keep
+    page_read: str = PagePolicy.page_read  # page selection: "glance" = the final read (glance_stack: rank 8, sigma 1,
                                      # 'sum' rule, clustered pages); "stack" = the older public SparsePage read (A/B)
-    glance_heads: str = "sum"        # glance: GQA group rule, "sum" of normalised masses (GLANCE) or "max"
-    native_policy: str = "legacy"    # native bf16 only. shared_v1 uses shared seeds, stable ties and decimal budgets
-    cluster_win: int = 16384         # glance: tokens per clustering window (0: contiguous pages)
-    summary_bits: int = 32           # glance: page summaries fp32 (GLANCE default) or 4 ("s4", 8x smaller)
-    kv_mem: bool = False             # retired native pages or FoveaKV code planes in pinned memory
-    mem_cache: float = 1.5           # memory mode: cache slots per KV head = mem_cache x the kept pages
-    kv_offload: bool = False         # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
-    kv_tier: str = ""                # memory mode storage tier: "" off | "nvme" = code planes as page records in a file,
+    glance_heads: str = PagePolicy.glance_heads  # glance: GQA group rule, "sum" of normalised masses (GLANCE) or "max"
+    native_policy: str = PagePolicy.native_policy  # native bf16 only. shared_v1 uses shared seeds, stable ties and decimal budgets
+    cluster_win: int = PagePolicy.cluster_win  # glance: tokens per clustering window (0: contiguous pages)
+    summary_bits: int = PagePolicy.summary_bits  # glance: page summaries fp32 (GLANCE default) or 4 ("s4", 8x smaller)
+    kv_mem: bool = PagePolicy.kv_mem  # retired native pages or FoveaKV code planes in pinned memory
+    mem_cache: float = PagePolicy.mem_cache  # memory mode: cache slots per KV head = mem_cache x the kept pages
+    kv_offload: bool = PagePolicy.kv_offload  # memory mode: the codes' residual planes in pinned host memory (read over PCIe)
+    kv_tier: str = PagePolicy.kv_tier  # memory mode storage tier: "" off | "nvme" = code planes as page records in a file,
                                      # LRU cache of them in pinned host memory (hgrt.kvtier; exact, option)
-    tier_dir: str = ""               # tier: directory of the record file ("" = HGRT_KV_TIER_DIR or the temp dir)
-    tier_host: float = 6.0           # tier: host cache pages per KV head = this x the kept pages
-    tier_margin: float = 0.5         # tier: prefetch the pages of a keep x (1 + margin) selection (0 = no prefetch)
-    tier_threads: int = 4            # tier: I/O threads
-    exact_read: int = 1024           # attention is read exactly while the context is at most this long
+    tier_dir: str = PagePolicy.tier_dir  # tier: directory of the record file ("" = HGRT_KV_TIER_DIR or the temp dir)
+    tier_host: float = PagePolicy.tier_host  # tier: host cache pages per KV head = this x the kept pages
+    tier_margin: float = PagePolicy.tier_margin  # tier: prefetch the pages of a keep x (1 + margin) selection (0 = no prefetch)
+    tier_threads: int = PagePolicy.tier_threads  # tier: I/O threads
+    exact_read: int = PagePolicy.exact_read  # attention is read exactly while the context is at most this long
     pf_read: str = "dense"           # compressed prefill attention: "dense" = every coded page (O(T^2)); "glance" = each
                                      # (row, KV head) reads only its kept pages by the decode read's rule
                                      # (kvstore.attend_chunk_glance; chunk-start rule). Option until the GPU gate.
@@ -122,60 +122,36 @@ class MoeConfig:
     graph_attend: bool = True        # compressed reads inside the decode graphs (the cache's graph_attend: device-side
                                      # counts, one graph per segment between expert hand-offs); False: eager reads
 
-    native_stage_pages: int = 0      # per KV head, shared across native layers. 0 uses SparsePage sizing
+    native_stage_pages: int = PagePolicy.native_stage_pages  # per KV head, shared across native layers. 0 uses SparsePage sizing
 
-    native_reuse_pages: int = 0      # optional replicas per KV head in each native layer
+    native_reuse_pages: int = PagePolicy.native_reuse_pages  # optional replicas per KV head in each native layer
 
-    summary_seed: str = "legacy"     # shared_v1 for a basis independent of prefill chunking
-    fine_fraction: float | None = None    # full-context fraction refined within selected pages
-    legacy_scores: bool = False       # reproduce existing full-capacity score reductions when resuming
+    summary_seed: str = PagePolicy.summary_seed  # shared_v1 for a basis independent of prefill chunking
+    fine_fraction: float | None = PagePolicy.fine_fraction  # full-context fraction refined within selected pages
+    legacy_scores: bool = PagePolicy.legacy_scores  # reproduce existing full-capacity score reductions when resuming
 
     def validate_read(self):
-        if self.fine_fraction is not None and not (
-                self.sparsepage and self.foveakv and self.page_read == "glance" and not self.kv_tier
-                and type(self.fine_fraction) in (int, float) and 0 <= self.fine_fraction <= 1):
-            raise ValueError("fine_fraction requires SparsePage + FoveaKV in RAM and a fraction in [0,1]")
-        if self.page_read not in ("glance", "stack"):
-            raise ValueError("page_read must be glance or stack")
-        if self.native_policy not in ("legacy", "shared_v1") or (self.native_policy != "legacy" and
-                (not self.sparsepage or self.foveakv or self.page_read != "glance")):
-            raise ValueError("shared_v1 requires the native final SparsePage reader")
-        if self.sparsepage and (type(self.keep) not in (int, float) or not 0 < self.keep <= 1):
-            raise ValueError("SparsePage keep must be in (0, 1]")
-        if self.summary_seed not in ("legacy", "shared_v1"):
-            raise ValueError("summary_seed must be legacy or shared_v1")
-        if self.glance_heads not in ("sum", "max") or self.summary_bits not in (4, 32):
-            raise ValueError("SparsePage needs heads sum or max and 4- or 32-bit summaries")
-        if type(self.cluster_win) is not int or self.cluster_win < 0 or self.cluster_win % 128:
-            raise ValueError("cluster_win must be zero or a positive multiple of 128")
-        if self.exact_read < 0 or min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
-            raise ValueError("exact_read must be nonnegative and prefill work sizes positive")
-        if type(self.native_stage_pages) is not int or self.native_stage_pages < 0:
-            raise ValueError("native_stage_pages must be a nonnegative integer")
-        if self.native_stage_pages and not (self.kv_mem and self.sparsepage and not self.foveakv):
-            raise ValueError("native_stage_pages requires native memory mode")
-        if type(self.native_reuse_pages) is not int or self.native_reuse_pages < 0:
-            raise ValueError("native_reuse_pages must be a nonnegative integer")
-        if self.native_reuse_pages and not (self.kv_mem and self.sparsepage and not self.foveakv):
-            raise ValueError("native_reuse_pages requires native memory mode")
-        if self.sparsepage and not self.foveakv:
-            if self.kv_offload or self.kv_tier:
-                raise ValueError("native SparsePage has no residual code planes or file tier")
-            if self.pf_read != "dense":
-                raise ValueError("native SparsePage requires exact dense prefill")
-        if self.kv_mem and (not self.sparsepage or self.page_read != "glance"):
-            raise ValueError("kv_mem requires the final SparsePage reader")
-        if self.kv_tier and (not self.kv_mem or self.kv_offload):
-            raise ValueError("NVMe pages require kv_mem and no residual offload")
+        PagePolicy.from_config(self).validate(sparsepage=self.sparsepage)
+        if min(self.prefill_chunk, self.attn_chunk, self.pf_rows) < 1:
+            raise ValueError("prefill work sizes must be positive")
+        if self.sparsepage and not self.foveakv and self.pf_read != "dense":
+            raise ValueError("native SparsePage requires exact dense prefill")
 
     def kv_read(self):
         """the decode read of the attention layers as a hgrt.caches name; "bf16" = exact"""
         rho = int(round(self.keep * 100))
         if self.sparsepage and self.foveakv:
             if self.page_read == "glance":
-                return f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}" + (f"-fine{100*self.fine_fraction:g}" if self.fine_fraction is not None else "") + ("-off" if self.kv_offload else "") + \
-                    (f"-mem{self.mem_cache:g}" if self.kv_mem else "") + \
-                    (f"-{self.kv_tier}{self.tier_host:g}" if self.kv_tier else "")
+                name = f"glance{rho}-{self.glance_heads}-c{self.cluster_win}-s{self.summary_bits}"
+                if self.fine_fraction is not None:
+                    name += f"-fine{100 * self.fine_fraction:g}"
+                if self.kv_offload:
+                    name += "-off"
+                if self.kv_mem:
+                    name += f"-mem{self.mem_cache:g}"
+                if self.kv_tier:
+                    name += f"-{self.kv_tier}{self.tier_host:g}"
+                return name
             return f"stack{rho}" + ("-off" if self.kv_offload else "")
         if self.sparsepage:
             return f"sparsepage{rho}" + ("-final" if self.page_read == "glance" else "") + ("-mem" if self.kv_mem else "")

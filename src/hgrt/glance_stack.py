@@ -30,8 +30,8 @@ work); the step itself stays one CUDA graph (graph_attend).
 
 The same reader handles whole prompts and incremental prefill. The latter retains its
 segment boundaries and global query metric for compatibility with existing snapshots.
-Expert routing is independent of attention. The optional LRU storage policy is a hybrid
-control that stages all planes of each page. It is not the progressive MLA reader.
+Expert routing is independent of attention. With fine_fraction set, the shared reader
+refines individual tokens only within selected pages. The legacy LRU stages whole pages.
 
 Every entry point runs outside autocast (fp32 as the reference), whatever the caller's context.
 
@@ -162,6 +162,8 @@ class GlanceStack(StackCache):
         assert heads in ("sum", "max"), heads
         assert sbits in (32, 4), sbits
         kw = dict(offload=offload) if offload else {}
+        if mem and fine_fraction is not None and offload:
+            kw["host_archive"] = True
         super().__init__(Hkv, Tmax, device, rho=rho, cov=True, bound=False, sig=SIG, **kw)
         npg = self.cap // BLK
         self.heads, self.cluster_win, self.sbits, self.exact_read = heads, cluster_win, sbits, exact_read
@@ -192,12 +194,7 @@ class GlanceStack(StackCache):
                 setattr(self, nm, self.tier.plane(nm))
             if pinned:
                 torch.cuda.empty_cache()
-        elif mem and fine_fraction is not None:
-            for nm in self.PLANES:
-                t = getattr(self, nm)
-                if t.is_cuda:
-                    setattr(self, nm, torch.zeros(t.shape, dtype=t.dtype, device="cpu", pin_memory=True))
-        elif mem:                         # memory mode: every code plane in pinned host memory (written by _encode)
+        elif mem and fine_fraction is None:  # whole-page LRU
             pin = lambda t: torch.zeros(t.shape, dtype=t.dtype).pin_memory()
             for nm in ("khi", "vhi", "klo", "vlo", "kg8", "vg8"):
                 setattr(self, nm, pin(getattr(self, nm)))
@@ -282,10 +279,19 @@ class GlanceStack(StackCache):
 
     @_fp32
     def append(self, k, v):
+        previous = self._raw0()
         super().append(k, v)
+        self._retire(previous)
         if self.exact_read and self.n <= self.exact_read:
             self.kex[self.n - 1] = k[0].to(torch.bfloat16)
             self.vex[self.n - 1] = v[0].to(torch.bfloat16)
+
+    def _retire(self, previous):
+        # Eager writes encode the page before shifting the exact tail. Graph
+        # replay encodes it on the next step. Close a ready cluster at the
+        # same logical token in either case, after the tail has advanced.
+        if V2 and self.cluster_win and self._raw0() > previous:
+            self._maybe_cluster()
 
     @_fp32
     def _encode(self, a, b, kx, vx, hold=True):
@@ -469,6 +475,24 @@ class GlanceStack(StackCache):
     def _score(self, re, qr, qs, npg):                                   # codec v2 StackCache.attend_kernel's hook
         self._psc(qs.view(self.Hkv * G, D) / self.scale, npg, self._base_eager, max(npg, 1))
 
+    @staticmethod
+    def _rank_pages(scores, count):
+        # Page zero belongs to the exact window. Stable ranking also fixes the
+        # reduction order when a selected set spans multiple CUDA warps.
+        return scores[:, 1:].argsort(dim=1, descending=True, stable=True)[:, :count] + 1
+
+    def _select_pages(self, reader, npg, count, graph=False):
+        if self.fine_fraction is None:
+            reader.select(self._scores, npg, count, self._sel, self.npg_dev if graph else None,
+                          float(self.rho) if graph else 0., self.ntok_dev if graph else None)
+            return
+        ranked = self._rank_pages(self._scores[:, :self._gP if graph else npg], count)
+        self._sel[:, :ranked.shape[1]].copy_(ranked)
+        if graph:
+            # The graph has capacity-sized buffers. Only the live prefix is read.
+            live = (self.npg_dev.double() * self.rho).ceil().to(torch.int32)
+            self.ntok_dev.copy_(torch.minimum(self.npg_dev - 1, live.clamp_min(1)) * BLK)
+
     def _read_selected(self, qr, tokens, tpb, partials, live=None):
         """One eager/graph path for the selected page pass, independent of the FFN."""
         if self.mem:
@@ -509,7 +533,7 @@ class GlanceStack(StackCache):
             # Preserve the legacy fp32 scale round trip at the streaming eager boundary.
             q = qs.view(self.Hkv * G, D) / self.scale
         _, base_lse = self._psc(q, npg, self._base_eager, npg, with_base=True)
-        re.select(self._scores, npg, m, self._sel, None, 0.0, None)
+        self._select_pages(re, npg, m)
         n_tok = m * BLK
         tpb = fg.tpb_for(n_tok, self.Hkv)
         nb1 = -(-n_tok // tpb)
@@ -532,7 +556,9 @@ class GlanceStack(StackCache):
 
     @_fp32
     def attend_ref(self, q):
-        sel = torch.topk(self.page_scores(q), self.n_open(), dim=-1).indices
+        scores = self.page_scores(q)
+        sel = (torch.topk(scores, self.n_open(), dim=-1).indices if self.fine_fraction is None
+               else self._rank_pages(scores, self.n_open()))
         self.last_sel = sel
         if self.fine_fraction is not None:
             from .progressive import reference
@@ -589,8 +615,9 @@ class GlanceStack(StackCache):
 
     @_fp32
     def pre_step(self):
-        n0 = self.n
+        n0, previous = self.n, self._raw0()
         super().pre_step()
+        self._retire(previous)
         if self.exact_read and n0 == self.exact_read:   # this step is the first one past the exact read
             self.recapture = True
         if hasattr(self, "_gP") and self._npg() >= self._gP and self._gP < self.cap // BLK:
@@ -627,7 +654,7 @@ class GlanceStack(StackCache):
             return torch.logsumexp(torch.cat([l0, lw], -1), -1)
 
         _, base_lse = self._psc(q, self.npg_dev, base, self._gP, with_base=True)
-        re.select(self._scores, npg_cap, self.m_max, self._sel, self.npg_dev, float(self.rho), self.ntok_dev)
+        self._select_pages(re, npg_cap, self.m_max, graph=True)
         if self.fine_fraction is None:
             p1 = self.p1_g
             self._read_selected(qr, self.m_max * BLK, self.tpb_g, p1, self.ntok_dev)
@@ -755,7 +782,9 @@ class GlanceStack(StackCache):
         return None if self.tier is None else self.tier.stats()
 
     def mem_stats(self):
-        """fetched bytes so far (all heads): the PCIe page traffic"""
+        """Bytes counted by the LRU. Direct mapped reads have no transfer counter."""
+        if self.fine_fraction is not None:
+            return None
         return int(self.pcie[0]) if self.mem and hasattr(self, "pcie") else 0
 
 
@@ -778,7 +807,9 @@ class StreamingGlanceStack(GlanceStack):
     def _retain(self, a, b, kx, vx):
         if b > self.cl_start:                                         # tokens not yet clustered: held (host bf16)
             s0 = max(a, self.cl_start)
-            self.held.append((s0, kx[s0 - a:].to("cpu", torch.bfloat16), vx[s0 - a:].to("cpu", torch.bfloat16)))
+            # A CPU bf16 input can alias the sliding tail. Retain independent rows.
+            self.held.append((s0, kx[s0 - a:].to("cpu", torch.bfloat16, copy=True),
+                              vx[s0 - a:].to("cpu", torch.bfloat16, copy=True)))
         self._maybe_cluster()                                         # (not from the re-encode itself)
 
     def reset_glance(self):
@@ -893,7 +924,7 @@ def make_paged_attention(Hkv, Tmax, device="cuda", *, head_dim=None, group_size=
 
 
 def make_glance(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None):
-    """glance<keep%>[-sum|-max][-c<cluster_win>][-s<summary bits>][-x<exact_read>][-off][-shared][-legacy_scores], e.g. glance20 (the final
+    """glance<keep%>[-sum|-max][-c<cluster_win>][-s<summary bits>][-x<exact_read>][-fine<percent>][-mem][-off][-shared][-legacy_scores], e.g. glance20 (the final
     read: keep 0.2, 'sum' rule, clustered windows of 16384, fp32 summaries, exact to 1024 tokens), glance20-s4,
     glance20-c0 (contiguous pages), glance20-max. Also reads the MoE engine's names (glance20-sum-c16384-s32)."""
     from .caches import PagePolicy

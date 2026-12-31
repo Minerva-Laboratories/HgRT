@@ -330,7 +330,7 @@ class GainShape(Base):
     rotated = True
 
     def __init__(self, Hkv, Tmax, device="cuda", mode="gs", bits=4, block_mean=True, gain_mode=None, seed=0, shrink=None,
-                 offload=False, residual=None):
+                 offload=False, residual=None, host_archive=False):
         # FOVEAKV_LEGACY_LAYOUT=1: the earlier streaming layout (diagnostics of stored results only)
         self.layout = "legacy" if os.environ.get("FOVEAKV_LEGACY_LAYOUT", "0") == "1" else ("fovea" if mode == "gs" else "none")
         super().__init__(Hkv, Tmax, device)
@@ -351,11 +351,18 @@ class GainShape(Base):
         cap = math.ceil(Tmax / BLK) * BLK
         self.cap = cap
         z8 = lambda *s: torch.zeros(*s, dtype=torch.uint8, device=device)
-        self.khi, self.vhi = z8(Hkv, cap, D // 4), z8(Hkv, cap, D // 4)
+        # The long archive must fit only on the chosen tier, even during construction.
+        if host_archive and (not offload or mode != "gs"):
+            raise ValueError("host_archive requires gain-shape codes and residual offload")
+        def plane(*shape, dtype=torch.uint8):
+            if host_archive:
+                return torch.zeros(shape, device="cpu", pin_memory=True, dtype=dtype)
+            return torch.zeros(shape, device=device, dtype=dtype)
+        self.khi, self.vhi = plane(Hkv, cap, D // 4), plane(Hkv, cap, D // 4)
         if not self.residual:
             self.klo = self.vlo = torch.zeros(1, 1, D // 4, dtype=torch.uint8, device=device)   # never read
         elif offload:
-            hz = lambda *s: torch.zeros(*s, dtype=torch.uint8).pin_memory()
+            hz = lambda *s: torch.zeros(s, dtype=torch.uint8, device="cpu", pin_memory=True)
             self.klo, self.vlo = hz(Hkv, cap, D // 4), hz(Hkv, cap, D // 4)
         else:
             self.klo, self.vlo = z8(Hkv, cap, D // 4), z8(Hkv, cap, D // 4)
@@ -366,16 +373,16 @@ class GainShape(Base):
             self.kmu = self.vmu = None
         else:
             # gain codes (int16 container; 10-bit fixed grid or legacy 8-bit)
-            self.kg8 = torch.zeros(Hkv, cap, dtype=torch.int16, device=device)
-            self.vg8 = torch.zeros_like(self.kg8)
+            self.kg8 = plane(Hkv, cap, dtype=torch.int16)
+            self.vg8 = plane(Hkv, cap, dtype=torch.int16)
             if self.gain_mode == "fixed10":
                 c = torch.arange(GAIN_NLEV, device=device, dtype=torch.float64)
                 g = (torch.exp(GAIN_LO + (c + 0.5) / GAIN_STEP) / math.sqrt(D)).float().contiguous()
                 self.glut = {"k": g, "v": g}            # one shared table, stride 0
                 self.glut_stride = 0
             nmu = cap // BLK if block_mean else 1
-            self.kmu = torch.zeros(Hkv, nmu, D, dtype=torch.float16, device=device)
-            self.vmu = torch.zeros_like(self.kmu)
+            self.kmu = plane(Hkv, nmu, D, dtype=torch.float16)
+            self.vmu = plane(Hkv, nmu, D, dtype=torch.float16)
         dev = device
         self.lut16, self.lut4n = LUT16.to(dev), LUT4N.to(dev)
         self.bnd16 = BND16.to(dev)
