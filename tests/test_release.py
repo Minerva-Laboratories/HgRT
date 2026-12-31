@@ -57,3 +57,11 @@ def test_wide_prefill_offset():
     mask = torch.ones(17, 41, device=q.device, dtype=torch.bool).triu(25)
     ref = score.masked_fill(mask, -torch.inf).softmax(-1) @ v.repeat_interleave(4, 1).float()
     torch.testing.assert_close(out.float(), ref, rtol=.02, atol=.005)
+
+
+def test_linear_cache_history_contract():
+    from hgrt.generic.adapters import LinCache
+    cache = LinCache([2, 5])
+    for layer in (None, 2, 5):
+        assert not cache.is_recording_past(layer)
+        assert cache.get_recurrent_states_to_keep(layer) == 0

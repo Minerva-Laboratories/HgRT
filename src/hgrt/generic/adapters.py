@@ -61,6 +61,10 @@ class LinCache:
     def is_recording_past(self, layer_idx=None):
         return False
 
+    def get_recurrent_states_to_keep(self, layer_idx=None):
+        """This cache retains the final recurrent state and no intermediate history."""
+        return 0
+
     def update_recurrent_state(self, s, layer_idx, **kw):
         l = self.layers[layer_idx]
         if self.static and l.recurrent_states[0] is not None:
