@@ -55,3 +55,29 @@ def test_snapshot_ownership(consume):
         assert len(snap["stores"]) == 2
         assert generate(runner, "bf16", snap, max_new=1, graph=True) == [1]
         assert len(steps) == 2
+
+
+@pytest.mark.parametrize("scheme", ["sparsepage20-final-mem", None])
+def test_native_memory_shares_only_stage(monkeypatch, scheme):
+    from hgrt.caches import PagePolicy
+    from hgrt.generic import adapters
+    import sparsepage
+    monkeypatch.setattr(adapters, "DEV", "cpu")
+    runner = SimpleNamespace(window={}, Hkv=2, G=4, hd=64)
+    stores = {i: adapters.Store(2, 64, 1024) for i in range(2)}
+    for store in stores.values():
+        store.put(torch.randn(2, 641, 64), torch.randn(2, 641, 64))
+        store.observe_q(torch.randn(8, 641, 64), 0)
+    # CPU references normally allocate no stage. Force a stage to exercise ownership.
+    orig = adapters.make_cache
+    def factory(*args, **kwargs):
+        c = orig(*args, **kwargs)
+        if c._host.stage is None:
+            c._host.stage = sparsepage.PageStage(2, 64, 4, "cpu")
+        return c
+    monkeypatch.setattr(adapters, "make_cache", factory)
+    policy = scheme or PagePolicy(foveakv=False, kv_mem=True, native_stage_pages=4)
+    caches = Runner.build(runner, policy, dict(T=641, cap=1024, stores=stores), 1)
+    assert caches[0]._host.stage is caches[1]._host.stage
+    assert caches[0].k.data_ptr() != caches[1].k.data_ptr()
+    assert caches[0]._host.tail_k.data_ptr() != caches[1]._host.tail_k.data_ptr()

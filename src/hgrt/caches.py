@@ -222,8 +222,10 @@ class PagePolicy:
             stage=stage, reuse_pages=self.native_reuse_pages)
 
 
-def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None):
+def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None, stage=None):
     if isinstance(name, PagePolicy):
+        if stage is not None:
+            return name.build(Hkv, Tmax, head_dim, group_size, device, stage=stage)
         return name.layers([0], Hkv, Tmax, head_dim, group_size, device)[0]
     if name == "fovea" or name.startswith(("glance", "fovea-")):
         from .glance_stack import make_glance
@@ -244,7 +246,7 @@ def make_cache(name, Hkv, Tmax, device="cuda", *, head_dim=None, group_size=None
             group_size = fg.G if group_size is None else group_size
         if var in ("final", "final-mem"):
             policy = PagePolicy(keep=int(base[len("sparsepage"):]) / 100, foveakv=False, kv_mem=var.endswith("-mem"))
-            return policy.build(Hkv, Tmax, head_dim, group_size, device)
+            return policy.build(Hkv, Tmax, head_dim, group_size, device, stage=stage)
         return make_native_pages(Hkv, Tmax, device, head_dim, group_size, int(base[len("sparsepage"):]) / 100,
                                  final=var == "final", variant=var)
     return foveakv_gpu().make(name, Hkv, Tmax)

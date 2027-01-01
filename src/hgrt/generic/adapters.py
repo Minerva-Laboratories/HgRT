@@ -344,6 +344,7 @@ class Runner:
         native = not policy.foveakv if policy else scheme.startswith("sparsepage")
         assert snap["T"] + extra <= snap["cap"], "prefill extra too small for this item"
         caches = {}
+        stage = None
         for i in tuple(snap["stores"]):
             st = snap["stores"][i]
             if i in self.window:
@@ -354,10 +355,20 @@ class Runner:
                 caches[i] = Dense16(st, snap["T"], self.G)
             elif native:
                 # A native reader is independent of the FoveaKV codec loaded in this process.
-                c = make_cache(scheme, self.Hkv, snap["cap"], str(st.k.device), head_dim=self.hd, group_size=self.G)
-                c.prefill(st.k[:, :snap["T"]].transpose(0, 1), st.v[:, :snap["T"]].transpose(0, 1))
-                if c.pages == "clustered":
-                    c.after_prefill(st.qm())
+                c = make_cache(scheme, self.Hkv, snap["cap"], str(st.k.device),
+                               head_dim=self.hd, group_size=self.G, stage=stage)
+                host = getattr(c, "_host", None)
+                if host is not None:
+                    # Layers execute serially on one stream. Only the transient gather buffer is shared.
+                    stage = host.stage
+                k, v = (x[:, :snap["T"]].transpose(0, 1) for x in (st.k, st.v))
+                if host is not None and c.pages == "clustered" and hasattr(c, "prefill_clustered"):
+                    c.prefill_clustered(k, v, st.qm())
+                else:
+                    c.prefill(k, v)
+                    if c.pages == "clustered":
+                        c.after_prefill(st.qm())
+                del k, v
                 caches[i] = c
             else:
                 FG = foveakv_gpu()
