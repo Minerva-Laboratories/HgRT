@@ -458,7 +458,7 @@ class GlanceStack(LevelDiagnostics, StackCache):
         valid = torch.arange(npg_cap, device=self.dev)[None, None] < npg_live
         valid = valid & (torch.arange(npg_cap, device=self.dev) > 0)[None, None]
         est = torch.where(valid, est, torch.full_like(est, -math.inf))
-        base = base_fn(qs) if self.heads == "sum" or self.fine_fraction is not None else None
+        base = base_fn(qs) if self.heads == "sum" or (with_base and self.fine_fraction is not None) else None
         sc = aggregate_heads(est, self.heads, base if self.heads == "sum" else None)
         self._scores[:, :npg_cap].copy_(torch.where(valid[:, 0], sc, torch.full_like(sc, -math.inf)))
         return (self._scores, base) if with_base else self._scores

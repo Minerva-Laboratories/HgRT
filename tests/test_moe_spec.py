@@ -7,7 +7,9 @@ from hgrt.generic.adapters import LinCache
 def test_gdn_rows_matches_steps(monkeypatch):
     import transformers.models.qwen3_5_moe.modeling_qwen3_5_moe as M
     for n in ("torch_recurrent_gated_delta_rule", "causal_conv1d_update", "torch_chunk_gated_delta_rule"):
-        monkeypatch.setattr(M, n, M.__dict__[n].__wrapped__)          # the torch paths (fla's kernels need a GPU)
+        # Newer Transformers wrappers dispatch CPU inputs to their torch fallback.
+        fn = getattr(M, n)
+        monkeypatch.setattr(M, n, getattr(fn, "__wrapped__", fn))
     from transformers import Qwen3_5MoeTextConfig
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeGatedDeltaNet
     from hgrt.moe.spec import gdn_rows

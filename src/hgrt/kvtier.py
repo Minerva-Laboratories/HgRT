@@ -44,7 +44,8 @@ def ext():
                           "kvtier_cuda" if cuda else "kvtier_cpu")
         os.makedirs(bd, exist_ok=True)
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc", "kvtier.cpp")
-        flags = ["-O2", "-std=c++17"] + (["-DKVTIER_CUDA"] if cuda else [])
+        # torch.utils.cpp_extension selects the standard required by its headers.
+        flags = ["-O2"] + (["-DKVTIER_CUDA"] if cuda else [])
         _EXT[cuda] = load("hgrt_kvtier_cuda" if cuda else "hgrt_kvtier_cpu", [src], build_directory=bd,
                           extra_cflags=flags, with_cuda=cuda, verbose=bool(os.environ.get("HGRT_BUILD_VERBOSE")))
     return _EXT[cuda]
