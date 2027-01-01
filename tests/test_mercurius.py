@@ -3,6 +3,7 @@ decode step, graph == eager, and the M-row verification pass == plain decoding b
 
     PYTHONPATH=src python tests/test_mercurius.py [weights.pt] [snapshot.pt]
 """
+import copy
 import math
 import os
 import sys
@@ -46,15 +47,27 @@ def quant_ref(x):
     return q.view(M, K), d
 
 
+def nf4_product(lin, levels, x):
+    """Compute every fp64 dot product while bounding the dequantized row buffer."""
+    rows = max(1, (8 << 20) // lin.K)
+    parts = []
+    for start in range(0, lin.N, rows):
+        chunk = copy.copy(lin)
+        chunk.N = min(rows, lin.N - start)
+        chunk.codes = lin.codes[start:start + chunk.N]
+        chunk.scales = lin.scales[start:start + chunk.N]
+        parts.append(x @ chunk.dequant(levels).double().T)
+    return torch.cat(parts, dim=-1)
+
+
 def nf4_ref(lin, levels, x, res=None, exact_act=True):
     """x (M, K) bf16 -> fp64 reference of the kernel (int8 activations, int16 levels) or of plain fp32 math."""
-    W = lin.dequant(levels).double()
     if exact_act:
         q, d = quant_ref(x)
         xa = (q.view(x.shape[0], -1, 32) * d[..., None]).view(x.shape).double()
     else:
         xa = x.double()
-    y = xa @ W.T
+    y = nf4_product(lin, levels, xa)
     if res is not None:
         y = y + res.double()
     return y
@@ -365,7 +378,7 @@ def ref_layer(E, i, h, pos, st, act8=False):
     def deq8(x):
         q, d = quant_ref(x.float())
         return (q.view(x.shape[0], -1, 32) * d[..., None]).view(x.shape)
-    lin = lambda L_, x: (deq8(x) if act8 else x).double() @ L_.dequant(lv).double().T
+    lin = lambda L_, x: nf4_product(L_, lv, (deq8(x) if act8 else x).double())
     d = E.layers[i]
     x = rms_ref(h, d["ln1"])
     if i in E.lin_ids:
@@ -432,7 +445,7 @@ def ref_engine_step(E, tok, pos, st, act8=False):
     if act8:
         q, dd = quant_ref(x.float())
         x = (q.view(1, -1, 32) * dd[..., None]).view(x.shape)
-    return (x.double() @ E.head.dequant(lv).double().T).float()[0]
+    return nf4_product(E.head, lv, x.double()).float()[0]
 
 
 def local_layer_errors(E, snap, tok):

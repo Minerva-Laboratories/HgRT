@@ -15,6 +15,8 @@
 //                attention straight from the codes, reduction, per-group V up-projection.
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
+#include <algorithm>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
@@ -1574,6 +1576,21 @@ void mla_attn(torch::Tensor Q, int64_t Ep, torch::Tensor cache, int64_t RW, torc
   int dev = 0, smem_sm = 0;
   cudaGetDevice(&dev);
   cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
+  int smem_blk = 0;
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&smem_blk, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  // Preserve each query's reduction order. Reuse the split buffers serially on
+  // this stream and advance the device position without a host synchronization.
+  if (sm > smem_blk) {
+    TORCH_CHECK(NQ > 1 && NQ <= 4, "MLA shared memory per query exceeds the device limit");
+    const int64_t width = (NQ + 1) / 2;
+    for (int64_t first = 0; first < NQ; first += width) {
+      const int64_t count = std::min(width, NQ - first);
+      mla_attn(Q.view({NQ, -1}).narrow(0, first, count), Ep, cache, RW, R0h, cbl, cbr,
+               first ? pos.add(first) : pos, inv_freq, part_o, part_ml,
+               out.view({NQ, -1}).narrow(0, first, count), r, scale, count);
+    }
+    return;
+  }
   const int per_sm = max(1, smem_sm / (sm + 1024));
   int nsm = 0;
   cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
@@ -1911,7 +1928,19 @@ void mla_attn_fd(torch::Tensor Q, int64_t Ep, torch::Tensor cache, int64_t RW, t
   cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
   const bool dbuf = mla_fd_smem(Ep, RW, NQ, true) <= smem_blk;
   const int sm = mla_fd_smem(Ep, RW, NQ, dbuf);
-  TORCH_CHECK(sm <= smem_blk, "mla_attn_fd: shared memory");
+  // Preserve each query's reduction order. Reuse the split buffers serially on
+  // this stream and advance the device position without a host synchronization.
+  if (sm > smem_blk) {
+    TORCH_CHECK(NQ > 1 && NQ <= 4, "MLA shared memory per query exceeds the device limit");
+    const int64_t width = (NQ + 1) / 2;
+    for (int64_t first = 0; first < NQ; first += width) {
+      const int64_t count = std::min(width, NQ - first);
+      mla_attn_fd(Q.view({NQ, -1}).narrow(0, first, count), Ep, cache, RW, R0h, cbl, cbr,
+               first ? pos.add(first) : pos, inv_freq, part_o, part_ml,
+               out.view({NQ, -1}).narrow(0, first, count), r, scale, count);
+    }
+    return;
+  }
   const int per_sm = max(1, min(2, smem_sm / (sm + 1024)));
   const int G = min(VS, nsm * per_sm);
 #define FD(NN, TT)                                                                                                 \
