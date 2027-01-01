@@ -39,6 +39,14 @@ HgRT (Python package `hgrt`) is the runtime that serves Minerva Laboratories' mo
 
 ## Setup
 
+For the published RC5 wheels in an existing Python 3.12 environment, run
+
+```bash
+python -m pip install --find-links https://github.com/Minerva-Laboratories/HgRT/releases/expanded_assets/v0.4.0rc5 hgrt==0.4.0rc5
+```
+
+Pip installs the Python dependencies. The installer below also prebuilds the CUDA extensions.
+
 Download **hgrt-install.pyz** from the release assets and run one command on Linux with Python 3.12 or newer, an NVIDIA driver, the CUDA toolkit and a C++ compiler.
 
 ```bash
@@ -147,6 +155,21 @@ print(model.generate("Explain sparse attention.", max_new=64, decode="glance20")
 ```
 
 The adapter processes every layer during chunked prefill. The decode cache controls which pages each subsequent token reads.
+
+**Mercurius-0.5 session replay (source branch only).** FoveaKV normally
+reuses the full prefix. A partial prefill chunk or tokens appended through
+decode can shift the boundary between compressed and exact reads. To follow
+the one-shot prefill schedule on a later feed, pass
+`Session(engine, replay_prefill=True)` or set `HGRT_SESSION_REPLAY_PREFILL=1`.
+The session restores an aligned prefill snapshot and recomputes the suffix.
+This costs an extra snapshot for a partial chunk and can replay a long reply.
+Eviction can force replay from the start. With MTP only completed prompt
+snapshots are eligible because interior drafts depend on the following token.
+Exact prompt retries can still reuse saved logits.
+
+On a single 18,432-token prompt with FoveaKV and MTP disabled, replay from
+14,336 after 15,020 cached tokens matched one-shot logits exactly and all
+32 greedy tokens. This test covers plain FoveaKV without Glance.
 
 ### Mercurius-1-4B engine
 

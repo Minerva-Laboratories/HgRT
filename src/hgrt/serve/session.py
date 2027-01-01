@@ -138,11 +138,14 @@ def _nbytes(x):
 
 class Session:
     def __init__(self, engine: PackedMercuriusEngine, chunk=1024, keep_states=12, every=8192, branch_mb=None,
-                 evict=None):
+                 evict=None, replay_prefill=None):
         self.e, self.chunk, self.keep_states, self.every = engine, chunk, keep_states, every
         self.branch_mb = BRANCH_MB if branch_mb is None else branch_mb
         self.evict = EVICT if evict is None else evict
         self.fovea = engine.kv == "foveakv"
+        if replay_prefill is None:
+            replay_prefill = os.environ.get("HGRT_SESSION_REPLAY_PREFILL", "0") == "1"
+        self.replay_prefill = self.fovea and replay_prefill
         if self.fovea and engine.fovea_prefill not in ("compressed", "dense4"):
             raise ValueError("Session with kv='foveakv' needs fovea_prefill 'compressed' or 'dense4' (chunked)")
         self.glance = engine.glance is not None
@@ -402,7 +405,14 @@ class Session:
             self.tokens.extend(toks[i - M:i])
             if self.fovea:
                 self.f_enc = e.f_enc
-            if i < n and self.every and (c0 + M) // self.every > c0 // self.every:
+            # Keep the last complete prefill chunk before a partial tail. A later
+            # extension can rebuild that tail with the one-shot chunk boundaries.
+            anchor = (self.replay_prefill and not self.mtp and
+                      0 < n - i < PF_CHUNK and (p0 + i) % PF_CHUNK == 0)
+            periodic = i < n and self.every and (c0 + M) // self.every > c0 // self.every
+            # An interior MTP entry already contains the next token. Replay
+            # may replace it, so only reuse completed prompt states with MTP.
+            if anchor or (periodic and not (self.replay_prefill and self.mtp)):
                 e.pos.fill_(c0 + M)                      # a state inside a long prefill (cheap later rollbacks)
                 if self.fovea:
                     self._boundary(c0 + M)
@@ -435,9 +445,14 @@ class Session:
         common = _lcp(np.asarray(self.tokens, dtype=np.int64), pa)
 
         def usable(states, m):              # the latest state usable for this prompt within its first m tokens
-            ks = [k for k, v in states.items() if k <= m and (k < P or (k == P and LOGITS and "logits" in v))]
+            ks = [k for k, v in states.items() if k <= m and
+                  ((k < P and (not self.replay_prefill or k % PF_CHUNK == 0))
+                   or (k == P and LOGITS and "logits" in v))]
             return max(ks) if ks else None
-        best, rec = (common if common == len(self.tokens) and common < P else usable(self.states, common)), None
+        # Decode can end on an aligned position too. Only saved prefill
+        # states establish that a prefix followed the prefill schedule.
+        append = not self.replay_prefill and common == len(self.tokens) and common < P
+        best, rec = (common if append else usable(self.states, common)), None
         for r in self.branches:
             if r["ta"].shape[0] > best and self._compat(r):
                 s_ = usable(r["states"], _lcp(r["ta"], pa))

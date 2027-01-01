@@ -69,3 +69,8 @@ else:
     res["peak_GiB"] = torch.cuda.max_memory_allocated() / 2**30
 torch.save(res, out)
 print({k: v for k, v in res.items() if not isinstance(v, (dict, torch.Tensor))})
+
+if mode == "fovea" and s.replay_prefill:
+    for case in ("B", "C", "D"):
+        torch.testing.assert_close(res[case]["logits"], res["A"]["logits"], rtol=0, atol=0)
+        assert res[case]["greedy"] == res["A"]["greedy"], case
