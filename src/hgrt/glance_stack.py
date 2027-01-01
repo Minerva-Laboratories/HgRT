@@ -350,23 +350,19 @@ class GlanceStack(LevelDiagnostics, StackCache):
         head's group, per cluster window (Glance's metric: the group's mean of E[q q^T] over every-4th queries)"""
         if not self.cluster_win:
             return
-        T = q.shape[1]
-        pos = torch.arange(c0, c0 + T)
-        keep = (pos % 4 == 0).nonzero()[:, 0]
-        if len(keep) == 0:
-            return
-        W = self.cluster_win
-        qk = q[:, keep.to(q.device)].float().view(self.Hkv, G, len(keep), D)
-        wins = (pos[keep] // W)
-        for w in wins.unique().tolist():
-            sel = (wins == w).nonzero()[:, 0].to(q.device)
-            x = qk[:, :, sel].reshape(self.Hkv, -1, D)
-            s = x.transpose(1, 2) @ x
-            cur = self.S.setdefault(w, [torch.zeros_like(s), 0])
-            cur[0] += s
-            cur[1] += x.shape[1]
-            self.S_all[0] += s
-            self.S_all[1] += x.shape[1]
+        from .query_metric import query_gram
+        end = c0 + q.shape[1]
+        width = self.cluster_win
+        for w in range(c0 // width, (end + width - 1) // width):
+            first, stop = max(c0, w * width), min(end, (w + 1) * width)
+            gram, count = query_gram(q[:, first - c0:stop - c0], first, self.Hkv)
+            if count:
+                if w not in self.S:
+                    self.S[w] = [torch.zeros_like(gram), 0]
+                self.S[w][0] += gram
+                self.S[w][1] += count
+                self.S_all[0] += gram
+                self.S_all[1] += count
 
     @_fp32
     def _maybe_cluster(self, partial=False):
@@ -857,15 +853,11 @@ class StreamingGlanceStack(GlanceStack):
         head's group (Glance's clustering metric: the group's mean of E[q q^T] over the prefill's every-4th queries)"""
         if not self.cluster_win:
             return
-        T = q.shape[1]
-        if T <= (-c0) % 4:
-            return
-        keep = torch.arange((-c0) % 4, T, 4, device=q.device)
-        if len(keep) == 0:
-            return
-        x = q[:, keep].float().reshape(self.Hkv, -1, D)
-        self.S_all[0] += x.transpose(1, 2) @ x
-        self.S_all[1] += x.shape[1]
+        from .query_metric import query_gram
+        gram, count = query_gram(q, c0, self.Hkv)
+        if count:
+            self.S_all[0] += gram
+            self.S_all[1] += count
 
     @_fp32
     def after_prefill(self, qm=None):

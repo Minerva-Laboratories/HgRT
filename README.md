@@ -520,3 +520,22 @@ It uses stable page selection in every arm and checks greedy token IDs. Reported
 latency excludes prefill, cache copying, graph capture and the warmup steps.
 Copying the cache requires additional VRAM. These timings describe steady-state
 decode and cannot predict time to first token.
+
+### Profiling one-shot generation
+
+```bash
+python benchmarks/decode_profile.py --model "$MODEL_DIR" --text "$PROMPT_FILE" --tokens 16384 --decode sparsepage20-final-mem
+```
+
+The profiler separates prompt processing, cache construction and steady-state
+decode. CUDA events bracket the attention calls between graph segments. The
+reported attention interval includes KV append and any stream stalls, and the
+remaining interval includes the linear-attention layers and model projections.
+Each interval is a separate median. Profiling events add overhead.
+
+Memory figures count live allocations tracked by PyTorch, excluding allocator
+reserves and host buffers. During one-shot generation, each layer releases its
+prefill store once the decode cache takes ownership of the required data.
+A snapshot returned by `Pipeline.prefill` stays reusable by default. The internal
+`consume_snapshot=True` setting transfers ownership and invalidates that
+snapshot for further use. Exact prefill still needs the full prompt store.

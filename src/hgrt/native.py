@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import torch
 
 from .caches import PagePolicy
+from .query_metric import query_gram
 
 PAGE = 128
 
@@ -85,11 +86,10 @@ class NativePages:
     def observe_q(self, q, c0):
         if not self.cluster_win:
             return
-        x = q[:, (-c0) % 4::4].float().reshape(self.k.shape[0], -1, self.k.shape[-1])
-        if x.shape[1]:
-            a = x.transpose(1, 2) @ x
-            self.qq = a if self.qq is None else self.qq + a
-            self.nq += x.shape[1]
+        gram, count = query_gram(q, c0, self.k.shape[0])
+        if count:
+            self.qq = gram if self.qq is None else self.qq + gram
+            self.nq += count
             self._host_qq = None
 
     def put(self, k, v):

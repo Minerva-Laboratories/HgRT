@@ -25,5 +25,6 @@ class Pipeline:
             raise ValueError("max_new must be nonnegative")
         ids = torch.tensor(self.R.tok(prompt)["input_ids"], device=DEV)
         snap = self.prefill(ids, extra=max_new + 8)
-        tokens = generate(self.R, decode, snap, max_new=max_new, stops=stop_ids(self.R), graph=True)
+        tokens = generate(self.R, decode, snap, max_new=max_new, stops=stop_ids(self.R), graph=True,
+                          consume_snapshot=True)
         return self.R.tok.decode(tokens)

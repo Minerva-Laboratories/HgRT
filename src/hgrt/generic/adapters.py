@@ -13,6 +13,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
 
 from ..caches import make_cache
+from ..query_metric import query_gram
 from ..deps import foveakv_gpu
 from .config import DEV, configure, model_dir
 from .weights import load_w8
@@ -99,14 +100,11 @@ class Store:
         self.n = 0
         self.qq, self.nq = None, 0                 # sum of q q^T per KV head over every 4th prefill query (glance metric)
 
-    def observe_q(self, q, pos):                   # q (Hq, t, D) post-RoPE, pos (t,) absolute positions
-        x = q[:, pos % 4 == 0].float()
-        Hkv = self.k.shape[0]
-        x = x.reshape(Hkv, -1, x.shape[-1])        # query heads h G .. h G + G - 1 pooled per KV head
-        with torch.autocast(x.device.type, enabled=False):     # fp32 sums: the prefill runs under bf16 autocast
-            a = x.transpose(1, 2) @ x
-        self.qq = a if self.qq is None else self.qq + a
-        self.nq += x.shape[1]
+    def observe_q(self, q, pos):
+        gram, count = query_gram(q, pos, self.k.shape[0])
+        if count:
+            self.qq = gram if self.qq is None else self.qq + gram
+            self.nq += count
 
     def qm(self):
         """the prompt's E[q q^T] per KV head (Hkv, D, D), or None"""
@@ -269,9 +267,9 @@ class Runner:
             q = q * sc[:, None, :, None].to(q.dtype)
         if prefill:
             st = cache
-            st.put(k[0].to(torch.bfloat16), v[0].to(torch.bfloat16))
+            st.put(k[0], v[0])
             if W is None:                            # global layers: the glance read's clustering metric
-                st.observe_q(q[0], self._pos[0])
+                st.observe_q(q[0], st.n - T)
             # flash attention with native GQA over the store (no K/V expansion: growing temporaries fragment the
             # caching allocator; on the Orin that took a 128K prefill past 48 GB); never the math backend
             o = self._prefill_attn(q, st, T, W)
@@ -337,7 +335,7 @@ class Runner:
             h = self.forward(ids[s:s + chunk], s, stores, lin, prefill=True)
         return dict(stores=stores, lin=lin, T=T, cap=cap, last_logits=self.logits(h[-1:])[0])
 
-    def build(self, scheme, snap, extra):
+    def build(self, scheme, snap, extra, *, consume_snapshot=False):
         from hgrt.caches import PagePolicy
         policy = scheme if isinstance(scheme, PagePolicy) else None
         if policy:
@@ -346,7 +344,8 @@ class Runner:
         native = not policy.foveakv if policy else scheme.startswith("sparsepage")
         assert snap["T"] + extra <= snap["cap"], "prefill extra too small for this item"
         caches = {}
-        for i, st in snap["stores"].items():
+        for i in tuple(snap["stores"]):
+            st = snap["stores"][i]
             if i in self.window:
                 caches[i] = Window16(st, snap["T"], self.G, self.window[i])
             elif exact or (not policy and scheme.startswith("quest") and i in sorted(self.attn_ids)[:2]):
@@ -377,4 +376,9 @@ class Runner:
                 if hasattr(c, "after_prefill"):      # glance: clustered pages in the prompt's query metric
                     c.after_prefill(st.qm())
                 caches[i] = c
+            if consume_snapshot:
+                # Retained exact and window caches own their store. Other
+                # readers can release the redundant prefill buffers now.
+                del snap["stores"][i]
+                del st
         return caches

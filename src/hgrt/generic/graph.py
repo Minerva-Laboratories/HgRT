@@ -111,7 +111,7 @@ class GraphDecoder:
             else:
                 cache.append(k[0].transpose(0, 1)[0:1].float(), v[0].transpose(0, 1)[0:1].float())
             o = cache.attend(q[0, :, 0].float()).reshape(1, 1, -1)
-        b["o"].copy_(o.to(b["o"].dtype))
+        b["o"].copy_(o)
 
     def start(self, lin):
         """load a snapshot's DeltaNet states into the static buffers (each generate: same addresses)"""
