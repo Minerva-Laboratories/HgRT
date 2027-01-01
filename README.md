@@ -69,6 +69,14 @@ compute mode the coarse plane stays on the GPU. Memory mode moves the coarse
 plane off the GPU too. Summaries and exact windows remain resident. With FoveaKV
 disabled, memory mode stages native keys and values for the selected pages.
 
+The generic runner shares the GPU staging buffer across serial native attention
+layers. Each layer retains its own host archive and exact window. SparsePage
+versions with `prefill_clustered` can cluster directly from the device snapshot
+before writing the archive. Earlier versions use the two-pass cache builder.
+The generic runner still stores dense KV during prefill. Intermediate chunks
+skip the last layer's output computation once its cache and query statistics
+are complete. The last chunk computes the logits as usual.
+
 The optional Triton convolution for supported Qwen3.5 DeltaNet layers uses
 `HGRT_HYBRID_CONV=1`. For compressed Glance prefill, `MoeConfig.pf_reuse_bytes`
 limits temporary storage for decoded key and value pairs within a chunk. Zero
@@ -499,6 +507,11 @@ state is left intact. Prefill and speculative multi-token verification are
 unchanged. The path requires Triton and was tested with Transformers 5.27.1.
 Use the default path when running with a different linear-attention backend.
 
+The independent `HGRT_HYBRID_CONV=1` option also supports Transformers'
+per-layer kernel interface. It accelerates eligible BF16 depthwise convolutions
+in prefill and single-token decode. Transformers handles convolution history
+and the chunked DeltaNet recurrence.
+
 ### Reproducing the benchmarks
 
 Run the following from this checkout with its dependencies installed. Set
@@ -539,3 +552,15 @@ prefill store once the decode cache takes ownership of the required data.
 A snapshot returned by `Pipeline.prefill` stays reusable by default. The internal
 `consume_snapshot=True` setting transfers ownership and invalidates that
 snapshot for further use. Exact prefill still needs the full prompt store.
+
+
+### Native memory staging
+
+Run `python benchmarks/native_stage.py --model "$MODEL_DIR" --text "$PROMPT_FILE"`
+to vary the shared GPU staging capacity. The benchmark replays one captured query
+per native layer, checks each attention output against the default buffer size,
+and reports median CUDA time across the layers. It uses stable page selection
+for this comparison. It excludes KV append and the rest of the model.
+A stage of S pages per KV head requires `2 * S * 128 * Hkv * head_dim * 2`
+bytes for BF16 keys and values. The device also keeps the exact window,
+first page and summaries.
