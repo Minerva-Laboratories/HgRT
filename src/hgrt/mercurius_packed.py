@@ -1233,6 +1233,8 @@ class PackedMercuriusEngine:
         need at the largest budget of its largest kept set + page 0, ties included) + 1/8 of that for boundary
         candidates, the listed-token refinement rows and their maps (every token of Tmax), the plane-1 slot map
         (memory mode). Fixed bytes per prefill instead of per-call allocations whose sizes grow with T."""
+        if self.kv == "exact":  # Standalone page selection has no FoveaKV planes.
+            return []
         g = getattr(self, "glance", None)
         if not g or getattr(self, "g_NP", None) is None or GLANCE_PF_READ != "block":
             return []
@@ -1257,6 +1259,8 @@ class PackedMercuriusEngine:
         """memory mode, pf_store "prefetch": the prefill's VRAM copy of one MLA layer's page records (every page of
         Tmax at the largest latent rank's record size): a fixed buffer sized from the settings, reused by every layer
         call (_glance_rec_prefetch)"""
+        if self.kv == "exact":  # Standalone page selection has no FoveaKV planes.
+            return []
         g = getattr(self, "glance", None)
         if not g or g.get("mode") != "memory" or g.get("pf_store", "prefetch") != "prefetch" or \
                 getattr(self, "g_NP", None) is None:

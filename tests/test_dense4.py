@@ -75,8 +75,8 @@ def d4_reference(e, d, qr, ql, M, c0):
             else:
                 cc, rc, gl, gr = d["g_cc"][tok], d["g_rc"][tok], d["f_gc"][tok], d["f_gr"][tok]
             c2, r2 = d["g_c2"][tok.cpu()].to(dev), d["g_r2"][tok.cpu()].to(dev)
-            lc = gm.levels(cc, c2, torch.zeros_like(cc), 1).view(nc, NH, 128) * e.g_glut128[gl.long()][..., None]
-            lr = gm.levels(rc, r2, torch.zeros_like(rc), 1) * e.g_glut64[gr.long()][:, None]
+            lc = gm.levels(cc, c2, torch.zeros_like(cc), 1, code=e.fovea["code"]).view(nc, NH, 128) * e.g_glut128[gl.long()][..., None]
+            lr = gm.levels(rc, r2, torch.zeros_like(rc), 1, code=e.fovea["code"]) * e.g_glut64[gr.long()][:, None]
             Yc, Yr = (lc @ e.f_R).view(nc, r), lr @ e.f_R64
             skr, skc, sv = e.g_shr[1], e.g_shr[1], e.g_shr[4]
         b = tok // 128

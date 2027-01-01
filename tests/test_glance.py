@@ -137,6 +137,8 @@ def test_compressed_prefill_batched_blse(mode, monkeypatch):
     glance_attn's own per-row glance_blse_k reads: every chunk / layer of a compressed Glance prefill attended both
     ways from the same state."""
     from hgrt import mercurius_packed as mp
+    # Only the row reader dispatches the two BLSE implementations.
+    monkeypatch.setattr(mp, "GLANCE_PF_READ", "rows")
     e = mp.PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=4096, maxM=1, mtp=False, fovea_prefill="compressed",
                                  glance={"mode": mode, "summary_bits": 4})
     f, errs = e._glance_pf_attn, []
@@ -176,7 +178,8 @@ def test_compressed_prefill_block_read_is_deterministic(mode, monkeypatch):
     f, res = e._glance_pf_attn, []
 
     def hook(d, qr, ql, M, c0, olat):
-        f(d, qr, ql, M, c0, olat)
+        # The block kernel reuses the query buffer as output. Replay identical inputs.
+        f(d, qr, ql.clone(), M, c0, olat)
         ref = olat.clone()
         f(d, qr, ql, M, c0, olat)
         res.append((c0, bool(torch.equal(olat, ref)), float((olat - ref).abs().max() / ref.abs().max())))

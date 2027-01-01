@@ -48,8 +48,12 @@ print(f"prefix reuse: same tokens {out2 == ref}, max|dlogit| {d:.4f}, top1 same 
 reply = out2
 more = tok("\n<|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n", add_special_tokens=False).input_ids
 before = dict(s.stats)
+# The final sampled token has not been consumed by step() yet.
+expected = 1 + len(more)
 s.feed(ids + reply + more)
-print(f"append: rollbacks {s.stats['rollbacks'] - before['rollbacks']} (want 0), prefilled {s.stats['prefilled'] - before['prefilled']} (want {len(more)})", flush=True)
+assert s.stats["rollbacks"] == before["rollbacks"]
+assert s.stats["prefilled"] - before["prefilled"] == expected
+print(f"append: rollbacks {s.stats['rollbacks'] - before['rollbacks']} (want 0), prefilled {s.stats['prefilled'] - before['prefilled']} (want {expected})", flush=True)
 # 2. rollback: depart inside the cache, then come back to the original prompt
 s.feed(ids[:len(ids) - 300] + tok("something else entirely", add_special_tokens=False).input_ids)
 lg3 = s.feed(ids).clone()

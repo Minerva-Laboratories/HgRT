@@ -323,13 +323,13 @@ def test_parity_with_mercurius_pipeline(hot, irdt):
 def test_engine_reads_graph_and_lossless():
     """every read (designed + compressed prefill, the default; designed + exact prefill; 0.3.1) and both 1 / rms
     storages: a 2,600-token prompt (3 compressed chunks), CUDA-graph decode == eager, MTP speculative decoding emits the
-    plain greedy tokens; the default engine is the designed read with compressed prefill and fp16 1 / rms; the
+    plain greedy tokens; the default engine is the designed read with compressed prefill and fp32 1 / rms; the
     compressed prefill allocates no exact prompt cache."""
     from hgrt.mercurius_packed import PackedMercuriusEngine
     e = PackedMercuriusEngine(os.environ["HGRT_MERCURIUS05"], Tmax=2800, glance=False)
     c = e.config()
     assert (c["fovea_read"], c["fovea_prefill"], c["fovea_ir"], c["sinks"], c["tail"]) == \
-        ("designed", "compressed", "fp16", 0, "block-retired")
+        ("designed", "compressed", "fp32", 0, "block-retired")
     g = torch.Generator().manual_seed(0)
     prompt = torch.randint(1000, 30000, (2600,), generator=g).tolist()
     outs = {}
