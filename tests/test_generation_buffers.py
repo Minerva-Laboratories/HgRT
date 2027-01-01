@@ -81,3 +81,41 @@ def test_native_memory_shares_only_stage(monkeypatch, scheme):
     assert caches[0]._host.stage is caches[1]._host.stage
     assert caches[0].k.data_ptr() != caches[1].k.data_ptr()
     assert caches[0]._host.tail_k.data_ptr() != caches[1]._host.tail_k.data_ptr()
+
+
+@pytest.mark.parametrize("linear_last", [False, True])
+@pytest.mark.parametrize("length", [3, 8, 9])
+def test_only_last_chunk_consumes_terminal_output(monkeypatch, linear_last, length):
+    from hgrt.generic import adapters
+    monkeypatch.setattr(adapters, "DEV", "cpu")
+    r = Runner.__new__(Runner)
+    r.mrope = r.hybrid = False
+    r.hd, r.Hkv, r.window, r.l4 = 4, 1, {}, None
+    r.rope = lambda q, k, *args: (q, k)
+    r.attn_ids, r.lin_ids = ([], [0]) if linear_last else ([0], [])
+    states, reads, mlp = [], [], []
+    def linear(y, cache_params):
+        states.append(y.size(1))
+        return y
+    def attention(q, store, t, window):
+        reads.append(t)
+        return q
+    r._prefill_attn = attention
+    identity = torch.nn.Identity()
+    attn = SimpleNamespace(q_proj=identity, k_proj=identity, v_proj=identity, o_proj=identity)
+    layer = SimpleNamespace(input_layernorm=identity, post_attention_layernorm=identity,
+                            self_attn=attn, linear_attn=linear,
+                            mlp=lambda y: mlp.append(y.size(1)) or y)
+    model = SimpleNamespace(embed_tokens=torch.nn.Embedding(10, 4), layers=[layer],
+                            rotary_emb=lambda *args: (None, None), norm=identity)
+    r.m = SimpleNamespace(model=model, lm_head=identity)
+    s = r.prefill(torch.arange(length), chunk=4)
+    final = (length - 1) % 4 + 1
+    assert mlp == [final]
+    if linear_last:
+        assert sum(states) == length
+    else:
+        assert reads == [final]
+        assert s["stores"][0].n == length
+        assert s["stores"][0].nq == (length + 3) // 4
+    assert torch.equal(s["last_logits"], model.embed_tokens.weight[length-1] * 4)

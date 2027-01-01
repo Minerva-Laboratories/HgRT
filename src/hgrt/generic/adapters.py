@@ -246,7 +246,7 @@ class Runner:
         with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
             return F.scaled_dot_product_attention(q, K.repeat_interleave(G, 1), V.repeat_interleave(G, 1), attn_mask=mask)
 
-    def _attn(self, a, x, cos, sin, cache, prefill, W=None):
+    def _attn(self, a, x, cos, sin, cache, prefill, W=None, *, cache_only=False):
         B, T, _ = x.shape
         hd = self.hd
         gate = None
@@ -270,6 +270,8 @@ class Runner:
             st.put(k[0], v[0])
             if W is None:                            # global layers: the glance read's clustering metric
                 st.observe_q(q[0], st.n - T)
+            if cache_only:
+                return None
             # flash attention with native GQA over the store (no K/V expansion: growing temporaries fragment the
             # caching allocator; on the Orin that took a 128K prefill past 48 GB); never the math backend
             o = self._prefill_attn(q, st, T, W)
@@ -296,8 +298,10 @@ class Runner:
         return a.o_proj(o)
 
     @torch.no_grad()
-    def forward(self, ids, pos0, caches, lin, prefill):
+    def forward(self, ids, pos0, caches, lin, prefill, *, cache_only=False):
         """ids (T,) -> hidden (T, H); or ids (B, T) with caches[i] a list of B caches (arms decoded together) -> (B, T, H)."""
+        if cache_only and not prefill:
+            raise ValueError("cache_only requires prefill")
         mm = self.m.model
         single = ids.dim() == 1
         ids2 = ids[None] if single else ids
@@ -310,10 +314,16 @@ class Runner:
             for i, layer in enumerate(mm.layers):
                 r = h
                 y = layer.input_layernorm(h)
+                # Intermediate chunks only contribute KV, query statistics and recurrent states.
+                # The final layer has no downstream consumer after writing these.
+                terminal = cache_only and i == len(mm.layers) - 1
                 if i in caches:
-                    y = self._attn(layer.self_attn, y, cos, sin, caches[i], prefill, self.window.get(i))
+                    y = self._attn(layer.self_attn, y, cos, sin, caches[i], prefill,
+                                   self.window.get(i), cache_only=terminal)
                 else:
                     y = layer.linear_attn(y, cache_params=lin)
+                if terminal:
+                    return None
                 h = r + y
                 h = h + layer.mlp(layer.post_attention_layernorm(h))
             h = mm.norm(h)
@@ -332,7 +342,7 @@ class Runner:
         lin = LinCache(self.lin_ids)
         h = None
         for s in range(0, T, chunk):
-            h = self.forward(ids[s:s + chunk], s, stores, lin, prefill=True)
+            h = self.forward(ids[s:s + chunk], s, stores, lin, prefill=True, cache_only=s + chunk < T)
         return dict(stores=stores, lin=lin, T=T, cap=cap, last_logits=self.logits(h[-1:])[0])
 
     def build(self, scheme, snap, extra, *, consume_snapshot=False):
