@@ -69,3 +69,24 @@ def test_linear_cache_history_contract():
         cache.increase_count(layer, 0)
         assert cache.get_conv_state(layer) is None
         assert cache.get_recurrent_state(layer) is None
+
+
+@pytest.mark.parametrize("uv", [True, False])
+@pytest.mark.parametrize("fla", [True, False])
+def test_linear_installer_extra(tmp_path, monkeypatch, uv, fla):
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    install = runpy.run_path(str(SCRIPTS / "install_bundle.py"))["install"]
+    (tmp_path / "pyvenv.cfg").touch()
+    calls = []
+    monkeypatch.setattr(shutil, "which", lambda _: "/bin/uv" if uv else None)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    args = SimpleNamespace(current=False, prefix=tmp_path, offline=True, no_deps=False,
+                           skip_build=True, fla=fla)
+    wheels = [str(tmp_path / name) for name in ("hgrt-1-py3-none-any.whl", "sparsepage-1-py3-none-any.whl")]
+    install(args, "1", wheels)
+    assert calls[0][-2:] == [wheels[0] + ("[linear]" if fla else ""), wheels[1]]
+    assert "--no-index" in calls[0]
+    assert calls[1][-1] == "hgrt.doctor"

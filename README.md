@@ -45,6 +45,14 @@ Download **hgrt-install.pyz** from the release assets and run one command on Lin
 python3 hgrt-install.pyz
 ```
 
+For hybrid Qwen models the installer built from this checkout also accepts
+`python3 hgrt-install.pyz --fla`. This installs the `linear` extra, which
+provides the Flash Linear Attention (FLA) kernels for chunked prefill and
+single-token recurrence through Transformers. The first invocation may compile
+Triton kernels. The choice applies to the Python environment and can change
+floating-point results. Use a separate `--prefix` when comparing backends.
+The published RC4 installer predates this flag.
+
 The installer verifies both bundled wheels, creates an isolated environment under
 `~/.local/share/hgrt/0.4.0rc4`, installs Python dependencies and builds the core
 CUDA extensions. It uses uv when available and otherwise uses Python venv and pip.
@@ -511,6 +519,18 @@ The independent `HGRT_HYBRID_CONV=1` option also supports Transformers'
 per-layer kernel interface. It accelerates eligible BF16 depthwise convolutions
 in prefill and single-token decode. Transformers handles convolution history
 and the chunked DeltaNet recurrence.
+
+### Comparing multi-token linear attention
+
+In an environment installed with `--fla`, run
+`python benchmarks/linear_prefill.py --model "$MODEL_DIR" --text "$PROMPT_FILE" --tokens 16384 65536`.
+The benchmark checks which backend Transformers 5.27.1 selected for every
+Gated DeltaNet layer. It alternates warmed full-model prefills using the
+installed FLA kernel and the Transformers PyTorch implementation. Both use
+the same decode backend with dense BF16 KV and a teacher-forced continuation.
+It reports GPU memory allocated by PyTorch, elapsed time, the maximum change
+in the final prefill logits and agreement on next-token predictions.
+This comparison covers one prompt per length.
 
 ### Reproducing the benchmarks
 

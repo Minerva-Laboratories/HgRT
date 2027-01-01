@@ -61,6 +61,9 @@ def install(args, version, wheels):
         cmd.append("--no-index")
     if args.no_deps:
         cmd.append("--no-deps")
+    if args.fla:
+        wheels = [f"{wheel}[linear]" if Path(wheel).name.startswith("hgrt-") else wheel
+                  for wheel in wheels]
     print(f"Installing HgRT {version} in {python.parent.parent}", flush=True)
     subprocess.run(cmd + wheels, check=True, env=env)
     check = [str(python), "-I", "-m", "hgrt.doctor"]
@@ -75,11 +78,14 @@ def main():
     where = parser.add_mutually_exclusive_group()
     where.add_argument("--prefix", type=Path, help="choose a virtual environment directory")
     where.add_argument("--current", action="store_true", help="install into the invoking virtual environment")
+    parser.add_argument("--fla", action="store_true", help="install Flash Linear Attention for CUDA hybrid models")
     parser.add_argument("--skip-build", action="store_true", help="defer CUDA compilation until first use")
     parser.add_argument("--no-deps", action="store_true", help="use existing third-party dependencies")
     parser.add_argument("--offline", action="store_true", help="disable package indexes")
     parser.add_argument("--verify-only", action="store_true", help="check bundled wheels without installing")
     args = parser.parse_args()
+    if args.fla and args.no_deps:
+        parser.error("--fla requires installing dependencies")
     if sys.version_info < (3, 12) or sys.platform != "linux":
         parser.error("HgRT requires Linux and Python 3.12 or later.")
     try:
