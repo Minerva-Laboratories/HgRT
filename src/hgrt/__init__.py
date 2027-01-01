@@ -1,3 +1,3 @@
 """HgRT single-GPU inference with SparsePage and FoveaKV."""
 
-__version__ = "0.4.0rc4"
+__version__ = "0.4.0rc5"

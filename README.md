@@ -54,14 +54,14 @@ floating-point results. Use a separate `--prefix` when comparing backends.
 The published RC4 installer predates this flag.
 
 The installer verifies both bundled wheels, creates an isolated environment under
-`~/.local/share/hgrt/0.4.0rc4`, installs Python dependencies and builds the core
+`~/.local/share/hgrt/0.4.0rc5`, installs Python dependencies and builds the core
 CUDA extensions. It uses uv when available and otherwise uses Python venv and pip.
 When supported, uv selects a PyTorch backend for the installed driver. Set
 `UV_TORCH_BACKEND` to override it. The first installation needs internet access for third-party dependencies.
 Model weights are separate. The MoE expert backend also requires [ggml](#qwen35--36-moe-engine).
 
 ```bash
-source ~/.local/share/hgrt/0.4.0rc4/bin/activate
+source ~/.local/share/hgrt/0.4.0rc5/bin/activate
 hgrt doctor
 hgrt generate --model /path/to/local-w8-model --prompt "Explain sparse attention."
 ```
@@ -584,3 +584,19 @@ for this comparison. It excludes KV append and the rest of the model.
 A stage of S pages per KV head requires `2 * S * 128 * Hkv * head_dim * 2`
 bytes for BF16 keys and values. The device also keeps the exact window,
 first page and summaries.
+
+### Preliminary RC5 prefill results
+
+On an RTX 4050 Laptop GPU, Qwen3.5-0.8B W8 processed a single PG19 prefix at
+batch size 1. With PyTorch 2.14.1+cu130 and Transformers 5.27.1, two warmed
+rounds in opposite order gave these full-model prefill times.
+
+| Prompt tokens | Transformers PyTorch | FLA 0.5.2 | Time saved |
+|---|---:|---:|---:|
+| 16,384 | 3.29 s | 2.22 s | 32.5% |
+| 65,536 | 16.78 s | 12.46 s | 25.8% |
+
+The optional FLA backend reduced peak PyTorch allocation by 101 MiB in both
+cases. Top predictions agreed at 31 of 32 teacher-forced positions at 16K
+and 30 of 32 at 64K. These results measure performance on one document.
+They do not establish comparable accuracy across tasks.

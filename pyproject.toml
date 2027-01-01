@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hgrt"
-version = "0.4.0rc4"
+version = "0.4.0rc5"
 description = "Single-GPU CUDA inference with SparsePage selection, progressive FoveaKV refinement and streamed MoE experts."
 readme = "README.md"
 authors = [{ name = "Minerva Laboratories" }]
@@ -21,7 +21,7 @@ classifiers = [
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-dependencies = ["torch>=2.10", "transformers>=5.2", "numpy", "safetensors", "accelerate", "setuptools>=77", "ninja", "sparsepage==0.3.0rc2"]
+dependencies = ["torch>=2.10", "transformers>=5.2", "numpy", "safetensors", "accelerate", "setuptools>=77", "ninja", "sparsepage==0.3.0rc3"]
 
 [project.scripts]
 hgrt = "hgrt.__main__:main"
