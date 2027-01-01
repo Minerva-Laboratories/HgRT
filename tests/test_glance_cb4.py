@@ -38,7 +38,10 @@ for arm in ("fovea", "glance"):
         got[arm] = dict(c=un4(d["f_cc"][:T]), r=un4(d["f_cr"][:T]), gc=d["f_gc"][:T].clone(), gr=d["f_gr"][:T].clone(),
                         Mc=d["f_Mc"][:T // 128].clone(), Mr=d["f_Mr"][:T // 128].clone())
     else:
-        got[arm] = dict(c=(un2(d["g_cc"][:T]) << 2) | un2(d["g_c2"][:T]), r=(un2(d["g_rc"][:T]) << 2) | un2(d["g_r2"][:T]),
+        # Compute mode can keep refinement on the host. Join planes on the coarse tensor's device.
+        c2 = d["g_c2"][:T].to(d["g_cc"].device)
+        r2 = d["g_r2"][:T].to(d["g_rc"].device)
+        got[arm] = dict(c=(un2(d["g_cc"][:T]) << 2) | un2(c2), r=(un2(d["g_rc"][:T]) << 2) | un2(r2),
                         p3=(int(un2(d["g_c3"][:T]).max()) + int(un2(d["g_r3"][:T]).max())) if d["g_c3"].numel() else 0,
                         p3_bytes=d["g_c3"].numel() + d["g_r3"].numel(),
                         gc=d["f_gc"][:T].clone(), gr=d["f_gr"][:T].clone(),
