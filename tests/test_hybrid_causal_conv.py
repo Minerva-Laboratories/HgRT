@@ -128,3 +128,28 @@ def test_update_cuda_and_graph(channels_last):
         graph.replay()
         torch.testing.assert_close(actual, ref(), rtol=0.016, atol=0.004)
         assert torch.equal(state, expected_state)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_per_layer_conv(monkeypatch, moe):
+    monkeypatch.setenv("HGRT_HYBRID_CONV", "1")
+    from hgrt.generic.causal_conv import _CLASSES
+    module, name = next(pair for pair in _CLASSES if ("_moe" in pair[0]) == moe)
+    layer = type(name, (), {"__module__": module})()
+    layer.conv1d = SimpleNamespace(weight=SimpleNamespace(is_cuda=True))
+    class Reference(torch.nn.Module):
+        def forward(self, hidden_states, *args, **kwargs):
+            return hidden_states
+    layer._kernel_funcs = torch.nn.ModuleDict()
+    for key in ("causal_conv1d_fn", "causal_conv1d_update"):
+        ref = Reference()
+        ref.kernel_layer_name = key
+        layer._kernel_funcs[key] = ref
+    model = SimpleNamespace(modules=lambda: [layer])
+    assert configure_causal_conv(model) == 1
+    fn = layer._kernel_funcs["causal_conv1d_fn"]
+    assert configure_causal_conv(model) == 1
+    assert layer._kernel_funcs["causal_conv1d_fn"] is fn
+    x, w = torch.ones(1, 2, 3), torch.ones(2, 4)
+    assert fn(hidden_states=x, weight=w, dilation=2) is x
+    assert layer._kernel_funcs["causal_conv1d_update"](x, x, w) is x

@@ -58,6 +58,21 @@ def _legacy_prefill(x, weight, bias=None, activation=None, **kw):
                           groups=x.shape[1])[:, :, :x.shape[-1]])
 
 
+class _LayerConv(torch.nn.Module):
+    """Wrap only the inner operation. Transformers still owns cache updates and slicing."""
+
+    def __init__(self, original, update):
+        super().__init__()
+        self.original = original
+        self.dispatch = (_update_dispatch if update else _prefill_dispatch)(original)
+
+    def forward(self, hidden_states, *args, **kwargs):
+        # A positional dilation is outside the fast path's calling convention.
+        if len(args) > 3:
+            return self.original(hidden_states, *args, **kwargs)
+        return self.dispatch(hidden_states, *args, **kwargs)
+
+
 def configure_causal_conv(model):
     """Install fast convolution only on this model's recognized GDN instances.
 
@@ -76,6 +91,15 @@ def configure_causal_conv(model):
         if not layer.conv1d.weight.is_cuda:
             continue
         if getattr(layer, "_hgrt_causal_conv", False):
+            count += 1
+            continue
+        funcs = getattr(layer, "_kernel_funcs", {})
+        names = ("causal_conv1d_fn", "causal_conv1d_update")
+        if all(name in funcs and getattr(funcs[name], "kernel_layer_name", None) == name
+               for name in names):
+            for name in names:
+                funcs[name] = _LayerConv(funcs[name], name == names[1])
+            layer._hgrt_causal_conv = True
             count += 1
             continue
         # Skip offloaded legacy modules: its fallback runs conv1d via Module.forward.
