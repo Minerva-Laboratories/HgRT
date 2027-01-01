@@ -150,6 +150,11 @@ The adapter processes every layer during chunked prefill. The decode cache contr
 
 ### Mercurius-1-4B engine
 
+Speculative decoding with this engine requires the Qwen3.5-4B draft weights.
+Set `HGRT_MTP_DIR` to the local Qwen3.5-4B directory containing the safetensors
+index and shards. The loader otherwise searches the default Hugging Face cache.
+It reads only the MTP tensors and quantizes the draft projections to NF4.
+
 The engine needs the deployed Mercurius-1-4B checkpoint, which is not distributed with this repository.
 Use an existing NF4 export with its matching prefill snapshots and reference generations.
 

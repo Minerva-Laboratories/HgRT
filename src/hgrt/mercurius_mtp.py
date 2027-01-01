@@ -58,12 +58,18 @@ def quant_rows_kv(x, bits):
 
 
 def load_mtp_tensors():
-    root = glob.glob(QWEN4B)[0]
+    root = os.environ.get("HGRT_MTP_DIR")
+    roots = [os.path.expanduser(root)] if root else sorted(glob.glob(QWEN4B))
+    index = "model.safetensors.index.json"
+    root = next((r for r in roots if os.path.isfile(os.path.join(r, index))), None)
+    if root is None:
+        raise FileNotFoundError("Set HGRT_MTP_DIR to the local Qwen3.5-4B directory containing " + index)
     from safetensors import safe_open
-    idx = json.load(open(root + "model.safetensors.index.json"))["weight_map"]
+    with open(os.path.join(root, index)) as handle:
+        idx = json.load(handle)["weight_map"]
     sd = {}
     for f in sorted({v for k, v in idx.items() if k.startswith("mtp.")}):
-        with safe_open(root + f, "pt") as s:
+        with safe_open(os.path.join(root, f), "pt") as s:
             for k in s.keys():
                 if k.startswith("mtp."):
                     sd[k[4:].replace("layers.0.", "")] = s.get_tensor(k)
