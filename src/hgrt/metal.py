@@ -14,7 +14,7 @@ from functools import partial
 
 import mlx.core as mx
 
-from .metal_cache import GLANCE, ExactCache, FoveaCache
+from .metal_cache import EXACT_UNTIL, GLANCE, ExactCache, FoveaCache
 
 F32, F16 = mx.float32, mx.float16
 
@@ -324,9 +324,12 @@ class MetalEngine:
         ids, pend = mx.array(prompt), start - len(self.h)
         if mtp and start:                                            # the rows whose next token was not known yet
             self._mtp(self.h, ids[pend + 1:start + 1], pend, fill=True)
-        for a in range(start, len(prompt), self.chunk):
-            h = self._forward(ids[a:a + self.chunk], start + (a - start) // 1024 * 1024)
-            nxt = ids[a + 1:a + 1 + self.chunk]                      # MTP cache entry i needs token i + 1
+        while self.pos < len(prompt):                                # prompt chunks end at EXACT_UNTIL and 1,024 tokens later ..
+            a = self.pos
+            cs = start if a < EXACT_UNTIL else max(start, EXACT_UNTIL) + (a - max(start, EXACT_UNTIL)) // 1024 * 1024
+            end = min(a + self.chunk, EXACT_UNTIL if a < EXACT_UNTIL else cs + 1024)
+            h = self._forward(ids[a:end], cs)
+            nxt = ids[a + 1:end + 1]                                 # MTP cache entry i needs token i + 1
             if mtp and len(nxt):
                 self._mtp(h[:len(nxt)], nxt, a, fill=True)
             mx.eval(h, self._arrays(), self.mtp_kv if mtp else [])
@@ -416,7 +419,7 @@ class MetalEngine:
         return arrays, numbers
 
     def _identity(self):
-        return {"format": "hgrt-metal-state-1", "checkpoint": self.checkpoint, "kv": self.kv, "prompt": self.prompt,
+        return {"format": "hgrt-metal-state-2", "checkpoint": self.checkpoint, "kv": self.kv, "prompt": self.prompt,
                 "glance": json.loads(json.dumps(self.glance)), "mtp": bool(self.mtp), "qscale": self.qscale}
 
     def save_state(self, path):

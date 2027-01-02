@@ -6,6 +6,7 @@ ir[g, t] q . x_t, with ir = 1 / rms of KV group g times head_dim^-1/2. The value
 FoveaKV stores a token as x = (m + g lev s) R: the mean m of its 128-token block (rotated, fp16), a 10-bit log gain g per head,
 the level lev of a 4-bit code whose 2 high bits are a coarse code, a shrinkage s and a Hadamard rotation R. The row at position t
 reads the blocks [0, coded_end(t)) from the codes and the other 128 .. 255 tokens exactly. Two kernels read the codes directly.
+With Glance, the rows before position EXACT_UNTIL read every token exactly, and the page layout comes from these tokens.
 """
 import math
 
@@ -13,6 +14,7 @@ import mlx.core as mx
 import numpy as np
 
 F32, F16, B = mx.float32, mx.float16, 128                       # B: tokens per FoveaKV block and per Glance page
+EXACT_UNTIL = 1024                                              # HgRT's GLANCE_EXACT_UNTIL
 ROWS = 4                            # an MLX product has at least this number of rows: with equal shapes, a row gets the same
                                     # bits alone and in a speculative block
 GLANCE = {"keep": 0.2, "sigma": 1.0, "pages": "clustered"}
@@ -101,7 +103,7 @@ class ExactCache:
 
     def __init__(self, Tmax, d):
         self.D, self.G, self.hg = 64 + d["rank"], d["num_kv_groups"], d["num_heads"] // d["num_kv_groups"]
-        T = (-(-Tmax // B) + 1) * B                                  # a decode read computes up to 256 rows after coded_end
+        T = max((-(-Tmax // B) + 1) * B, EXACT_UNTIL)             # a decode read computes up to 256 rows after coded_end
         self.x, self.ir = mx.zeros((T, self.D), F16), mx.zeros((self.G, T))
 
     def arrays(self):
@@ -117,8 +119,8 @@ class ExactCache:
             return self.read_chunk(q, p, n)
         q, out = q.transpose(1, 0, 2), []
         while p < n:
-            m = min(n - p, 3, B - (p + 1) % B)
-            out.append(self.read(q[:m], p, coded_end(p)))
+            m = min(n - p, 3, B - (p + 1) % B, EXACT_UNTIL - p if p < EXACT_UNTIL else 3)
+            out.append(self.read(q[:m], p, self.ready(p)))
             q, p = q[m:], p + m
         return mx.concatenate(out).transpose(1, 0, 2)
 
@@ -129,6 +131,10 @@ class ExactCache:
         """scores (M, H, n) of the rows at t .. with the exact rows K of positions a .."""
         s = _mul(q, K.T, self.dtype) * mx.repeat(self.ir[:, a:a + len(K)], self.hg, 0)
         return mx.where(mx.arange(a, a + len(K)) <= mx.arange(t, t + len(q))[:, None, None], s, -mx.inf)
+
+    def ready(self, t):
+        """the tokens [0, nc) that the row at position t reads from the codes, which exist after this call."""
+        return coded_end(t)
 
     def read(self, q, t, nc):
         K = self.x[:nc + 2 * B]
@@ -153,7 +159,7 @@ class ExactCache:
 class FoveaCache(ExactCache):
     """2 + 2 bits: all coded tokens are scored at 2 bits, and the 10 % with the largest probability in a head are read at 4 bits.
     With glance, both steps read only the pages that the row selects."""
-    SAVED = {"ir": (1, 1), "codes": (0, 1), "gain": (0, 1), "mean": (0, B), "tail": (0, None), "base": None}
+    SAVED = {"ir": (1, 1), "codes": (0, 1), "gain": (0, 1), "mean": (0, B), "tail": (0, None), "base": None, "coded": None}
     dtype = F32
 
     def __init__(self, Tmax, d, spec, glance=None, prompt="exact"):
@@ -166,8 +172,8 @@ class FoveaCache(ExactCache):
         self.lut = mx.concatenate([to(l2), to(l4), mx.array([k[0] ** -0.5, 1 / k[0], k[1] ** -0.5, 1 / k[1]])])
         self.R = to(rht(64, spec["seed"])), to(rht(B, spec["seed"]))
         self.codes, self.gain = mx.zeros((T, self.D // 2), mx.uint8), mx.zeros((T, self.D // B + 1), mx.uint16)
-        self.mean, self.ir = mx.zeros((T // B, self.D), F16), self.ir.astype(F16)
-        self.x, self.tail, self.base = None, mx.zeros((0, self.D), F16), 0           # exact rows from position base on
+        self.mean, self.x, self.coded = mx.zeros((T // B, self.D), F16), None, 0      # coded: tokens in the codes
+        self.tail, self.base = mx.zeros((0, self.D), F16), 0                         # exact rows from position base on
         self.pages = Pages(self, T, glance) if glance else None
 
     def store(self, x, ir, p, n):
@@ -179,9 +185,14 @@ class FoveaCache(ExactCache):
     def _rotate(self, x):
         return mx.concatenate([_mul(x[..., :64], self.R[0].T), _mul(x[..., 64:].reshape(*x.shape[:-1], -1, B), self.R[1].T).flatten(-2)], -1)
 
-    def advance(self, nc):
-        """code the blocks before nc and forget their exact rows: no later row reads them."""
-        for a in range(self.base, nc, 8 * B):
+    def ready(self, t):
+        nc = 0 if self.pages and t < EXACT_UNTIL else coded_end(t)
+        self.encode(nc)
+        return nc
+
+    def encode(self, nc):
+        """code the blocks before nc. Their exact rows stay: after a rejected draft, an earlier row can read them again."""
+        for a in range(self.coded, nc, 8 * B):
             b = min(a + 8 * B, nc)
             x = self.tail[a - self.base:b - self.base].astype(F32).reshape(-1, B, self.D)
             m = mx.mean(x, 1).astype(F16)
@@ -195,25 +206,33 @@ class FoveaCache(ExactCache):
             self.codes[a:b], self.gain[a:b] = i[:, 0::2] | (i[:, 1::2] << 4), mx.concatenate(gain, -1)
             self.mean[a // B:b // B] = self._rotate(m).astype(F16)
             mx.eval(self.codes, self.gain, self.mean)
-        if nc > self.base:
+        if nc > self.coded:
             if self.pages:
                 self.pages.extend(nc // B)
+            self.coded = nc
+
+    def forget(self, nc):
+        """drop the exact rows before nc: no later row reads them."""
+        if nc > self.base:
             self.tail, self.base = self.tail[nc - self.base:] + 0, nc
 
+    def retire(self, cs):
+        """the rule of a prompt chunk that starts at cs: all its rows read the blocks before nc from the codes."""
+        nc = 0 if self.pages and cs < EXACT_UNTIL else max(0, (cs - B) // B) * B
+        self.encode(nc)
+        self.forget(nc)
+
     def boundary(self, P):
-        if self.pages:
-            self.pages.cluster(coded_end(P) // B)
-        self.advance(coded_end(P))
+        self.ready(P)
+        self.retire(P)                                               # the next row can also start a prompt chunk
 
     def attend(self, q, x, ir, p, cs=None):
         if cs is None:
-            self.advance(coded_end(p))
+            self.forget(self.ready(p))
         elif p == cs and (self.prompt != "exact" or self.base):      # blocks retire at the start of a prompt chunk
-            if self.pages and cs:
-                self.pages.cluster(coded_end(cs) // B)               # the layout covers the first chunk
-            self.advance(max(0, (cs - B) // B) * B)
-        if self.pages and cs is not None:
-            self.pages.moments(q, p)
+            self.retire(cs)
+        if self.pages:
+            self.pages.observe(q, p)
         return super().attend(q, x, ir, p, cs)
 
     def read_chunk(self, q, p, n):
@@ -232,8 +251,9 @@ class FoveaCache(ExactCache):
                       grid=(n // 16 * 32, len(tok), 16 if kernel is _VALUE else 1), threadgroup=(32, 1, 1),
                       output_shapes=[(*((16,) if kernel is _VALUE else ()), *x.shape[:2], last)], output_dtypes=[F32])[0]
 
-    def read(self, q, t, nc, ne=2 * B):
+    def read(self, q, t, nc, ne=None):
         """the rows q (M, H, D) at positions t .. -> latents (M, H, r). They read the codes of [0, nc) and ne exact rows."""
+        ne = ne or (2 * B if nc or not self.pages else EXACT_UNTIL)
         (M, H, D), E = q.shape, _pad(self.tail[nc - self.base:nc - self.base + ne], ne)
         tail = self.exact(q, E, nc, t)
         if not nc:
@@ -263,16 +283,13 @@ class FoveaCache(ExactCache):
 class Pages:
     """Glance: 128-token pages, each with a Gaussian summary per KV group (mean, 8 directions with variances, isotropic
     remainder). A row estimates the probability of every page from the summaries and reads page 0 and the best ones."""
-    SAVED = {"mu": (1, B), "U": (1, B), "lam": (1, B), "tmap": (0, 1), "x0": (0, None), "n": None, "done": None}
+    SAVED = {"mu": (1, B), "U": (1, B), "lam": (1, B), "tmap": (0, 1), "x0": (0, None), "Q": (0, None), "n": None}
 
     def __init__(self, cache, T, conf):
-        from .glance_mla import summary_start
         self.c, self.conf, NP, G, D = cache, conf, T // B, cache.G, cache.D
-        self.mu, self.lam = mx.zeros((G, NP, D), F16), mx.zeros((G, NP, 9))
-        start = mx.array(summary_start(G, D, "cpu").numpy()).reshape(G, B, D, 8).transpose(0, 1, 3, 2)
-        self.U = start[:, mx.arange(NP) % B].astype(F16)             # a page without a summary holds its start directions
-        self.tmap, self.n, self.done = mx.arange(T), 0, False                     # layout, pages summarised, clustered
-        self.S, self.nq, self.x0 = None, 0, None                                  # query moments, page 0 exactly
+        self.mu, self.U, self.lam = mx.zeros((G, NP, D), F16), mx.zeros((G, NP, 8, D), F16), mx.zeros((G, NP, 9))
+        self.tmap, self.n, self.x0 = mx.arange(T), 0, mx.zeros((0, D), F16)          # layout, pages summarised, page 0 exactly
+        self.Q = mx.zeros((G * cache.hg, EXACT_UNTIL // 4, D), F16)                  # every 4th query, for the layout
 
     def select(self, q, npg, tail):
         """q (M, H, D) and their exact scores -> the tokens (M, kept 128) that each row reads from the npg complete pages."""
@@ -291,34 +308,38 @@ class Pages:
         pages = mx.sort(mx.concatenate([mx.zeros((M, 1), mx.int32), best], 1), -1)
         return self.tmap.reshape(-1, B)[pages].reshape(M, -1)
 
-    def moments(self, q, p):
-        """the metric of the clustering: second moments of the prompt queries at every 4th position."""
-        if not self.done:
-            q = q[:, -p % 4::4].astype(F32)
-            S, self.nq = q.transpose(0, 2, 1) @ q, self.nq + q.shape[1]
-            self.S = S if self.S is None else self.S + S
+    def observe(self, q, p):
+        """keep the queries at every 4th position before EXACT_UNTIL. A position that is computed again replaces its query."""
+        q = q[:, -p % 4:max(0, EXACT_UNTIL - p):4]
+        if q.shape[1]:
+            i = (p + 3) // 4
+            self.Q[:, i:i + q.shape[1]] = q.astype(F16)
 
-    def cluster(self, npg):
-        """regroup the tokens of pages 1 .. npg - 1 into pages of similar keys (HgRT's balanced k-means, on the CPU)."""
-        if not self.done and npg >= 3 and self.conf["pages"] == "clustered":
+    def cluster(self):
+        """regroup the tokens of the complete pages 1 .. at EXACT_UNTIL into pages of similar keys (HgRT's balanced k-means,
+        on the CPU, with the second moments of the kept queries as the metric). Later pages keep the order of the tokens."""
+        if self.conf["pages"] == "clustered":
             import torch
             from .glance_mla import cluster_map
-            to, T = lambda x: torch.from_numpy(np.array(x.astype(F32))), npg * B
-            metric = mx.mean((self.S / self.nq).reshape(self.c.G, -1, *self.S.shape[1:]), 1)
-            self.tmap[:T] = mx.array(cluster_map(to(self.c.tail[:T]), to(self.c.ir[:, :T].T), to(metric), npg, T).numpy())
-        self.S, self.done = None, True
+            to, T, Q = lambda x: torch.from_numpy(np.array(x.astype(F32))), coded_end(EXACT_UNTIL), self.Q.astype(F32)
+            S = Q.swapaxes(1, 2) @ Q / Q.shape[1]
+            metric = mx.mean(S.reshape(self.c.G, -1, *S.shape[1:]), 1)
+            self.tmap[:T] = mx.array(cluster_map(to(self.c.tail[:T]), to(self.c.ir[:, :T].T), to(metric), T // B, T).numpy())
 
     def extend(self, npg):
-        """summarise the pages that became complete, from their exact rows."""
+        """summarise the pages that became complete, from their exact rows. The first call builds the layout."""
+        from .glance_mla import summary_start
         c, orth = self.c, lambda Y: _orth(_orth(Y))
+        start = summary_start(c.G, c.D, "cpu").numpy().reshape(c.G, B, c.D, 8)       # shared by the layers with this rank
         if not self.n:
-            self.x0 = c.tail[:B] + 0
+            self.cluster()
+            self.x0, self.Q = c.tail[:B] + 0, None
         for a in range(self.n, npg, 32):
             b = min(a + 32, npg)
             tok = self.tmap[a * B:b * B]
             X = (c.tail[tok - c.base].astype(F32) * c.ir[:, tok, None]).reshape(c.G, b - a, B, c.D)
             mu = mx.mean(X, 2, keepdims=True)
-            X, U = X - mu, self.U[:, a:b].astype(F32)
+            X, U = X - mu, mx.array(start[:, np.arange(a, b) % B].transpose(0, 1, 3, 2))
             for _ in range(6):                                       # subspace iteration for the top 8 directions
                 U = orth((X @ U.swapaxes(2, 3)).swapaxes(2, 3) @ X)
             var = mx.sum(mx.square(X @ U.swapaxes(2, 3)), 2) / B
@@ -326,7 +347,7 @@ class Pages:
             self.mu[:, a:b], self.U[:, a:b] = mu[:, :, 0].astype(F16), U.astype(F16)
             self.lam[:, a:b] = mx.concatenate([var, rest[..., None]], -1)
             mx.eval(self.mu, self.U, self.lam, self.x0)
-        self.n = max(self.n, npg)
+        self.n = npg
 
 
 def _orth(Y):

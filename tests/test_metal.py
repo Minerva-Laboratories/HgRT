@@ -84,6 +84,20 @@ def test_caches_lossless_and_resumed(reference, mode, tmp_path):
         MetalEngine(CKPT, Tmax=1500, **MODES["foveakv" if mode == "exact" else "exact"]).load_state(tmp_path)
 
 
+@pytest.mark.parametrize("mode", ["foveakv", "default"])
+def test_speculative_is_lossless_at_block_edges(reference, mode):
+    """prompts that end just before a block retires, and before the first compressed read."""
+    from hgrt.metal import MetalEngine
+    ids = (reference[0] * 2)[:1300]
+    e = MetalEngine(CKPT, Tmax=1400, **MODES[mode])
+    for P in (250, 1018, 1021, 1148, 1149, 1150, 1276):
+        e.reset()                                                    # a prompt that continues the last one would reuse its state
+        plain = e.generate(ids[:P], 12, k=0)[0]
+        for k in (1, 2, 3):
+            e.reset()
+            assert e.generate(ids[:P], 12, k=k)[0] == plain, (P, k)
+
+
 def test_stops_at_eos_and_continues(engine, reference):
     """the state after an eos inside an accepted block is the plain state: the next turn gives the same tokens."""
     ids, out = reference[0][:200], []

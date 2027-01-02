@@ -8,7 +8,7 @@ import torch
 mx = pytest.importorskip("mlx.core")
 import test_foveakv_read as ref                                      # noqa: E402  (its oracle; the CUDA tests stay there)
 from hgrt import foveakv_mla, packed_kernels                         # noqa: E402
-from hgrt.metal_cache import B, GLANCE, FoveaCache, coded_end      # noqa: E402
+from hgrt.metal_cache import B, EXACT_UNTIL, GLANCE, FoveaCache, coded_end      # noqa: E402
 
 SPEC = {"hot_frac": 0.1, "shrink": True, "seed": 0}
 R, T = 384, 1500
@@ -80,6 +80,36 @@ def test_fovea_compressed_prompt_read(data):
         want, _ = c.oracle(q[:, i, :64], q[:, i, 64:], 1024 + i, 1024 - B, 0, 0.1, 1 / 16)
         err.append(((np64(out[:, i]) - want).norm(dim=-1) / want.norm(dim=-1)).max().item())
     assert sorted(err)[-2] < 2e-3, err                               # one row has a tie (rank margin 5e-5)
+
+
+@pytest.mark.parametrize("glance", [None, {**GLANCE, "keep": 1.0}])
+def test_block_across_a_retired_block(data, glance):
+    """a speculative block whose rows read different blocks: the bits of single rows, also after rejected rows (rewind)."""
+    q = to(data[1])
+    for P in (EXACT_UNTIL - 2, 1149, 1150, 1278):
+        one, block = (filled(data, P, glance=glance) for _ in range(2))
+        read = lambda c, p, n: np.array(c[0].attend(q[:, p % 30:p % 30 + n], c[1][p:p + n], c[2][:, p:p + n], p))
+        want = np.concatenate([read(one, P + i, 1) for i in range(4)], 1)
+        assert (read(block, P, 4) == want).all()
+        block[0].rewind(P + 1)
+        assert (read(block, P + 1, 3) == want[:, 1:]).all()
+
+
+def test_glance_reads_short_contexts_exactly(data):
+    """rows before EXACT_UNTIL read every token exactly. The layout covers the pages that are complete there."""
+    (c, q), t = data, 1000
+    e, x, ir = filled(data, t, glance=GLANCE)
+    X, w, Q = np64(x), np64(ir).repeat_interleave(4, 0), q.double()
+    for t in (1000, EXACT_UNTIL - 1):
+        for p in range(e.base + len(e.tail), t):
+            e.attend(to(q[:, :1]), x[p:p + 1], ir[:, p:p + 1], p)
+        out = e.attend(to(q[:, :1]), x[t:t + 1], ir[:, t:t + 1], t)[:, 0]
+        close(out, torch.softmax(Q[:, 0] @ X[:t + 1].T * w[:, :t + 1], -1) @ X[:t + 1, 64:], 1e-5)
+        assert not e.coded and not e.pages.n
+    e.attend(to(q[:, :1]), x[t + 1:t + 2], ir[:, t + 1:t + 2], t + 1)
+    layout, n = np.array(e.pages.tmap), coded_end(EXACT_UNTIL)
+    assert e.coded == n and (np.sort(layout[:n]) == np.arange(n)).all() and (layout[:n] != np.arange(n)).any()
+    assert (layout[n:] == np.arange(n, len(layout))).all()
 
 
 def glance_oracle(e, x, q, t, nc=None):
