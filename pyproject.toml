@@ -13,6 +13,7 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Environment :: GPU :: NVIDIA CUDA",
@@ -33,6 +34,7 @@ Repository = "https://github.com/Minerva-Laboratories/HgRT"
 [project.optional-dependencies]
 test = ["pytest"]
 linear = ["fla-core==0.5.2"]
+metal = ["mlx>=0.33"]                              # Apple Silicon: hgrt.metal
 
 [tool.setuptools.package-data]
 "hgrt._foveakv_v2" = ["LICENSE", "NOTICE", "PIN.md"]

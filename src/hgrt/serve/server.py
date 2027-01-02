@@ -63,6 +63,7 @@ DEGEN = None if _d.lower() in ("off", "0", "") else (int(_d.split(":")[0]), floa
 
 class Backend:
     template_preserves_thinking = False
+    device = "cuda"                                 # of the logits
 
     def __init__(self, model, tmax, name, slots=2, kv="foveakv", glance=True, mtp=3, log=None, prefill=None, mtp_kv="foveakv",
                  depth="fixed", glance_opts=(("mode", "memory"), ("summary_bits", 4)), fovea_ir="fp32",
@@ -151,9 +152,9 @@ class Backend:
         max_new = min(max_new, self.engine.Tmax - len(ids) - 1)
         if max_new <= 0:
             raise ContextFull(f"the prompt has {len(ids)} tokens: no room left in the {self.engine.Tmax}-token context")
-        gen = torch.Generator(device="cuda")
+        gen = torch.Generator(device=self.device)
         gen.manual_seed(int(seed) if seed is not None else int(time.time_ns() % (1 << 62)))
-        ban = torch.tensor(sorted(set(banned)), dtype=torch.long, device="cuda") if banned else None
+        ban = torch.tensor(sorted(set(banned)), dtype=torch.long, device=self.device) if banned else None
         t0 = time.time()
         with self.lock:
             st0 = dict(self.session.stats)

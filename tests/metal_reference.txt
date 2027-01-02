@@ -1,0 +1,37 @@
+ative decoding with an adaptive draft depth (2.4-2.5x at short
+  context), and prompts go through a batched prefill.
+- **The Mercurius-1-4B engine.** Decoding runs from the model's exact deployed NF4 weights and its TurboQuant 4-bit KV
+  cache. Each token is one CUDA graph. The engine uses exact NF4 GEMVs, a GDN-2 recurrent step, and absorbed MLA attention
+  that reads the 4-bit cache codes directly. It also has lossless self-speculative decoding with the stock MTP head and a
+  native tensor-core prefill.
+- **The long-context stack** (Qwen3.5-9B). The prompt goes through **DepthSkip**, which gives tokens graded depth
+  (old tokens stop early, and ridge maps write the caches of the upper layers). Its cache is stored as **FoveaKV** 2+2-bit
+  pages. At each decoded token, **SparsePage** chooses which pages that token reads. **OpenDecider** makes typed decisions
+  on the same stack. It never generates text, so only the prompt side applies.
+
+The Mercurius-1-4B and long-context numbers below were measured on a **Jetson AGX Orin 64 GB in MODE_50W**. The GPU
+clock is at most 816 MHz and the memory clock is DVFS-governed. The Mercurius-0.5 numbers come from an **RTX 4050 Laptop
+GPU (6 GB)**. Other hardware will give different absolute numbers.
+
+## Contents
+
+- ["""Adaptive draft depth for MTP speculative decoding (training-free, online; in the spirit of AMTP and AdaEDL).
+
+Every depth is lossless (verification keeps exactly the plain greedy tokens), so the policy only trades time. Per block:
+
+- Draft j costs one MTP step (`dstep`); verifying n drafts costs one pass with n + 1 rows, V(n + 1, T) at context T.
+- After drafting j the policy sees the draft's top-1 probability p over the draft vocabulary. c_j(p), the chance that
+  draft j is accepted given that drafts 1 .. j - 1 were, is learned online per position and probability bin from the
+  verification outcomes (prior: p itself). S, the chance that every kept draft survives, is the product of the c's.
+- `rate` is a running estimate of tokens per second. A draft is worth drafting if its expected extra tokens
+  S * c_j(p of draft j - 1) exceed rate * (dstep + V(n + 2) - V(n + 1)); a drafted token is worth verifying if S * c_j(p) exceeds
+  rate * (V(n + 2) - V(n + 1)). Otherwise the block stops.
+"""
+import time
+
+
+class DepthPolicy:
+    def __init__(self, kmax, vcost, bins=10, alpha=0.05, prior=2.0):
+        self.kmax, self.vcost, self.bins, self.alpha = kmax, vcost, bins, alpha
+        self.n = [[prior] * bins for _ in range(kmax)]
+        self.a = [[prior * (i + 0La fotosíntesis es el proceso por el que las plantas convierten la luz en energía química. En las hojas, la clorofila absorbe la luz y el agua se separa en oxígeno, protones y electrones.
