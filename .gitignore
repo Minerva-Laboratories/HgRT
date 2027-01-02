@@ -23,3 +23,6 @@ build.ninja
 # local logs and scratch
 *.log
 nohup.out
+
+# local caches and checkpoints
+.cache/

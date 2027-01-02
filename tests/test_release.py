@@ -31,7 +31,7 @@ def test_cli_commands(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 0
-    assert "{generate,doctor,receipt}" in capsys.readouterr().out
+    assert "{generate,chat,doctor,receipt}" in capsys.readouterr().out
 
 
 def test_prefetch_width():
