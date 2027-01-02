@@ -13,6 +13,7 @@ from copy import copy
 from functools import partial
 
 import mlx.core as mx
+from mlx.utils import tree_map
 
 from .metal_cache import EXACT_UNTIL, GLANCE, ExactCache, FoveaCache
 
@@ -120,11 +121,12 @@ class Lin:
 
 
 class MetalEngine:
-    def __init__(self, path, Tmax=8192, chunk=256, draft_vocab=32768, kv="foveakv", glance=None, prompt="exact", rope_scaling=None):
+    def __init__(self, path, Tmax=8192, chunk=256, draft_vocab=32768, kv="foveakv", glance=None, prompt=None, rope_scaling=None):
         """kv: "foveakv" (2 + 2-bit codes) or "exact" (fp16 rows). Only for foveakv: glance (page selection, on by default):
-        False, or a dict over metal_cache.GLANCE; prompt: "exact", or "compressed" (prompt rows read the codes too; less memory).
+        False, or a dict over metal_cache.GLANCE; prompt: "compressed" (default: prompt rows read the codes too), or "exact".
         rope_scaling: {"factor": f}, YaRN as in PackedMercuriusEngine."""
         glance = kv == "foveakv" if glance is None else glance
+        prompt = prompt or ("compressed" if kv == "foveakv" else "exact")
         if kv not in ("exact", "foveakv") or prompt not in ("exact", "compressed") or kv == "exact" and (glance or prompt != "exact"):
             raise ValueError(f"kv={kv!r}, glance={glance!r}, prompt={prompt!r}")
         if 1024 % chunk:
@@ -396,6 +398,23 @@ class MetalEngine:
             blocks, drafted = blocks + 1, drafted + len(d)
         self.h = h
         return out, {"blocks": blocks, "drafted": drafted}
+
+    # ---- an earlier state in memory. The arrays that are indexed by position stay: their rows before pos do not change.
+    def snapshot(self):
+        whole = lambda o: {k: getattr(o, k) for k, v in o.SAVED.items() if v is None or v[1] is None}
+        s = self.h, [list(st) if isinstance(st, list) else [whole(o) for o in (st, st.pages) if o] for st in self.state]
+        s = self.pos, *tree_map(lambda v: mx.array(v) if isinstance(v, mx.array) else v, s)
+        mx.eval(s[1:])
+        return s
+
+    def restore(self, s):
+        self.pos, self.h, state = s[0], *tree_map(lambda v: mx.array(v) if isinstance(v, mx.array) else v, s[1:])
+        for i, (st, v) in enumerate(zip(self.state, state)):
+            if isinstance(st, list):
+                self.state[i] = v
+            else:
+                for o, d in zip((st, st.pages), v):
+                    vars(o).update(d)
 
     # ---- the state on disk: resume a conversation without a new prefill
     def _parts(self):

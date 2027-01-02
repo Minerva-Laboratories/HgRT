@@ -60,7 +60,7 @@ def test_speculative_is_lossless(engine, reference, k):
         assert engine.generate(ids[:9], n, k=k)[0] == engine.generate(ids[:9], n, k=0)[0]
 
 
-MODES = {"exact": {"kv": "exact"}, "foveakv": {"glance": False}, "default": {}, "compressed": {"prompt": "compressed"}}
+MODES = {"exact": {"kv": "exact"}, "foveakv": {"glance": False}, "default": {}, "exact-prompt": {"prompt": "exact"}}
 
 
 @pytest.mark.parametrize("mode", MODES)

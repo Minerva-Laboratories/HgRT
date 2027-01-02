@@ -6,7 +6,7 @@ ir[g, t] q . x_t, with ir = 1 / rms of KV group g times head_dim^-1/2. The value
 FoveaKV stores a token as x = (m + g lev s) R: the mean m of its 128-token block (rotated, fp16), a 10-bit log gain g per head,
 the level lev of a 4-bit code whose 2 high bits are a coarse code, a shrinkage s and a Hadamard rotation R. The row at position t
 reads the blocks [0, coded_end(t)) from the codes and the other 128 .. 255 tokens exactly. Two kernels read the codes directly.
-With Glance, the rows before position EXACT_UNTIL read every token exactly, and the page layout comes from these tokens.
+With Glance, the rows before position EXACT_UNTIL read every token exactly. The page layout is built at the first coded block.
 """
 import math
 
@@ -315,16 +315,18 @@ class Pages:
             i = (p + 3) // 4
             self.Q[:, i:i + q.shape[1]] = q.astype(F16)
 
-    def cluster(self):
-        """regroup the tokens of the complete pages 1 .. at EXACT_UNTIL into pages of similar keys (HgRT's balanced k-means,
-        on the CPU, with the second moments of the kept queries as the metric). Later pages keep the order of the tokens."""
+    def cluster(self, npg):
+        """regroup the tokens of pages 1 .. npg - 1 into pages of similar keys (HgRT's balanced k-means, on the CPU, with the
+        second moments of the kept queries as the metric). npg: the pages of the first chunk, or of a whole exact prompt.
+        Later pages keep the order of the tokens."""
+        self.tmap = mx.arange(len(self.tmap))
         if self.conf["pages"] == "clustered":
             import torch
             from .glance_mla import cluster_map
-            to, T, Q = lambda x: torch.from_numpy(np.array(x.astype(F32))), coded_end(EXACT_UNTIL), self.Q.astype(F32)
+            to, T, Q = lambda x: torch.from_numpy(np.array(x.astype(F32))), npg * B, self.Q.astype(F32)
             S = Q.swapaxes(1, 2) @ Q / Q.shape[1]
             metric = mx.mean(S.reshape(self.c.G, -1, *S.shape[1:]), 1)
-            self.tmap[:T] = mx.array(cluster_map(to(self.c.tail[:T]), to(self.c.ir[:, :T].T), to(metric), T // B, T).numpy())
+            self.tmap[:T] = mx.array(cluster_map(to(self.c.tail[:T]), to(self.c.ir[:, :T].T), to(metric), npg, T).numpy())
 
     def extend(self, npg):
         """summarise the pages that became complete, from their exact rows. The first call builds the layout."""
@@ -332,7 +334,7 @@ class Pages:
         c, orth = self.c, lambda Y: _orth(_orth(Y))
         start = summary_start(c.G, c.D, "cpu").numpy().reshape(c.G, B, c.D, 8)       # shared by the layers with this rank
         if not self.n:
-            self.cluster()
+            self.cluster(npg)
             self.x0, self.Q = c.tail[:B] + 0, None
         for a in range(self.n, npg, 32):
             b = min(a + 32, npg)
