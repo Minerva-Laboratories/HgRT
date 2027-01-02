@@ -32,7 +32,7 @@ HgRT (Python package `hgrt`) is the runtime that serves Minerva Laboratories' mo
 | engine | models | entry point |
 |---|---|---|
 | Mercurius-0.5 (`hgrt.mercurius_packed`) | Mercurius-0.5-4B-Preview, Q4_0 / Q8_0 weights as stored | `python -m hgrt.serve.server` |
-| Mercurius-0.5 on Apple Silicon (`hgrt.metal`, experimental) | the same checkpoint, MLX and Metal | `hgrt chat` |
+| Mercurius-0.5 on Apple Silicon (`hgrt.metal`, experimental) | the same checkpoint, MLX and Metal | `python -m hgrt.serve.metal`, `hgrt chat` |
 | Qwen3.5 / 3.6 MoE (`hgrt.moe`) | experts streamed from NVMe (e.g. Qwen3.6-35B-A3B on 6 GB) | `python -m hgrt.serve.moe` |
 | Long-context generation | Quantized models with chunked prefill and CUDA graph decode | `hgrt generate` |
 | Generic adapters (`hgrt.generic`) | dense, Qwen3.5 hybrid and sliding-window models | Python |
@@ -146,7 +146,8 @@ python -m hgrt.serve.server --model /path/to/Mercurius-0.5-4B-Preview --port 809
 ```bash
 git submodule update --init third_party/sparsepage
 pip install -e third_party/sparsepage -e ".[metal]"
-hgrt chat --ckpt /path/to/Mercurius-0.5-4B-Preview --state my_chat    # --kv foveakv | exact, --no-glance, --tmax
+python -m hgrt.serve.metal --model /path/to/Mercurius-0.5-4B-Preview --port 8090    # OpenAI-compatible server
+hgrt chat --ckpt /path/to/Mercurius-0.5-4B-Preview --state my_chat                 # both: --kv foveakv | exact, --no-glance, --tmax
 ```
 
 ```python
@@ -157,7 +158,7 @@ ids, stats = e.generate(tok(text).input_ids, 256, eos=tok.eos_token_id)   # k=2 
 e.save_state("state"); e.load_state("state")          # a longer prompt that starts with these tokens continues from here
 ```
 
-FoveaKV with Glance is the fastest cache from 64K tokens, and `kv="exact"` is faster in short chats. Results, limits and the
+FoveaKV with Glance is the fastest cache in long contexts, and `kv="exact"` is faster in short chats. Results, limits and the
 differences to the CUDA engine: [`docs/METAL.md`](docs/METAL.md).
 
 ### Quantized text generation
@@ -468,7 +469,7 @@ python -m pytest -q -m "not gpu"     # CPU: stack reference vs attention over th
 python -m pytest -q                  # with CUDA: kernels vs references, graph encode == eager encode
 python tests/test_mercurius.py       # script; needs the prepared Mercurius weights in HGRT_MERCURIUS_DIR
 HGRT_MERCURIUS05=/path/to/Mercurius-0.5-4B-Preview python -m pytest -q tests/test_mercurius_packed.py
-HGRT_MERCURIUS05=/path/to/Mercurius-0.5-4B-Preview python -m pytest -q tests/test_metal.py tests/test_metal_cache.py    # Mac
+HGRT_MERCURIUS05=/path/to/Mercurius-0.5-4B-Preview python -m pytest -q tests/test_metal.py tests/test_metal_cache.py tests/test_serve_metal.py    # Mac
 ```
 
 `test_mercurius_packed.py` checks the Mercurius-0.5 kernels against PyTorch:

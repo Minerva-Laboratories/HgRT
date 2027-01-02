@@ -3,7 +3,7 @@
 Engine: `hgrt.metal.MetalEngine` (MLX 0.33.0 and two Metal kernels in `src/hgrt/metal.py`, two in `src/hgrt/metal_cache.py`) with
 [Mercurius-0.5-4B-Preview](https://huggingface.co/Minerva-Laboratories/Mercurius-0.5-4B-Preview), weights as stored.
 
-**Hardware:** MacBook with M4 Max (32 GPU cores, 36 GB), macOS 15.8.1. Date: 2026-12-29. Part of the runs used battery power, and a
+**Hardware:** MacBook with M4 Max (32 GPU cores, 36 GB), macOS 15.8.1. Date of the next table: 2026-12-29. Part of the runs used battery power, and a
 continuous load makes this machine slower: the same short prompt took up to 2 times longer. The RTX 4050 Laptop columns are
 the published numbers of [`results/mercurius-0.5/README.md`](https://github.com/Minerva-Laboratories/HgRT/blob/v0.3.1/results/mercurius-0.5/README.md). The prompts are different, so the comparison is approximate.
 
@@ -23,37 +23,58 @@ A range gives the best and the worst run. The prompt is slower than on the RTX 4
 
 ## Cache modes
 
-Date: 2027-01-01, on battery power. FoveaKV stores the attention cache as 2 + 2-bit codes. Glance selects the 128-token pages that
-a read uses, and it needs FoveaKV, as in the default of HgRT 0.4.0rc5. Two Metal kernels read the codes directly. One exact
-prefill filled the caches of the three modes, and the decode runs of the modes alternated. Each plain
-speed is the median of 9 runs of 24 tokens, and each MTP time is the median of 4 runs of 250 tokens, with pauses that let the machine cool.
+FoveaKV stores the attention cache as 2 + 2-bit codes, and Glance selects the 128-token pages that a read uses. FoveaKV with Glance is
+the default, as in the CUDA engine of HgRT 0.4.0rc5. Two Metal kernels read the codes directly.
 
-| mode | cache at 8K / 32K | plain decode 8K / 32K | MTP block at 32K, technical / novel | ΔNLL novel | ΔNLL technical |
-|---|---:|---:|---:|---:|---:|
-| `kv="exact"` | 86 / 305 MiB | 15.0 / 17.3 | 24.3 / 24.9 | 0 | 0 |
-| `glance=False` (FoveaKV) | 24 / 83 MiB | 13.9 / 15.6 | 23.4 / 23.9 | +0.0060 ± 0.0032 | +0.0024 ± 0.0046 |
-| default (FoveaKV + Glance) | 49 / 170 MiB | 14.6 / 15.0 | 23.2 / 24.0 | +0.0048 ± 0.0067 | +0.0114 ± 0.0104 |
+The speeds are from 2027-01-01, on mains power, for a novel (Project Gutenberg 1342). One exact prompt filled the caches of the three modes,
+and the runs of the modes alternated. Each speed is the median of 6 runs (32 tokens plain, 128 tokens with MTP, k = 2).
 
-Plain decode is in ms per token, and an MTP block (k = 2) is in ms per block. ΔNLL is the loss against the exact cache in nats per token (± standard error), for 1,024 tokens after a
-7,168-token prompt: a novel (Project Gutenberg 1342) and the documents and code of this repository. The cache column does not
-include the MTP cache. With Glance, it includes the page summaries (8 directions
-and a mean per page and KV group, fp16), which take 84 MiB at 32K.
+| context | mode | cache | plain decode, ms per token | MTP block, ms |
+|---|---|---:|---:|---:|
+| 2K | `kv="exact"` | 18 MiB | 12.5 | 15.5 |
+| 2K | default | 12 MiB | 14.7 | 17.5 |
+| 32K | `kv="exact"` | 292 MiB | 17.2 | 21.2 |
+| 32K | `glance=False` (FoveaKV) | 82 MiB | 15.7 | 22.2 |
+| 32K | default (FoveaKV + Glance) | 165 MiB | 15.6 | 20.3 |
+| 64K | `kv="exact"` | 584 MiB | 23.7 | 31.5 |
+| 64K | `glance=False` | 163 MiB | 19.1 | 32.3 |
+| 64K | default | 328 MiB | 17.7 | 26.2 |
+| 128K | `kv="exact"` | 1,168 MiB | 34.2 | 44.8 |
+| 128K | `glance=False` | 324 MiB | 25.1 | 45.8 |
+| 128K | default | 654 MiB | 19.3 | 31.1 |
 
-Long contexts, on mains power: the same novel, one exact prefill, medians of 6 runs (32 tokens plain, 128 tokens with MTP), and ΔNLL for the
-1,024 tokens after the prompt.
+At 128K, the plain decode of the default takes 44 % less time than with the exact cache, and its MTP block takes 31 % less. In short chats,
+`kv="exact"` is faster. The cache column does not include the MTP cache (fp16, 4 KiB per token of `Tmax`). The page summaries of Glance take
+about half of its cache. The number of tokens per MTP block depends on the text, and it does not depend on the cache mode: on the same text,
+the three modes accept the first draft at the same rate, within about one standard error.
 
-| context | mode | cache | plain decode, ms per token | MTP block, ms | ΔNLL |
-|---|---|---:|---:|---:|---:|
-| 64K | exact | 584 MiB | 22.5 | 39.2 | 0 |
-| 64K | FoveaKV | 159 MiB | 18.6 | 40.5 | -0.0010 ± 0.0045 |
-| 64K | FoveaKV + Glance | 324 MiB | 16.6 | 34.3 | +0.0172 ± 0.0110 |
-| 128K | exact | 1,168 MiB | 33.8 | 53.3 | 0 |
-| 128K | FoveaKV | 316 MiB | 24.7 | 54.8 | +0.0037 ± 0.0033 |
-| 128K | FoveaKV + Glance | 646 MiB | 19.2 | 40.1 | +0.0133 ± 0.0072 |
+### Prompt
 
-FoveaKV with Glance is the fastest mode from 64K. At 128K, its plain decode takes 43 % less time than with the exact cache, and its MTP block
-takes 25 % less. FoveaKV with Glance is the default, as in the CUDA engine. In a 2K context, `kv="exact"` is faster: a MTP block takes 15.5 ms
-against 17.5 ms, and plain decode takes 12.5 against 14.7 ms per token. The prefill took 220 s at 64K and 687 s at 128K. The peak of the MLX memory with the exact cache was 6.6 GiB at 64K.
+| prompt | default (`prompt="compressed"`) | `kv="exact"` |
+|---|---:|---:|
+| 8K | 13 - 15 s | 9.5 - 14 s |
+| 32K | 56 - 62 s | 62 - 73 s |
+| 64K | 130 - 148 s | 204 - 220 s |
+| 128K | 382 - 405 s | 677 - 687 s |
+
+With `prompt="compressed"`, a prompt row reads the blocks before its 1,024-token chunk from the codes. The peak of the MLX memory was 6.1 GiB
+for a 128K prompt. The memory of the caches is allocated for `Tmax` tokens at the start.
+
+### Quality
+
+ΔNLL is the loss against the exact cache in nats per token (± standard error), for the 1,023 or 1,024 tokens after the prompt.
+
+| text | prompt | `glance=False` | default | `prompt="exact"` with Glance |
+|---|---:|---:|---:|---:|
+| novel | 7K | +0.0073 ± 0.0033 | +0.0054 ± 0.0069 | +0.0022 ± 0.0072 |
+| documents and code of this repository | 7K | +0.0002 ± 0.0053 | **+0.0638 ± 0.0152** | +0.0144 ± 0.0107 |
+| novel | 128K | not measured | +0.0170 | +0.0133 ± 0.0072 |
+
+The default loses more on the technical text. In this mode, Glance groups similar tokens into pages for the first 1,024 tokens only, which is
+the rule of the CUDA engine, and later pages keep the order of the text. With `prompt="exact"`, the groups cover the whole prompt. For technical
+text, `glance=False` and `prompt="exact"` keep more quality. HgRT publishes +0.0208 / +0.0240 for its read on PG-19 at 32K.
+
+### One read
 
 Time of one read of one layer (3 rows, rank 512, synthetic data, ms). Each time includes 0.11 ms of a call without work.
 
@@ -67,12 +88,12 @@ The first version of this port expanded the codes before each product, and one F
 take 0.43 ms of the 0.97 ms. The selection of the 10 % of the tokens that are read at 4 bits takes about 0.13 ms, and the other steps have a
 fixed cost. FoveaKV alone did not reach the goal of 0.8 ms at 32K. FoveaKV with Glance reached it.
 
-At 32K, plain decode with FoveaKV is 10 % faster than with the exact cache, and 13 % faster with Glance. HgRT publishes 4 % for FoveaKV
-on the RTX 4050 (34.0 to 32.5 ms). With MTP, the time of a block at 32K is 3 - 5 % lower than with the exact cache, and the runs of one
-mode differ by more than that. The number of tokens per block depends on the generated text, so the ms per token of short runs
-are not comparable between modes. On the same text (1,023 positions after a 7,168-token prompt), the first draft is correct in 59.9 %
-(exact), 59.6 % (FoveaKV) and 59.7 % (Glance) of the positions of the novel, and in 69.4 %, 69.2 % and 68.4 % for the technical text.
-These differences are not larger than about one standard error.
+## Server
+
+`python -m hgrt.serve.metal --model DIR --port 8090` has the endpoints, sampling presets and tool calls of `hgrt.serve.server`. It serves one
+conversation at a time, it listens on this machine only by default, and it has no authentication. In a test chat with a 9,290-token first
+prompt, the first prompt took 13.9 s and the next turns processed 88 - 247 new tokens in 0.2 - 0.5 s. The reply speed was 95 - 119 tokens per second,
+and the peak footprint of the process was 6.2 GB. Saved states take about 50 MB each, and the server keeps 6.
 
 ## Checks
 
@@ -82,14 +103,18 @@ These differences are not larger than about one standard error.
   reference, and the reference separates the two tokens by less than 0.05 logits (median of all positions: 1.1 and 1.2).
 - `tests/test_metal_cache.py`: codes against HgRT's `FoveaCodec`, FoveaKV reads against the fp64 oracle of `test_foveakv_read.py`,
   Glance reads against an fp64 oracle. Two tokens with almost equal rank at the refinement limit can change places.
+  A speculative block that crosses a 128-token boundary gives the bits of single rows.
 - `tests/test_metal.py`: MTP gives the plain greedy tokens in every cache mode, and a saved state continues with the same tokens.
+- `tests/test_serve_metal.py`: every draft depth gives the plain greedy tokens, sampling with drafts keeps the distribution of plain sampling,
+  and the server continues correctly after a rollback, a stop token, a tool call and a client that closes the connection.
 
-**Not tested:** a comparison with the CUDA engine (no NVIDIA GPU was available), contexts above 128K with the model, the memory of one engine at 128K, the speed and the quality of `prompt="compressed"` with the new kernels, task accuracy (GSM8K,
+**Not tested:** a comparison with the CUDA engine (no NVIDIA GPU was available), contexts above 128K with the model, task accuracy (GSM8K,
 HumanEval), and other Macs.
 
 ## Differences to the CUDA engine
 
 - `k` is fixed (default 2). HgRT's `k="auto"` policy was not faster than a fixed k on this machine (6.1 against 6.0 ms) and was removed.
-- FoveaKV has the "designed" read only (not `fovea_read="0.3.1"`), and the prompt is exact by default ("compressed" in CUDA).
+- FoveaKV has the "designed" read only (not `fovea_read="0.3.1"`), and there is no "dense4" prompt and no 2+2+2 code.
+- The server has a fixed number of drafts (`--mtp`, default 2), and it has no prompt-lookup drafts and no branch records.
 - `fovea_offload`, `exact_offload` and Glance's "memory" mode move data between host and GPU memory. Unified memory does not need them.
 - Glance summaries are fp16 (CUDA: fp32 or 4 bits), and their seeded start comes from the CPU generator, so pages can differ from CUDA.
