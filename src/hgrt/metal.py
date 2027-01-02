@@ -305,6 +305,7 @@ class MetalEngine:
 
     def _mtp(self, h, toks, pos0, fill=False):
         n = pos0 + len(h)
+        mx.eval(toks)                                                # MLX copies a cache that an unfinished draft still reads
         z, q, k, v, gate = self.mtp["f"](h, toks, mx.arange(pos0, n).astype(F32))
         for c, new in zip(self.mtp_kv, (k, v)):
             c[:, :, pos0:n] = new
